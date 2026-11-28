@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "hypothesis": "With an expert cache of 8 GiB on a 32 GB M1 Max, cutting the cache's slots from shared Metal heaps instead of giving each a buffer of its own makes the 1,024 tokens after a 476-token prompt at least 3% faster, with the same tokens and logits.",
+  "commit": "a18fe7541d138b4a485df6f24fce95363fd747c7",
+  "model": "Qwen3.6-35B-A3B converted to Colibri's qwen36 container (Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64): INT4 routed experts with gs=64 group scales, 22 GB of safetensors, downloaded by coli setup on 2026-11-28; nothing beside it but the files of the repository",
+  "command": "make -C c qwen36 METAL=1 ARCH=native; every run: cat $SNAP/model-*.safetensors > /dev/null; /usr/bin/time -l env -i PATH=/usr/bin:/bin HOME=$HOME SNAP=$SNAP N_NEW=1024 QWEN36_MTP=0 QWEN36_PROMPT_ROWS=1024 QWEN_EXPERT_CACHE_BYTES=8589934592 [QWEN36_SLOT_HEAP=0] ./qwen36 8 8 prompt.txt (driver.sh)",
+  "prompt_hash": "c2b33c72da8aa90eaee1f6b42bc4945362681845882d5f95d92331ef101d4f7e",
+  "hardware": {
+    "cpu": "Apple M1 Max, 8 performance + 2 efficiency cores (MacBook Pro, MacBookPro18,2)",
+    "ram": "32 GB unified memory",
+    "storage": "internal APPLE SSD AP1024R, 1 TB, APFS",
+    "os": "macOS 27.2.1 (26B131), Apple clang 21.0.0, Homebrew libomp 23.1.3"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "QWEN36_SLOT_HEAP"
+  ],
+  "baseline": {
+    "config": {
+      "SNAP": "Qwen3.6-35B-A3B, Colibri qwen36 container, INT4 experts gs=64, 22 GB of safetensors on the internal SSD, as coli setup leaves it: no canonical.qc, no experts.qc, no MTP head",
+      "BUILD": "make -C c qwen36 METAL=1 ARCH=native (Apple clang 21.0.0, Homebrew libomp 23.1.3); the binary's SHA-256 is 07296dbd0f25378ae705b000d3d64f9fcd934823761cc4c70165934c09c9e68b",
+      "ENGINE": "the Metal graph, default kernels, QWEN36_MTP=0 (no drafts), QWEN36_PROMPT_ROWS=1024, arguments 8 8",
+      "QWEN_EXPERT_CACHE_BYTES": "8589934592: 8,589,017,088 bytes, 4,854 slots of 1,769,472 bytes",
+      "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt (476 tokens), from an empty state, then N_NEW=1024 greedy tokens",
+      "ORDER": "1 warm-up run (baseline, discarded), then baseline trial trial baseline baseline trial trial baseline, one process each",
+      "REST": "60 s, then the model's shards read once (cat model-*.safetensors > /dev/null), before every run",
+      "FILE_CACHE": "warm: the shards read just before the run; no cold-cache claim",
+      "MACHINE_STATE": "other programs open; about 7.0 GB of swap in use from an earlier experiment, and no run added more than 0.1 GB to it",
+      "MEASURED": "the engine's `Speed:` line: tokens per second over the 1,024 generated tokens",
+      "QWEN36_SLOT_HEAP": "0: every slot of the expert cache a Metal buffer of its own (the code before this change)"
+    },
+    "samples": {
+      "tok_s": [
+        19.2,
+        19.63,
+        19.78,
+        20.34
+      ]
+    },
+    "median_tok_s": 19.705,
+    "quality": {
+      "method": "SHA-256 of the 1,024 generated tokens' text, 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 in every run of both series and both arms (the 2 warm-ups, the 16 timed runs, the 4 timer runs and the 2 DUMP runs), and SHA-256 of the DUMP file (1,024 rows of logits, 1017118720 bytes), a43927cecb78329ef8c13d4b57a3abfd8a47a4e7492c1cd910746b5b15ec9486 with a buffer a slot and with the heaps at 8 GiB; make metal-test, test-qwen36-kernels and the 34 tests of test-qwen36-graph pass with QWEN36_SLOT_HEAP unset and with 0",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen36-slot-heap-2026-11-28/baseline-8g.txt",
+      "sha256": "1619e43d760c111ba5146e9f5a9e6636300eb079d4885cb66837157fc6ae0431"
+    }
+  },
+  "trial": {
+    "config": {
+      "SNAP": "Qwen3.6-35B-A3B, Colibri qwen36 container, INT4 experts gs=64, 22 GB of safetensors on the internal SSD, as coli setup leaves it: no canonical.qc, no experts.qc, no MTP head",
+      "BUILD": "make -C c qwen36 METAL=1 ARCH=native (Apple clang 21.0.0, Homebrew libomp 23.1.3); the binary's SHA-256 is 07296dbd0f25378ae705b000d3d64f9fcd934823761cc4c70165934c09c9e68b",
+      "ENGINE": "the Metal graph, default kernels, QWEN36_MTP=0 (no drafts), QWEN36_PROMPT_ROWS=1024, arguments 8 8",
+      "QWEN_EXPERT_CACHE_BYTES": "8589934592: 8,589,017,088 bytes, 4,854 slots of 1,769,472 bytes",
+      "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt (476 tokens), from an empty state, then N_NEW=1024 greedy tokens",
+      "ORDER": "1 warm-up run (baseline, discarded), then baseline trial trial baseline baseline trial trial baseline, one process each",
+      "REST": "60 s, then the model's shards read once (cat model-*.safetensors > /dev/null), before every run",
+      "FILE_CACHE": "warm: the shards read just before the run; no cold-cache claim",
+      "MACHINE_STATE": "other programs open; about 7.0 GB of swap in use from an earlier experiment, and no run added more than 0.1 GB to it",
+      "MEASURED": "the engine's `Speed:` line: tokens per second over the 1,024 generated tokens",
+      "QWEN36_SLOT_HEAP": "unset: the slots cut from shared Metal heaps of 64 MiB"
+    },
+    "samples": {
+      "tok_s": [
+        25.11,
+        25.21,
+        24.81,
+        25.15
+      ]
+    },
+    "median_tok_s": 25.13,
+    "quality": {
+      "method": "SHA-256 of the 1,024 generated tokens' text, 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 in every run of both series and both arms (the 2 warm-ups, the 16 timed runs, the 4 timer runs and the 2 DUMP runs), and SHA-256 of the DUMP file (1,024 rows of logits, 1017118720 bytes), a43927cecb78329ef8c13d4b57a3abfd8a47a4e7492c1cd910746b5b15ec9486 with a buffer a slot and with the heaps at 8 GiB; make metal-test, test-qwen36-kernels and the 34 tests of test-qwen36-graph pass with QWEN36_SLOT_HEAP unset and with 0",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen36-slot-heap-2026-11-28/trial-8g.txt",
+      "sha256": "d767ae3462b9a0962765658be2115b76fc91e463c2525bff19a2ef4a516938ef"
+    }
+  },
+  "outcome": "improvement"
+}

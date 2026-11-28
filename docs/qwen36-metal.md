@@ -184,7 +184,14 @@ matrices are converted, while one named by `QWEN_DENSE_CACHE` stops the start.
 
 The routed-expert cache defaults to a sixteenth of the RAM (512 MiB on an
 8 GB Mac); `QWEN_EXPERT_CACHE_BYTES=<bytes>` changes it. A larger cache means
-fewer disk reads, as long as the rest of the working set still fits. With
+fewer disk reads, as long as the rest of the working set still fits. Its slots
+are cut from shared Metal heaps of 64 MiB (`QWEN36_SLOT_HEAP=0`: a buffer a
+slot, as before): the kernel's part of every batch grew with the number of
+buffers, which made a larger cache slower at every step. On a 32 GB M1 Max a
+cache of 8 GiB then decodes 1,024 tokens 19% faster than the default one, and
+27% faster than it did before; memory the GPU reads for the first time still
+costs once, so a short answer on a large cache that is not yet full is slower
+than on the default ([the record](experiments/qwen36-slot-heap-2026-11-28/README.md)). With
 `QWEN36_PREFETCH=1` eight more expert slots sit beside the cache (14.2 MB on
 the 35B model, see below).
 

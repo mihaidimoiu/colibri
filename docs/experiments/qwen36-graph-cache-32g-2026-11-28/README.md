@@ -63,8 +63,12 @@ Two things stand out. The misses fall by almost two thirds (37,707 to 13,236) an
 fetch time by a tenth: with the shards in the file cache a miss is a copy from RAM,
 and it is not what a decode step waits for here. And the whole loss is outside the
 timed phases, 17 ms a token more with four times the slots. What in `step()` grows
-with the cache's size was not looked for in this record: it is the next thing to
-find, and until it is found a larger cache cannot pay on this path. The prompt costs
+with the cache's size was not looked for in this record.
+[The next record](../qwen36-slot-heap-2026-11-28/README.md) found it: the kernel's
+part of every batch grows with the Metal buffers the process holds, a slot was a
+buffer, and memory the GPU reads for the first time costs once, which these 256
+tokens sat inside. With the slots cut from heaps a larger cache pays on a longer
+answer. The prompt costs
 more as well: its MoE phase takes 2,182 ms against 1,073.
 
 ## 18 GiB: one run, then stopped

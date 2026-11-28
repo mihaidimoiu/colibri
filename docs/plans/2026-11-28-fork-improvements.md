@@ -24,6 +24,7 @@ here is `qwen36`.
 - [x] 2. Metal in macOS setup
 - [x] 3. `POST /v1/embeddings` for qwen36
 - [x] 4. Performance experiment: Metal graph expert cache on 32 GB (a regression: the default holds)
+- [x] 5. Follow-ups: why a larger cache was slower, the heap fix, the Metal graph test
 
 ## 1. Stale docs and flags
 
@@ -146,6 +147,24 @@ tokens?
   token with four times the slots); the misses fall by two thirds and the fetch time
   by a tenth.
 
-Open question it leaves: what in `step()` grows with the number of cache slots. Until
-that is found a larger cache cannot pay on the Metal graph. Claims are limited to a
-warm file cache on this machine.
+Open question it left: what in `step()` grows with the number of cache slots.
+Answered in item 5.
+
+## 5. Follow-ups (asked after the four items)
+
+- [x] **What makes each step slower as the cache grows.** Two costs in the kernel's
+  part of a GPU batch, about 156 batches a token: it grows with the Metal buffers the
+  process holds (a slot was a buffer), and memory the GPU reads for the first time
+  costs once. Found with call-stack samples and a temporary per-batch timer.
+- [x] **Fix:** the cache's slots are cut from shared Metal heaps of 64 MiB
+  (`q36_tensor_new_pooled` in `c/qwen36_metal.m`; `QWEN36_SLOT_HEAP=0` restores a
+  buffer a slot). 1,024 tokens at 8 GiB: 19.7 to 25.1 tok/s (+27.5%), same tokens and
+  logits; default cache unchanged (+0.2%). Record and manifests in
+  `docs/experiments/qwen36-slot-heap-2026-11-28/`. The default cache size is not
+  changed: the first-use cost remains, so short answers on a large cache still lose.
+- [x] **Metal graph test:** `make test-qwen36-graph METAL=1` failed 2 of 34 before any
+  change here (a run on a `ref.json` was counted as decoding `N_NEW=0` tokens). Fixed
+  in `c/tests/test_qwen36_graph.py`; 34 of 34 pass.
+
+Not done, for a later item: paying the first-use cost at start-up or making it
+smaller, and whether a server that stays up should take a larger cache by default.

@@ -1,0 +1,264 @@
+===== run 8g-02-T =====
+--- 8g-02-T.before
+2026-11-28T19:14:25Z
+vm.swapusage: total = 8192.00M  used = 6927.69M  free = 1264.31M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     4102.
+Pages active:                                 450662.
+Pages inactive:                              1009070.
+Pages speculative:                               341.
+Pages throttled:                                   0.
+Pages wired down:                             177939.
+Pages purgeable:                                6799.
+--- 8g-02-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/qwen36-35b/tokenizer.json
+[enc] prompt tokens: 476 | generating 1024 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.6s | RSS after load: 4.68 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (1024 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+TTFT: 3.981 s (time to first token)
+
+PEAK RSS: 7.92 GB
+Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+Speed: 25.11 tok/s (40.8s for 1024 tokens)
+       44.70 real        13.38 user        25.12 sys
+          8501886976  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1460135  page reclaims
+                 705  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 355  voluntary context switches
+             1081066  involuntary context switches
+        198415965827  instructions retired
+        113502751301  cycles elapsed
+         12684781528  peak memory footprint
+exit=0
+--- 8g-02-T.after
+2026-11-28T19:15:09Z
+vm.swapusage: total = 8192.00M  used = 6927.69M  free = 1264.31M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   805202.
+Pages active:                                 288929.
+Pages inactive:                               299440.
+Pages speculative:                             11922.
+Pages throttled:                                   0.
+Pages wired down:                             153252.
+Pages purgeable:                                2822.
+--- 8g-02-T.out: 3916 bytes, sha256 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339
+
+===== run 8g-03-T =====
+--- 8g-03-T.before
+2026-11-28T19:16:13Z
+vm.swapusage: total = 8192.00M  used = 6927.69M  free = 1264.31M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     3974.
+Pages active:                                 410304.
+Pages inactive:                              1052901.
+Pages speculative:                               873.
+Pages throttled:                                   0.
+Pages wired down:                             157345.
+Pages purgeable:                                  89.
+--- 8g-03-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/qwen36-35b/tokenizer.json
+[enc] prompt tokens: 476 | generating 1024 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.3s | RSS after load: 5.37 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (1024 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+TTFT: 4.001 s (time to first token)
+
+PEAK RSS: 8.03 GB
+Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+Speed: 25.21 tok/s (40.6s for 1024 tokens)
+       44.29 real        13.41 user        24.62 sys
+          8620015616  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1370911  page reclaims
+                 914  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 511  voluntary context switches
+             1068053  involuntary context switches
+        196677159329  instructions retired
+        111571134503  cycles elapsed
+         12684814224  peak memory footprint
+exit=0
+--- 8g-03-T.after
+2026-11-28T19:16:57Z
+vm.swapusage: total = 8192.00M  used = 6927.69M  free = 1264.31M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   803009.
+Pages active:                                 292560.
+Pages inactive:                               305676.
+Pages speculative:                             12403.
+Pages throttled:                                   0.
+Pages wired down:                             165442.
+Pages purgeable:                                1530.
+--- 8g-03-T.out: 3916 bytes, sha256 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339
+
+===== run 8g-06-T =====
+--- 8g-06-T.before
+2026-11-28T19:21:59Z
+vm.swapusage: total = 8192.00M  used = 6927.69M  free = 1264.31M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     4391.
+Pages active:                                 468529.
+Pages inactive:                               988785.
+Pages speculative:                              1220.
+Pages throttled:                                   0.
+Pages wired down:                             177017.
+Pages purgeable:                                 696.
+--- 8g-06-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/qwen36-35b/tokenizer.json
+[enc] prompt tokens: 476 | generating 1024 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.6s | RSS after load: 4.13 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (1024 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+TTFT: 4.061 s (time to first token)
+
+PEAK RSS: 8.12 GB
+Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+Speed: 24.81 tok/s (41.3s for 1024 tokens)
+       45.31 real        13.35 user        25.70 sys
+          8721055744  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1530872  page reclaims
+                 970  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 663  voluntary context switches
+             1082166  involuntary context switches
+        200637311462  instructions retired
+        114953139553  cycles elapsed
+         12688173016  peak memory footprint
+exit=0
+--- 8g-06-T.after
+2026-11-28T19:22:44Z
+vm.swapusage: total = 8192.00M  used = 6919.69M  free = 1272.31M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   805328.
+Pages active:                                 296701.
+Pages inactive:                               313847.
+Pages speculative:                             13307.
+Pages throttled:                                   0.
+Pages wired down:                             148801.
+Pages purgeable:                                3773.
+--- 8g-06-T.out: 3916 bytes, sha256 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339
+
+===== run 8g-07-T =====
+--- 8g-07-T.before
+2026-11-28T19:23:48Z
+vm.swapusage: total = 8192.00M  used = 6919.69M  free = 1272.31M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     4310.
+Pages active:                                 426958.
+Pages inactive:                              1046964.
+Pages speculative:                               112.
+Pages throttled:                                   0.
+Pages wired down:                             152860.
+Pages purgeable:                                  54.
+--- 8g-07-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/qwen36-35b/tokenizer.json
+[enc] prompt tokens: 476 | generating 1024 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.3s | RSS after load: 5.21 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (1024 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+TTFT: 3.769 s (time to first token)
+
+PEAK RSS: 7.83 GB
+Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+Speed: 25.15 tok/s (40.7s for 1024 tokens)
+       44.39 real        13.14 user        24.74 sys
+          8406515712  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1433106  page reclaims
+                 737  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 409  voluntary context switches
+             1058927  involuntary context switches
+        197756071934  instructions retired
+        111886276741  cycles elapsed
+         12680767424  peak memory footprint
+exit=0
+--- 8g-07-T.after
+2026-11-28T19:24:32Z
+vm.swapusage: total = 8192.00M  used = 6919.69M  free = 1272.31M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   800859.
+Pages active:                                 292321.
+Pages inactive:                               304972.
+Pages speculative:                             12274.
+Pages throttled:                                   0.
+Pages wired down:                             157080.
+Pages purgeable:                                 310.
+--- 8g-07-T.out: 3916 bytes, sha256 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339
+

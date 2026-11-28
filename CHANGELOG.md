@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`make test-qwen36-graph METAL=1` passes on a Mac again.** Two of its tests failed with
+  `3072 != 0` since `DUMP` writes a row for every sampled token: their runs on a `ref.json` pass
+  `N_NEW=0` and decode the reference's tokens, and the check counted `N_NEW`. CI skips the graph on
+  its paravirtual device, so nothing showed it.
+
 - **Docs and flags that had gone stale.** `docs/gpu-parity.md` said OLMoE has no CUDA path; it has
   one, measured in `docs/cuda.md`. The Inkling family's `tools` flag and the docs said no tool
   calling; Inkling-2 calls tools, and only Inkling v1 answers 400. The headers of `cu_xb.cu` and
@@ -69,6 +74,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   backend DLL or CUDA runtime, init failure, unsupported device), with the cause on stderr,
   instead of running the whole model on the CPU at a fraction of the speed. Default off.
 ### Changed
+
+- **qwen36 on a Mac: a larger expert cache no longer slows every step.** Each slot of the Metal
+  graph's expert cache was a Metal buffer of its own, and the kernel's part of every batch the GPU
+  queue takes grew with the number of buffers, about 156 batches a decoded token. The slots are now
+  cut from shared heaps of 64 MiB. On a 32 GB M1 Max, 1,024 tokens with `QWEN_EXPERT_CACHE_BYTES`
+  at 8 GiB went from 19.7 to 25.1 tok/s, the same tokens and logits; the default cache (2 GiB
+  there) is unchanged at 21.1 to 21.2. The default size stays a sixteenth of the RAM: memory the
+  GPU reads for the first time still costs once, so a short answer on a large cache that is not
+  full yet is slower. `QWEN36_SLOT_HEAP=0` gives every slot its own buffer again
+  ([the record](docs/experiments/qwen36-slot-heap-2026-11-28/README.md)).
 
 - **qwen36, qwen38: `DUMP` writes every sampled row, `SNAP` falls back to `COLI_MODEL`.** `DUMP=<path>` used
   to keep the last token's logits only; it now appends every row a token is sampled from, raw f32,
