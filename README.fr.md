@@ -561,7 +561,7 @@ plusieurs API :
   avec streaming, réponses JSON, séquences d'arrêt et logprobs ;
 - **compatible Anthropic** : `/v1/messages`, donc Claude Code et les SDK Anthropic
   fonctionnent avec lui ;
-- **appels d'outils** sur chaque moteur de chat sauf Inkling et OLMoE, chacun dans le
+- **appels d'outils** sur chaque moteur de chat sauf Inkling v1 et OLMoE, chacun dans le
   format natif de son modèle ([le tableau par moteur](docs/api.md#tool-calling-support)) ;
 - **images en entrée** sur GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6,
   Qwen3.8-Flash-Next, Qwen3.8-27B, LFM3-VL et Mistral-Large-4 (depuis un GGUF, avec le

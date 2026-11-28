@@ -555,7 +555,7 @@ API:
   `/v1/models`, con streaming, risposte JSON, sequenze di stop e logprobs;
 - **compatibile Anthropic**: `/v1/messages`, quindi Claude Code e gli SDK di
   Anthropic funzionano con esso;
-- **tool calling** su ogni motore di chat tranne Inkling e OLMoE, ciascuno nel
+- **tool calling** su ogni motore di chat tranne Inkling v1 e OLMoE, ciascuno nel
   formato nativo del suo modello ([la tabella per motore](docs/api.md#tool-calling-support));
 - **immagini in ingresso** su GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6,
   Qwen3.8-Flash-Next, Qwen3.8-27B, LFM3-VL e Mistral-Large-4 (da un GGUF, con il

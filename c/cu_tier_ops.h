@@ -14,8 +14,8 @@
  * 12 FP8 per group, 10 f32, 11 bf16, 100 + t a ggml block type), so the tier's
  * conversions and sizes are the same. What the CUDA backend does not do it declines the
  * way the Vulkan one declines on a device without it, and the tier then does without:
- * no second device (dev2_open_env 0), no streaming (gemm_rows 0 in xb_stats), no grouped
- * step (xb_step_begin NULL). The dense chain's entries (xb_expert_entry) are CUDA's CcExpert
+ * no grouped step (xb_step_begin NULL). A second device (dev2_open_env, COLI_VK_DEV2) and
+ * streaming (gemm_rows in xb_stats, COLI_CUDA_TIER_STREAM) it does. The dense chain's entries (xb_expert_entry) are CUDA's CcExpert
  * (cuda_chain.h), not Vulkan's words. */
 #ifndef COLI_CU_TIER_OPS_H
 #define COLI_CU_TIER_OPS_H

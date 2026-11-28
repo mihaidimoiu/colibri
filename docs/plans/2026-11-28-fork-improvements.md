@@ -10,9 +10,9 @@ here is `qwen36`.
 
 - Each item ends with `make -C c check` green before it is pushed.
 - Zero compiler warnings (the upstream rule in `CONTRIBUTING.md`).
-- This fork's `main` is 423 commits behind upstream `dev` (`JustVugg/colibri`), checked
-  2026-11-28. The work is based on `main` as it stands; the four findings below were
-  re-checked on upstream `dev` and are still open there.
+- Upstream `dev` (`JustVugg/colibri`, 423 commits ahead on 2026-11-28) is merged into
+  `main` first, so the work sits on current upstream code and all four findings were
+  checked there.
 - The Qwen3.6-35B weights are not on this machine yet. Real-model checks need about
   23 GB of download (`Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64`) plus about 19 GB of
   generated `canonical.qc` / `experts.qc`.
@@ -20,28 +20,28 @@ here is `qwen36`.
 ## Progress
 
 - [ ] 0. Baseline: `make -C c check` passes on untouched `main`
-- [ ] 1. Stale docs and flags
+- [x] 1. Stale docs and flags
 - [ ] 2. Metal in macOS setup
 - [ ] 3. `POST /v1/embeddings` for qwen36
 - [ ] 4. Performance experiment: Metal graph expert cache on 32 GB
 
 ## 1. Stale docs and flags
 
-- [ ] **OLMoE CUDA.** `docs/gpu-parity.md` says "no CUDA path" (table row and bullet),
+- [x] **OLMoE CUDA.** `docs/gpu-parity.md` says "no CUDA path" (table row and bullet),
   but `c/Makefile` links the CUDA chain into `olmoe` and `docs/cuda.md` ("OLMoE on the
   card") measures it. Point the cell and the bullet at `cuda.md`; no number invented
   for this page's method.
-- [ ] **Inkling tools.** Inkling v1 answers HTTP 400 to tools; Inkling-2 renders and
+- [x] **Inkling tools.** Inkling v1 answers HTTP 400 to tools; Inkling-2 renders and
   parses them (`render_chat_inkling2`, `parse_inkling2_tool_calls` in
   `c/openai_server.py`).
-  - [ ] `c/family_registry.py`: `tools=True` for the inkling family, with a comment that
+  - [x] `c/family_registry.py`: `tools=True` for the inkling family, with a comment that
     v1 checkpoints refuse. The flag is descriptive only (it feeds `public_metadata`).
-  - [ ] `c/tests/test_family_registry.py`
+  - [x] `c/tests/test_family_registry.py`
     (`test_tools_capability_matches_what_the_renderer_actually_does`): a family
     supports tools when any of its renderers accepts them.
-  - [ ] `docs/api.md` tool table and the HTTP 400 paragraph, `docs/SETTINGS.md`,
+  - [x] `docs/api.md` tool table and the HTTP 400 paragraph, `docs/SETTINGS.md`,
     `README.md` and the ten translated READMEs: "Inkling-2 yes, Inkling v1 no".
-- [ ] **CUDA tier comments.** `c/cu_xb.cu` and `c/cu_tier_ops.h` headers say the CUDA
+- [x] **CUDA tier comments.** `c/cu_xb.cu` and `c/cu_tier_ops.h` headers say the CUDA
   tier has no second device and no streaming; both exist (`cu_dev2_open_env`,
   `cu_stream_on`). Keep "no grouped step" (`cu_xb_step_begin` returns NULL) and the
   low-bit formats note.

@@ -547,7 +547,7 @@ donde la terminal dibuja sixel (Terminal de Windows, foot, WezTerm). Se conecta 
   con streaming, respuestas JSON, secuencias de parada y logprobs;
 - **compatible con Anthropic**: `/v1/messages`, así que Claude Code y los SDK de
   Anthropic funcionan con él;
-- **llamadas a herramientas** en cada motor de chat excepto Inkling y OLMoE, cada una
+- **llamadas a herramientas** en cada motor de chat excepto Inkling v1 y OLMoE, cada una
   en el formato nativo de su modelo ([la tabla por motor](docs/api.md#tool-calling-support));
 - **imágenes de entrada** en GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6,
   Qwen3.8-Flash-Next, Qwen3.8-27B, LFM3-VL y Mistral-Large-4 (desde un GGUF, con el

@@ -1480,7 +1480,11 @@ FAMILIES = (
         limits=FamilyLimits(8192, 1048576, 1024, 16384, 16, 8, "CTX_MAX"),
         # image: Inkling-2's pictures (expand_inkling2_images); the engine says CAPS vision=1
         # only when it loaded the tower, and Inkling's handshake says nothing (text)
-        capabilities=FamilyCapabilities(False, False, True, True, image=True),
+        # tools=True: Inkling-2 checkpoints render and parse tool calls
+        # (render_chat_inkling2, parse_inkling2_tool_calls). An Inkling v1 checkpoint of
+        # the same family still answers HTTP 400 to them (render_chat_inkling); the flag
+        # is descriptive and says what the family can do, not what every checkpoint does.
+        capabilities=FamilyCapabilities(True, False, True, True, image=True),
         has_gateway_adapter=True,
         tune_prompt_template="<|user|>{prompt}<|assistant|>",
     ),

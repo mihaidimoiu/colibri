@@ -335,7 +335,7 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 
 - **OpenAI 互換**：`/v1/chat/completions`、`/v1/completions`、`/v1/models`。ストリーミング、JSON での応答、停止シーケンス、logprobs に対応しています。
 - **Anthropic 互換**：`/v1/messages`。Claude Code や Anthropic の SDK をそのまま接続できます。
-- **ツール呼び出し**：Inkling と OLMoE を除くすべてのチャットエンジンで、それぞれのモデルのネイティブ形式で行います（[エンジンごとの表](docs/api.md#tool-calling-support)）。
+- **ツール呼び出し**：Inkling v1 と OLMoE を除くすべてのチャットエンジンで、それぞれのモデルのネイティブ形式で行います（[エンジンごとの表](docs/api.md#tool-calling-support)）。
 - **画像入力**：GLM-5.3-Flash、DeepSeek V4.1 Flash、MiMo-V2.6、Qwen3.8-Flash-Next、Qwen3.8-27B、LFM3-VL、Mistral-Large-4（GGUF の場合は隣に `mmproj` ファイルを置く）で使えます。`coli chat` のメッセージ内のパス、`coli web` や `coli ui` での添付、または `image_url` パートで渡します。
 - **ドキュメント入力**：すべてのチャットエンジンで、`coli chat` の `/file PATH`（または `coli chat --file PATH`）は、次のメッセージと一緒にテキストファイルまたは PDF のテキストを送ります。そのように指定されたファイルだけが読まれ、メッセージの中のパスは読まれません。ファイルは通常のファイルで、テキストの拡張子か `.pdf` を持ち、64 MiB 以内かつ 200 万文字以内でなければなりません。PDF は、時間とメモリの制限付きの別プロセスで、`pdftotext`（poppler）または `pypdf` により解析されます。
 - **画像出力**：Qwen-Image-2.1 で `POST /v1/images/generations` から生成します。`coli chat` ではターミナル内に描画されます（[qwen-image.md](docs/qwen-image.md)）。

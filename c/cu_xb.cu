@@ -11,8 +11,9 @@
  * expert_act.comp's and expert_act_v4.comp's.
  *
  * The dense chain's expert table (xb_expert_entry): the CUDA chain's CcExpert entries (cc_moe).
- * Not here yet, declined as a Vulkan device without them declines: a second device, streaming's
- * sub-batches and the grouped step (gemm_rows 0), the low-bit formats 200-203 (no device form). */
+ * A second device (cu_dev2_open_env, COLI_VK_DEV2) and streaming's sub-batches (cu_stream_on,
+ * COLI_CUDA_TIER_STREAM) are here. Not here yet, declined as a Vulkan device without them
+ * declines: the grouped step (cu_xb_step_begin NULL), the low-bit formats 200-203 (no device form). */
 #include "backend_cuda.h"
 #include "backend_gpu_compat.h"
 #include "cuda_bd.cuh"

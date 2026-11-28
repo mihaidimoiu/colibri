@@ -1234,21 +1234,35 @@ class FamilyRegistryTest(unittest.TestCase):
         tool = [{"type": "function",
                  "function": {"name": "f", "description": "d",
                               "parameters": {"type": "object", "properties": {}}}}]
+        # A family whose checkpoints do not all share one renderer: Inkling v1 refuses
+        # tools and Inkling-2 takes them (chat_flavor picks between the two). The flag
+        # says what the family can do, so one renderer that accepts is a yes.
+        more = {"inkling": ("render_chat_inkling2",)}
         for family in FAMILIES:
-            renderer = getattr(openai_server, f"render_chat_{family.id}", None)
-            if renderer is None:          # kimi/deepseek build their payload in C
+            names = (f"render_chat_{family.id}",) + more.get(family.id, ())
+            answers = []                  # per renderer: True accepts, False refuses
+            for name in names:
+                renderer = getattr(openai_server, name, None)
+                if renderer is None:      # kimi/deepseek build their payload in C
+                    continue
+                try:
+                    renderer(probe, tools=tool)
+                    answers.append(True)
+                except openai_server.APIError as exc:
+                    answers.append(getattr(exc, "code", None) != "unsupported_parameter")
+                except Exception:         # nothing else here is a capability answer
+                    continue
+            if not answers:
                 continue
-            refused = False
-            try:
-                renderer(probe, tools=tool)
-            except openai_server.APIError as exc:
-                refused = getattr(exc, "code", None) == "unsupported_parameter"
-            except Exception:             # nothing else here is a capability answer
-                continue
+            accepted = any(answers)
             self.assertEqual(
-                family.capabilities.tools, not refused,
-                f"{family.id}: registry says tools={family.capabilities.tools} but the "
-                f"renderer {'refuses' if refused else 'accepts'} them")
+                family.capabilities.tools, accepted,
+                f"{family.id}: registry says tools={family.capabilities.tools} but "
+                f"{'a renderer accepts' if accepted else 'every renderer refuses'} them")
+        # both Inkling renderers answered: the entry above is not a silent skip
+        with self.assertRaises(openai_server.APIError):
+            openai_server.render_chat_inkling(probe, tools=tool)
+        openai_server.render_chat_inkling2(probe, tools=tool)
 
     def test_a_reasoning_family_gets_more_room_than_a_single_answer(self):
         """Chi ragiona deve avere un budget interattivo piu' largo del default.

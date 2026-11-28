@@ -275,7 +275,8 @@ Known limitations, current build:
 | GLM-5.2 (`colibri`) | yes | yes | `<tool_call>` blocks |
 | GLM-5.3-Flash | yes | yes | `<tool_call>` blocks, with the 5.3 declaration block |
 | DeepSeek V4 | yes | yes | native DSML tool-call blocks |
-| Inkling | no | no | active tool declarations/choices return HTTP 400 |
+| Inkling (v1) | no | no | active tool declarations/choices return HTTP 400 |
+| Inkling-2 | yes | yes | native `<|content_invoke_tool_json|>` parts, declared in a `tool_declare` system message |
 | Kimi K3 | yes | yes | native XTML `tools`/`call`/`argument` blocks (#1143) |
 | MiMo-V2.6 | yes | yes | native `<tools>` / `<tool_call>` blocks |
 | Qwen3.6 | yes | yes | native `<tool_call>`/`<tool_response>` blocks, the same XML-ish form as Qwen3.8 |
@@ -307,7 +308,7 @@ it, and no renderer filters tokens or forces the sampler, so a model that
 answers in prose anyway has done nothing the API said was impossible.
 Grammar forcing is not a remedy: that path feeds a draft the engine then
 verifies, so a schema the engine cannot compile costs the speedup and nothing
-else. An engine with no tool block to attach the instruction to (Inkling, OLMoE
+else. An engine with no tool block to attach the instruction to (Inkling v1, OLMoE
 without `COLI_TOOL_FALLBACK=1`) answers HTTP 400 rather than accept the choice
 and ignore it.
 

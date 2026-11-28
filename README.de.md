@@ -547,7 +547,7 @@ APIs:
   mit Streaming, JSON-Antworten, Stop-Sequenzen und Logprobs;
 - **Anthropic-kompatibel**: `/v1/messages`, sodass Claude Code und die Anthropic-SDKs
   damit arbeiten;
-- **Tool Calling** auf jeder Chat-Engine außer Inkling und OLMoE, jeweils im nativen
+- **Tool Calling** auf jeder Chat-Engine außer Inkling v1 und OLMoE, jeweils im nativen
   Format des Modells ([die Tabelle pro Engine](docs/api.md#tool-calling-support));
 - **Bilder als Eingabe** bei GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6,
   Qwen3.8-Flash-Next, Qwen3.8-27B, LFM3-VL und Mistral-Large-4 (aus einem GGUF, mit der

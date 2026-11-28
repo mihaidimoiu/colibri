@@ -570,7 +570,7 @@ dengan beberapa API:
   `/v1/models`, dengan streaming, reply JSON, stop sequences, dan logprobs;
 - **kompatibel dengan Anthropic**: `/v1/messages`, sehingga Claude Code dan SDK
   Anthropic dapat digunakan dengannya;
-- **tool calling** pada setiap engine chat kecuali Inkling dan OLMoE, masing-masing
+- **tool calling** pada setiap engine chat kecuali Inkling v1 dan OLMoE, masing-masing
   dalam format native modelnya
   ([tabel per-engine](docs/api.md#tool-calling-support));
 - **input gambar** pada GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6,

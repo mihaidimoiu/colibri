@@ -22,7 +22,7 @@ performance and 8 efficiency cores) and 62 GB of RAM, on Linux.
 | Qwen3.6-35B-A3B, GGUF Q4_K_M (21 GB) | 89-91 / 13.3-13.4 | 979-1067 / 73.9-74.4 | 882-941 / 97.8-98.4 |
 | Qwen3.8 Flash Next, GGUF IQ2_XS (64 GB) | 27.5-28.0 / 9.3-9.9 | 95.9-97.4 / 58.3-61.0 | 98.1-99.2 / 59.2-63.4 |
 | DeepSeek V4 Flash, GGUF UD-IQ1_S (82.5 GB) | 7.8 / 2.68 | 21.4-21.9 / 6.88-7.00 | 23.2-24.4 / 7.79-8.14 |
-| OLMoE-1B-7B, GGUF Q4_K_M (4 GB) | 94-97 / 41.0-42.7 | 2835-3170 / 205.9-206.3 | no CUDA path |
+| OLMoE-1B-7B, GGUF Q4_K_M (4 GB) | 94-97 / 41.0-42.7 | 2835-3170 / 205.9-206.3 | not measured in this session ([cuda.md](cuda.md#olmoe-on-the-card-olmoe_cuda_chainh)) |
 
 Each cell is prefill / decode in tok/s, over runs 2 to 4 (the first run is left out because
 some engines still fill their caches then). On CUDA, Qwen3.6 and Qwen3.8 run their dense
@@ -42,7 +42,9 @@ its attention core there too (`COLI_CUDA_ATTN_BATCH`).
   6.9-7.0, prompt 23-24 against 21-22. The attention core, the indexer and the
   hyper-connection mixes run on the card there too (`COLI_CUDA_ATTN_BATCH`, on by default for a
   GGUF whose dense part the card holds); without them CUDA read a prompt at 18-19.
-- **OLMoE** has no CUDA path; Vulkan's chain runs it at 206 tok/s.
+- **OLMoE** was not run on CUDA in this session; Vulkan's chain runs it at 206 tok/s. Its
+  CUDA chain (`olmoe_cuda_chain.h`) is measured on its own in
+  [cuda.md](cuda.md#olmoe-on-the-card-olmoe_cuda_chainh).
 - **Kimi K3** UD-IQ1_S (594 GB) was measured in two other sessions on this machine, with the
   same method: 0.4-0.5 / 0.18-0.22 on the CPU, 1.0 / 0.28 on Vulkan and 0.6 / 0.26 on CUDA.
   Most of its experts come from the disk, which sets the pace. The experts' shards now read
