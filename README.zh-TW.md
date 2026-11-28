@@ -459,6 +459,7 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
   `/v1/models`，支援串流、JSON 回覆、停止序列與 logprobs；
 - **相容 Anthropic**：`/v1/messages`，因此 Claude Code 與 Anthropic
   SDK 都能直接連上它；
+- **嵌入**：Qwen3.6 上的 `/v1/embeddings`，取聊天模型自身隱藏狀態的池化結果，而不是專門訓練的嵌入模型（[向量是什麼](docs/api.md#embeddings-v1embeddings)）；
 - **工具呼叫**：除了 Inkling v1 與 OLMoE 之外的所有聊天引擎都支援，各自使用其模型的原生格式
   （[各引擎對照表](docs/api.md#tool-calling-support)）；
 - **圖片輸入**：支援 GLM-5.3-Flash、DeepSeek V4.1 Flash、MiMo-V2.6、

@@ -81,6 +81,34 @@
         }
       }
     },
+    "/v1/embeddings": {
+      "post": {
+        "tags": ["Inference"],
+        "summary": "Create embeddings",
+        "description": "Embed one or more inputs in the OpenAI embeddings shape, on an engine that returns embeddings (`embeddings` in the model's `capabilities`; today Qwen3.6 outside its Metal graph). A vector is the chat model's own final hidden state, pooled over the input's tokens and L2-normalised: not the output of a model trained to embed. Other engines answer 400 `unsupported_endpoint`.",
+        "operationId": "createEmbedding",
+        "security": [{ "bearerAuth": [] }, { "apiKeyAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/EmbeddingRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One embedding per input, in the order given.",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/EmbeddingList" } }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/QueueFull" }
+        }
+      }
+    },
     "/v1/messages": {
       "post": {
         "tags": ["Inference"],
@@ -280,6 +308,31 @@
           "cache_slot": { "type": "integer", "minimum": 0, "maximum": 15 }
         }
       },
+      "EmbeddingRequest": {
+        "type": "object",
+        "required": ["model", "input"],
+        "properties": {
+          "model": { "type": "string" },
+          "input": {
+            "description": "A text, up to 64 texts, one list of token ids, or up to 64 lists of token ids. Text is tokenized as a prompt with no chat template.",
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "array", "minItems": 1, "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
+              { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0 } },
+              { "type": "array", "minItems": 1, "maxItems": 64, "items": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0 } } }
+            ]
+          },
+          "encoding_format": { "type": "string", "enum": ["float", "base64"], "default": "float" },
+          "dimensions": { "type": "integer", "description": "Accepted only when equal to the model's `embedding_dimensions`." },
+          "colibri": {
+            "type": "object",
+            "properties": {
+              "pooling": { "type": "string", "enum": ["mean", "last"], "default": "mean" }
+            }
+          },
+          "cache_slot": { "type": "integer", "minimum": 0, "maximum": 15 }
+        }
+      },
       "AnthropicMessageRequest": {
         "type": "object",
         "required": ["model", "max_tokens", "messages"],
@@ -332,6 +385,46 @@
           "model": { "type": "string" },
           "choices": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
           "usage": { "$ref": "#/components/schemas/Usage" }
+        }
+      },
+      "EmbeddingList": {
+        "type": "object",
+        "properties": {
+          "object": { "type": "string", "const": "list" },
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "object": { "type": "string", "const": "embedding" },
+                "index": { "type": "integer" },
+                "embedding": {
+                  "description": "The L2-normalised vector as numbers, or with `encoding_format: \"base64\"` its little-endian float32 bytes in base64.",
+                  "oneOf": [
+                    { "type": "array", "items": { "type": "number" } },
+                    { "type": "string" }
+                  ]
+                }
+              }
+            }
+          },
+          "model": { "type": "string" },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "prompt_tokens": { "type": "integer" },
+              "total_tokens": { "type": "integer" }
+            }
+          },
+          "colibri": {
+            "type": "object",
+            "properties": {
+              "pooling": { "type": "string", "enum": ["mean", "last"] },
+              "normalized": { "type": "boolean" },
+              "dimensions": { "type": "integer" },
+              "source": { "type": "string" }
+            }
+          }
         }
       },
       "AnthropicMessage": {

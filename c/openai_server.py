@@ -156,6 +156,15 @@ def _engine_error(fields, message):
         head = reason.split(":", 1)[0] if ":" in reason else ""
         param = head if head and " " not in head else "questions"
         return APIError(422, reason, param, "invalid_question")
+    if fields and fields[0] == "EMBED_INVALID":
+        # An embedding input the engine refuses (no tokens, ids outside the vocabulary):
+        # the caller's mistake, answered as the other /v1/embeddings validation errors.
+        reason = " ".join(fields[1:]) or "The engine refused the input."
+        return APIError(400, f"`input`: {reason}.", "input", "invalid_value")
+    if fields and fields[0] == "EMBED_UNSUPPORTED":
+        reason = " ".join(fields[1:]) or "this engine returns no embeddings"
+        return APIError(400, f"This engine returns no embeddings: {reason}.", "model",
+                        "unsupported_endpoint")
     if fields and fields[0] == "CONTEXT_EXCEEDED":
         # Two spellings of the same frame. colibri and deepseek_v4 write the
         # original `CONTEXT_EXCEEDED <used> <limit>`; qwen36 and qwen38 write
@@ -7395,8 +7404,20 @@ def engine_chats(engine):
     return getattr(engine, "chats", True) is not False
 
 
+def engine_embeds(engine):
+    """The engine announced embed=<dim>: /v1/embeddings goes to it as EMBED frames."""
+    return int(getattr(engine, "embed_dim", 0) or 0) > 0
+
+
+# POST /v1/embeddings: the inputs one request may carry, and the largest vector an
+# engine's EMBEDDING frame may announce (float32 values; the hidden sizes served are
+# in the thousands).
+MAX_EMBEDDING_INPUTS = 64
+MAX_EMBEDDING_DIM = 1 << 16
+EMBEDDING_POOLINGS = {"mean": 0, "last": 1}
+
 # Request-scoped frames that show the engine is still working on that request.
-_PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION"))
+_PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION", "EMBEDDING"))
 
 
 class _Pending:
@@ -7578,6 +7599,10 @@ class Engine:
         # does (Clef), so the record carries the caller's values, not the gateway's
         # defaults (systemone_decision_record). None: the default form.
         self.decide_record = self.caps.get("decide_record")
+        # embed=<dim>: the engine answers EMBED with vectors of that size
+        # (/v1/embeddings). Anything else, or nothing, is an engine that does not.
+        embed = self.caps.get("embed") or ""
+        self.embed_dim = int(embed) if embed.isdigit() and 0 < int(embed) <= MAX_EMBEDDING_DIM else 0
         self.dispatcher = threading.Thread(target=self._dispatch_stdout,
                                            name="colibri-stdout", daemon=True)
         self.dispatcher.start()
@@ -7888,6 +7913,19 @@ class Engine:
                         entry = self.pending.get(request_id)
                     if entry is not None and entry.failed is None:
                         entry.events.put(("decision", data))
+                elif kind == "EMBEDDING" and len(fields) == 4:
+                    # An engine's answer to EMBED: <dim> little-endian float32, then DONE.
+                    request_id = fields[1]
+                    dim, size = int(fields[2]), int(fields[3])
+                    if not 0 < dim <= MAX_EMBEDDING_DIM or size != 4 * dim:
+                        raise RuntimeError("invalid engine EMBEDDING size")
+                    data = self._read_exact(size)
+                    if self._read_exact(1) != b"\n":
+                        raise RuntimeError("invalid engine EMBEDDING terminator")
+                    with self.pending_lock:
+                        entry = self.pending.get(request_id)
+                    if entry is not None and entry.failed is None:
+                        entry.events.put(("embedding", data))
                 elif kind == "ACCEPT" and len(fields) >= 3:
                     # #597: the engine validated the submission (fits context) before prefill.
                     # Keep it pending — DATA/DONE still follow — and let generate() commit the
@@ -8074,6 +8112,67 @@ class Engine:
                 except (UnicodeDecodeError, ValueError) as error:
                     raise RuntimeError(f"the engine sent an unreadable DECISION ({error})") from error
                 return parsed, value
+            elif kind == "accept":
+                continue
+            else:
+                raise value
+
+    def embed(self, item, pooling="mean", cache_slot=0):
+        """One EMBED round trip: a text or a list of token ids out, its vector back.
+
+        Returns (vector, stats): the EMBEDDING payload, `embed_dim` little-endian
+        float32 as the engine wrote them, and the DONE line's statistics (the
+        input's token count in `prompt_tokens`). An input the engine refuses raises
+        the APIError its ERROR names; anything else it reports is a RuntimeError. As
+        for a decision no CANCEL is sent: an embedding is one forward pass, and the
+        admission is held until the engine's terminal frame either way."""
+        if not self.embed_dim:
+            raise APIError(400, "This engine returns no embeddings.", "model", "unsupported_endpoint")
+        if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
+            raise APIError(400, "Invalid cache slot.", "cache_slot")
+        token_ids = isinstance(item, list)
+        payload = (" ".join(map(str, item)).encode("ascii") if token_ids
+                   else item.encode("utf-8"))
+        pending = _Pending(False)
+        with self.pending_lock:
+            if self.closed:
+                raise RuntimeError("colibri engine is shutting down")
+            if self.dispatcher_error is not None:
+                raise RuntimeError(f"colibri engine dispatcher stopped: {self.dispatcher_error}") \
+                    from self.dispatcher_error
+            if self.process.poll() is not None:
+                raise RuntimeError("colibri engine is not running")
+            request_id = str(self.next_request_id)
+            self.next_request_id += 1
+            self.pending[request_id] = pending
+        try:
+            with self.write_lock:
+                if self.process.poll() is not None:
+                    raise RuntimeError("colibri engine is not running")
+                try:
+                    _write_all(self.process.stdin,
+                               f"EMBED {request_id} {cache_slot} {len(payload)} "
+                               f"{EMBEDDING_POOLINGS[pooling]} {int(token_ids)}\n".encode()
+                               + payload + b"\n", "EMBED")
+                    self.process.stdin.flush()
+                except OSError as error:
+                    raise RuntimeError(f"failed to write EMBED to the engine ({error})") from error
+        except Exception:
+            with self.pending_lock:
+                self.pending.pop(request_id, None)
+            raise
+        vector = None
+        while True:
+            kind, value = pending.events.get()
+            if kind == "embedding":
+                vector = value
+            elif kind == "done":
+                if vector is None:
+                    raise RuntimeError("the engine finished an EMBED without an EMBEDDING")
+                if len(vector) != 4 * self.embed_dim:
+                    raise RuntimeError(f"the engine sent an EMBEDDING of {len(vector) // 4} values "
+                                       f"after announcing embed={self.embed_dim}")
+                return vector, value
             elif kind == "accept":
                 continue
             else:
@@ -8427,7 +8526,7 @@ def engine_alive(engine):
 # The endpoints that only make sense for a chat model, refused with a pointer
 # when the model draws images instead.
 TEXT_ENDPOINTS = ("/v1/chat/completions", "/v1/completions", "/v1/messages",
-                  "/v1/messages/count_tokens", "/v1/systemone")
+                  "/v1/messages/count_tokens", "/v1/systemone", "/v1/embeddings")
 ANTHROPIC_ENDPOINTS = ("/v1/messages", "/v1/messages/count_tokens")
 # Anthropic's error `type` follows the HTTP status; any other 5xx is api_error.
 ANTHROPIC_ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error",
@@ -8437,7 +8536,7 @@ ANTHROPIC_ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_erro
 # The endpoints that generate or score text with a language model, refused with a
 # pointer to /v1/systemone when the model is a decision engine (chat=0).
 GENERATING_ENDPOINTS = ("/v1/chat/completions", "/v1/completions", "/v1/messages",
-                        "/v1/messages/count_tokens")
+                        "/v1/messages/count_tokens", "/v1/embeddings")
 IMAGE_OPTION_KEYS = ("default_width", "default_height", "default_steps", "min_side",
                      "max_side", "multiple")
 
@@ -8558,6 +8657,8 @@ class APIServer(ThreadingHTTPServer):
             # vLLM and LiteLLM clients). Without it they assume a window the engine does
             # not have (Hermes: 128k), compact too late and end in context_length_exceeded.
             entry["context_length"] = entry["max_model_len"] = int(limit)
+        if "embeddings" in entry["capabilities"]:
+            entry["embedding_dimensions"] = int(self.engine.embed_dim)
         if is_image_engine(self.engine):
             info = getattr(self.engine, "info", None) or {}
             entry["image"] = {key: info.get(key) for key in IMAGE_OPTION_KEYS}
@@ -8590,7 +8691,8 @@ class APIServer(ThreadingHTTPServer):
             return ["image_generation"]
         if engine_decides(self.engine) and not engine_chats(self.engine):
             return ["systemone", "decision"]
-        return ["chat", "systemone"]
+        # embeddings: the engine announced embed=<dim> (POST /v1/embeddings)
+        return ["chat", "systemone"] + (["embeddings"] if engine_embeds(self.engine) else [])
 
     def jev_model_card(self):
         """The served model as Jev's GET /v1/models lists it. colibri does not know a
@@ -9272,6 +9374,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.completion(body, request_id)
             elif path == "/v1/systemone":
                 self.systemone(body, request_id)
+            elif path == "/v1/embeddings":
+                self.embeddings(body, request_id)
             elif path == "/v1/messages":
                 self.anthropic_messages(body, request_id)
             elif path == "/v1/messages/count_tokens":
@@ -9751,6 +9855,121 @@ class APIHandler(BaseHTTPRequestHandler):
         if isinstance(engine_ms, (int, float)) and math.isfinite(engine_ms):
             headers["x-colibri-engine-ms"] = str(round(engine_ms, 1))
         self.send_json(200, reply, request_id, headers)
+
+    # ------------------------------------------------------------- embeddings
+    #
+    # POST /v1/embeddings, the OpenAI shape. A vector is the served chat model's own
+    # final hidden state, pooled over the input and L2-normalised by the engine
+    # (EMBED, docs/serve_protocol.md): not the output of a model trained to embed.
+    # The engine reads each input from position 0 on the request's slot, so the
+    # conversation that slot held is read again at its next turn.
+    def _embedding_inputs(self, body):
+        """`input` as a list of items, each a non-empty string or a non-empty list of
+        token ids: a string, a list of strings, a list of ids, or a list of id lists."""
+        given = body.get("input")
+
+        def is_id(value):
+            return type(value) is int and value >= 0
+
+        if isinstance(given, str):
+            items = [given]
+        elif isinstance(given, list) and given and all(is_id(v) for v in given):
+            items = [given]
+        elif isinstance(given, list) and given and all(isinstance(v, str) for v in given):
+            items = list(given)
+        elif isinstance(given, list) and given and all(
+                isinstance(v, list) and v and all(is_id(t) for t in v) for v in given):
+            items = list(given)
+        else:
+            raise APIError(400, "`input` must be a non-empty string, a list of non-empty strings, "
+                                "a list of token ids, or a list of token id lists.", "input")
+        if len(items) > MAX_EMBEDDING_INPUTS:
+            raise APIError(400, f"`input` carries {len(items)} items; one request takes at most "
+                                f"{MAX_EMBEDDING_INPUTS}.", "input", "invalid_value")
+        for index, item in enumerate(items):
+            if isinstance(item, str) and (not item or "\0" in item):
+                raise APIError(400, f"`input[{index}]` must be a non-empty string without NUL "
+                                    "characters.", "input", "invalid_value")
+        return items
+
+    def embeddings(self, body, request_id):
+        import base64
+        import struct
+        engine = self.server.engine
+        if not engine_embeds(engine):
+            try:
+                family_embeds = family_by_id(ARCH).capabilities.embeddings
+            except Exception:
+                family_embeds = False
+            if family_embeds:
+                # the family's engine has the path and this one did not announce it
+                raise APIError(400, f"`{self.server.model_id}` returns no embeddings as it is "
+                                    "running: its engine did not announce them (Qwen3.6's Metal "
+                                    "graph keeps no hidden states; start the server with "
+                                    "COLI_METAL=0 for the CPU engine, which does).",
+                               "model", "unsupported_endpoint")
+            raise APIError(400, f"`{self.server.model_id}` returns no embeddings: its engine has "
+                                "no embedding path.", "model", "unsupported_endpoint")
+        dim = int(engine.embed_dim)
+        items = self._embedding_inputs(body)
+        encoding = body.get("encoding_format", "float")
+        if encoding not in ("float", "base64"):
+            raise APIError(400, "`encoding_format` must be \"float\" or \"base64\".",
+                           "encoding_format", "invalid_value")
+        dimensions = body.get("dimensions")
+        if dimensions is not None and (type(dimensions) is not int or dimensions != dim):
+            # a shorter vector is only meaningful from a model trained for it
+            raise APIError(400, f"`dimensions` must be {dim}, the size of this model's hidden "
+                                "state: its vectors are not trained to be cut shorter.",
+                           "dimensions", "invalid_value")
+        options = body.get("colibri")
+        if options is not None and not isinstance(options, dict):
+            raise APIError(400, "`colibri` must be an object.", "colibri")
+        pooling = (options or {}).get("pooling", "mean")
+        if pooling not in EMBEDDING_POOLINGS:
+            raise APIError(400, "`colibri.pooling` must be \"mean\" or \"last\".",
+                           "colibri.pooling", "invalid_value")
+        cache_slot = body.get("cache_slot")
+        if cache_slot is not None and (type(cache_slot) is not int
+                                       or not 0 <= cache_slot < self.server.kv_slots):
+            raise APIError(400, "Invalid cache slot.", "cache_slot")
+        started = time.time()
+        data, tokens = [], 0
+        with self.server.scheduler.admit(self.client_disconnected, cache_slot) as admission:
+            queue_wait, cache_slot = admission
+            call = time.monotonic()
+            try:
+                for index, item in enumerate(items):
+                    if index and self.client_disconnected():
+                        raise ClientCancelled()
+                    try:
+                        raw, stats = engine.embed(item, pooling, cache_slot)
+                    except APIError as error:
+                        if error.code == "context_length_exceeded":
+                            used, limit = getattr(error, "context", None) or ("?", "the context")
+                            raise APIError(400, f"`input[{index}]` is {used} tokens and this "
+                                                f"model's context holds {limit}.",
+                                           "input", "context_length_exceeded") from None
+                        if error.param == "input":
+                            raise APIError(error.status,
+                                           error.message.replace("`input`", f"`input[{index}]`", 1),
+                                           "input", error.code) from None
+                        raise
+                    tokens += int(stats.get("prompt_tokens") or 0)
+                    if encoding == "base64":
+                        embedding = base64.b64encode(raw).decode("ascii")
+                    else:
+                        embedding = list(struct.unpack(f"<{dim}f", raw))
+                    data.append({"object": "embedding", "index": index, "embedding": embedding})
+            finally:
+                self.server.scheduler.observe_timing("engine_call_seconds", time.monotonic() - call)
+        reply = {"object": "list", "data": data, "model": self.server.model_id,
+                 "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+                 "colibri": {"pooling": pooling, "normalized": True, "dimensions": dim,
+                             "source": "final hidden state of the chat model"}}
+        self.send_json(200, reply, request_id,
+                       {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000)),
+                        "x-colibri-elapsed-ms": str(round((time.time() - started) * 1000))})
 
     # ------------------------------------------------------------- images
     #

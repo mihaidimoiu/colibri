@@ -53,6 +53,25 @@ SNAP=~/Models/qwen36_i4_gs64 TOK=~/Models/qwen36_i4_gs64/tokenizer.json \
 N_NEW=200 ./c/qwen36 256 4 prompt.txt
 ```
 
+## Embeddings (`/v1/embeddings`)
+
+The engine answers the serve protocol's `EMBED` command
+([serve_protocol.md](serve_protocol.md)), which `POST /v1/embeddings` uses
+([api.md](api.md#embeddings-v1embeddings)): one prefill of the input from position 0, no
+decode, and the final-normed hidden state of its tokens (the rows the LM head reads)
+pooled and L2-normalised. The mean of every token by default, the last token on request.
+The vector has the model's hidden size (2048 for Qwen3.6-35B-A3B), and one input gives
+the same bytes every time. This is the chat model's own state, not a model trained to
+embed: good for ranking texts against each other, not for absolute similarity scores.
+
+It runs on the CPU engine and beside the Vulkan and CUDA chains, which hand back every
+row when asked. The Metal graph returns the last row's logits and keeps no hidden
+states, so under it the engine does not announce `embed` in its `CAPS` line and the
+gateway answers `unsupported_endpoint`; `COLI_METAL=0` runs the CPU engine, which does.
+A request restarts the conversation its slot held, as a Clef decision does.
+`make -C c qwen36-embed-serve-check` runs the engine's checks on a fixture the test
+writes; `c/tests/test_embeddings_api.py` runs the gateway's.
+
 ## CPU prefill batching
 
 On AVX2/FMA CPUs, dense int8 projections process two prompt rows per weight

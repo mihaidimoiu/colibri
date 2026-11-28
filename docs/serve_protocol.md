@@ -51,6 +51,12 @@ decides natively says `decide=1` alone (qwen36 with Clef's head). `decide_record
 asks for the record in its raw form, the caller's own values (docs/systemone.md,
 "Decision engines").
 
+`embed=<dim>`: the engine takes `EMBED` (below) and answers with vectors of `<dim>`
+values, the size of the model's hidden state; the gateway then serves
+`POST /v1/embeddings` and never sends `EMBED` to an engine that did not say so.
+qwen36 says it everywhere but under its Metal graph, which returns the last row's
+logits and keeps no hidden states (`COLI_METAL=0` runs the CPU engine, which says it).
+
 An engine that cannot load its model says why on this channel, instead of
 `READY`, and exits:
 
@@ -78,6 +84,7 @@ IMAGE <id> <bytes> <grid_h> <grid_w>\n<payload>\n
 STOP <id>\n
 CANCEL <id>\n
 DECIDE <id> <slot> <bytes>\n<payload>\n
+EMBED <id> <slot> <bytes> <pool> <ids>\n<payload>\n
 ```
 
 - `id` — non-zero u64, unique among in-flight requests.
@@ -125,6 +132,21 @@ DECIDE <id> <slot> <bytes>\n<payload>\n
   `ERROR <id> DECIDE_FAILED <reason>` for its own failure. The record and the
   answer are specified in [docs/systemone.md, Decision engines](systemone.md#decision-engines);
   `c/decide_serve.h` parses one and writes the other.
+- `EMBED` (only to an engine that announced `embed=<dim>`) carries one input and
+  asks for its embedding: the model's final-normed hidden state, the rows the LM
+  head reads, pooled over the input and L2-normalised. This is a chat model's own
+  hidden state, not the output of a model trained to embed. `<pool>` is `0` for the
+  mean over the input's tokens and `1` for the last token; `<ids>` is `0` when the
+  payload is UTF-8 text, tokenized as a prompt with no chat template, and `1` when it
+  is ASCII decimal token ids separated by whitespace. The engine reads the input from
+  position 0 of `<slot>` with one prefill and no decode, so a conversation that slot
+  held is read again at its next turn. It answers with one `EMBEDDING` frame and
+  `DONE`, or with `ERROR <id> EMBED_INVALID <reason>` for an input it refuses (no
+  tokens, an id outside the vocabulary; the client's 400),
+  `ERROR <id> CONTEXT_EXCEEDED prompt_tokens=N requested=0 capacity=C` for one longer
+  than the context, `ERROR <id> EMBED_UNSUPPORTED <reason>` when it never announced
+  `embed`, and `ERROR <id> EMBED_FAILED <reason>` for its own failure. A header that
+  does not parse ends the session, as for `DECIDE`: the payload's length is unknown.
 - EOF on stdin = graceful shutdown: in-flight requests finish first.
 
 Prefill is serial; decode is continuously batched — every active slot contributes
@@ -151,6 +173,17 @@ DECISION <id> <n>\n<n bytes of JSON>\n    # once
 DONE <id> STAT 0 <tok_s> 0.0 <rss_gb> <tokens_read> 0
 ```
 
+and for `EMBED`:
+
+```
+EMBEDDING <id> <dim> <bytes>\n<dim float32>\n    # once; <bytes> is 4 * <dim>
+DONE <id> STAT 0 <tok_s> 0.0 <rss_gb> <tokens_read> 0
+```
+
+The values are little-endian IEEE float32 whatever the host's byte order, exactly
+as the engine computed them: the pooling runs in the rows' order, so one input gives
+the same bytes every time, in every process on one build and thread count.
+
 Kimi K3 emits a zero-byte `TOOL` frame immediately after `ACCEPT` for every
 chat request. That frame declares the sideband authoritative even when no tool
 call follows. Real K3 special-token structure and its enclosed tool payload use
@@ -159,8 +192,9 @@ only resembles an XTML marker cannot be promoted into a client tool call.
 
 Errors replace the stream: `ERROR <id> <CODE>` with codes `BAD_FRAME`, `BAD_REQUEST`,
 `SLOT_BUSY`, `DUPLICATE_ID`, `EMPTY_PROMPT`, `NOT_FOUND` (CANCEL of unknown id),
-`CANCELLED`, and for decision engines `DECIDE_INVALID`, `DECIDE_FAILED` and
-`NOT_SUPPORTED` (a `SUBMIT` to an engine that does not generate). A `CANCEL` is acknowledged by `ERROR <id> CANCELLED` after the slot's KV
+`CANCELLED`, for decision engines `DECIDE_INVALID`, `DECIDE_FAILED` and
+`NOT_SUPPORTED` (a `SUBMIT` to an engine that does not generate), and for `EMBED`
+`EMBED_INVALID`, `EMBED_UNSUPPORTED` and `EMBED_FAILED`. A `CANCEL` is acknowledged by `ERROR <id> CANCELLED` after the slot's KV
 is persisted.
 
 Immediately before each `DONE` the engine emits a telemetry block for the finished
@@ -193,6 +227,9 @@ All telemetry is advisory: servers render what they know and skip the rest.
   `"colibri"` field.
 - `GET /experts` — the latest `EMAP`/`HITS` state: `{rows, cols, map, hits, seq,
   gpus, entropy, repin}`.
+- `POST /v1/embeddings` — OpenAI-compatible, for an engine that announced
+  `embed=<dim>`: one `EMBED` per input, all under one admission on one slot
+  ([api.md](api.md#embeddings-v1embeddings)).
 
 ## Legacy protocol (`run_serve`, `coli chat`)
 

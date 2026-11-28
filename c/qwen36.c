@@ -10476,6 +10476,7 @@ static int *read_int_array(jval *o, const char *key, int *n_out) {
 typedef struct { char id[64]; int slot, max_tok; float temp, top_p; char *payload; int plen;
                  int logprobs;   /* SUBMIT logprobs=k: 0 = canale spento (opt-in) */
                  int pin;        /* SUBMIT pin=1: fotografa lo stato dopo il prefill */
+                 int pool, as_ids;   /* EMBED: 0 mean / 1 last token; the payload is token ids */
                } ServeReq;
 
 /* An image waiting for the SUBMIT that uses it (IMAGE <id> <bytes> <grid_h>
@@ -10502,9 +10503,14 @@ static const ColiServeWireProfile q36_wire = {
     .require_exact_lf = 1,
 };
 
-/* 2: SUBMIT, 3: DECIDE, 4: CANCEL, 5: STOP (a lone serve reads these mid-turn),
- * 0: nothing to run, -1: end of input or a frame the stream cannot recover from. */
+/* 2: SUBMIT, 3: DECIDE, 4: CANCEL, 5: STOP (a lone serve reads these mid-turn), 7: EMBED
+ * (6 is Q36_HELD_IMAGE, serve_mux's), 0: nothing to run, -1: end of input or a frame the
+ * stream cannot recover from. */
+enum { Q36_REQ_EMBED = 7 };
 static int g_q36_input_lost;   /* a frame broke off: what follows is no longer a header */
+/* EMBED is answered (CAPS embed=<hidden>, serve_loop): everywhere but under the Metal graph,
+ * which returns the last row's logits and no hidden state (step_ex_control). */
+static int g_q36_embed;
 static int serve_read_req(FILE *in, FILE *out, ServeReq *q){
     if(g_q36_input_lost) return -1;
     ColiServeCommand c;
@@ -10521,6 +10527,7 @@ static int serve_read_req(FILE *in, FILE *out, ServeReq *q){
         /* their payload's length is unknown: it cannot be skipped */
         else if(kind == COLI_SERVE_COMMAND_IMAGE){ coli_serve_write_error(out, c.id, "bad image header"); rc = -1; }
         else if(kind == COLI_SERVE_COMMAND_DECIDE && g_clef){ coli_serve_write_error(out, c.id, "BAD_FRAME"); rc = -1; }
+        else if(kind == COLI_SERVE_COMMAND_EMBED){ coli_serve_write_error(out, c.id, "EMBED_INVALID bad embed header"); rc = -1; }
         coli_serve_command_dispose(&c);
         return rc;
     }
@@ -10542,6 +10549,19 @@ static int serve_read_req(FILE *in, FILE *out, ServeReq *q){
         q->slot = c.slot; q->plen = (int)c.payload_bytes;
         q->payload = (char *)coli_serve_command_take_payload(&c);
         return 3;
+    case COLI_SERVE_COMMAND_EMBED:
+        /* the payload is consumed either way, so the refusal leaves the next frame whole */
+        if(!g_q36_embed){
+            coli_serve_command_dispose(&c);
+            coli_serve_write_error(out, q->id, "EMBED_UNSUPPORTED this engine did not announce embed in CAPS "
+                                               "(the Metal graph keeps no hidden states; COLI_METAL=0 runs the CPU engine, which does)");
+            return 0;
+        }
+        if(c.payload_bytes > Q36_MAX_PROMPT_BYTES){ coli_serve_command_dispose(&c); coli_serve_write_error(out, q->id, "EMBED_INVALID the input is over 16 MiB"); return 0; }
+        q->slot = c.slot; q->pool = c.embed_pool; q->as_ids = c.embed_ids;
+        q->plen = (int)c.payload_bytes;
+        q->payload = (char *)coli_serve_command_take_payload(&c);
+        return Q36_REQ_EMBED;
     case COLI_SERVE_COMMAND_SUBMIT:
         if(c.payload_bytes > Q36_MAX_PROMPT_BYTES){ coli_serve_command_dispose(&c); coli_serve_write_error(out, q->id, "bad submit header"); return 0; }
         q->slot = c.slot; q->max_tok = c.max_tokens; q->temp = c.temperature; q->top_p = c.top_p;
@@ -10647,7 +10667,7 @@ static int serve_control_read(FILE *in, FILE *out, int (*ready)(void), const cha
         ServeReq q = {0};
         const int r = serve_read_req(in, out, &q);
         if(r < 0) break;
-        if(r == 2 || r == 3) coli_serve_write_error(out, q.id, "SLOT_BUSY");
+        if(r == 2 || r == 3 || r == Q36_REQ_EMBED) coli_serve_write_error(out, q.id, "SLOT_BUSY");
         free(q.payload);
         if(strcmp(q.id, id)) continue;
         if(r == 4) control = Q36_CONTROL_CANCEL;
@@ -10706,7 +10726,7 @@ static int q36_mux_control(const char *id){
         }
         if(!q36_mux_hold(&f)){
             /* no memory to keep it: the request is answered at once instead of lost */
-            if(f.r == 2 || f.r == 3) coli_serve_write_error(stdout, f.q.id, "SLOT_BUSY");
+            if(f.r == 2 || f.r == 3 || f.r == Q36_REQ_EMBED) coli_serve_write_error(stdout, f.q.id, "SLOT_BUSY");
             free(f.q.payload); free(f.patches);
         }
     }
@@ -11474,6 +11494,76 @@ static void clef_serve_one(Model *m, ServeReq *q){
     decide_record_free(&rec);
 }
 
+/* EMBED <id>: EMBEDDING + DONE, or ERROR <id> EMBED_INVALID|EMBED_FAILED|CONTEXT_EXCEEDED.
+ *
+ * The embedding is the model's own final-normed hidden state (the rows the LM head reads),
+ * pooled over the input and L2-normalised: the mean of every position, or the last one.
+ * This is a chat model's hidden state, not a model trained to embed. One prefill and no
+ * decode, as a Clef decision reads its record (q36_clef_decide): from position 0, with no
+ * picture and no reuse, so the conversation the slot held starts again at its next turn
+ * (step() records the rows in kvp, and that turn checks them as usual). The pooling runs
+ * in double and in the rows' order, so one input gives one vector, bit for bit. */
+static void q36_embed_serve_one(Model *m, ServeReq *q){
+    Cfg *c = &m->c;
+    const int D = c->hidden;
+    int *ids = NULL, np = 0;
+    const double started = now_s();
+    if (q->as_ids) {
+        const int cap = q->plen / 2 + 2;   /* an id and its separator are two bytes at least */
+        ids = (int *)malloc((size_t)cap * sizeof(int));
+        np = ids ? coli_ids_parse(q->payload, (size_t)q->plen, ids, cap, c->vocab) : 0;
+        if (!ids) { coli_serve_write_error(stdout, q->id, "EMBED_FAILED out of memory"); return; }
+        if (np < 0 || np >= cap) {
+            char why[128];
+            snprintf(why, sizeof why, "EMBED_INVALID token ids are whole numbers from 0 to %d", c->vocab - 1);
+            coli_serve_write_error(stdout, q->id, why); free(ids); return;
+        }
+    } else encode_text(q->payload, &ids, &np);
+    if (np < 1) { coli_serve_write_error(stdout, q->id, "EMBED_INVALID the input has no tokens"); free(ids); return; }
+    const int max_ctx = qwen36_max_ctx();
+    if (np > max_ctx) {
+        printf("ERROR %s CONTEXT_EXCEEDED prompt_tokens=%d requested=0 capacity=%d\n", q->id, np, max_ctx);
+        fflush(stdout); free(ids); return;
+    }
+    float *hidden = (float *)malloc((size_t)np * D * sizeof(float));
+    float *out = (float *)malloc((size_t)D * sizeof(float));
+    double *acc = (double *)calloc((size_t)D, sizeof(double));
+    if (!hidden || !out || !acc) {
+        coli_serve_write_error(stdout, q->id, "EMBED_FAILED out of memory");
+        free(hidden); free(out); free(acc); free(ids); return;
+    }
+    q36_vision_detach(m);
+    m->max_t = np;
+    ensure_kv(m);
+    reset_recurrent(m);
+    m->kv_len = 0;
+    m->first_step = 1;
+    if (m->seen) memset(m->seen, 0, (size_t)c->n_layers * c->n_experts);
+    if (m->momentum_logits) memset(m->momentum_logits, 0, (size_t)c->n_layers * c->n_experts * sizeof(float));
+    g_hidden_sink = hidden;
+    float *lo = step(m, ids, np, 0);
+    g_hidden_sink = NULL;
+    free(lo);
+    for (int s = q->pool ? np - 1 : 0; s < np; s++) {
+        const float *row = hidden + (size_t)s * D;
+        for (int i = 0; i < D; i++) acc[i] += (double)row[i];
+    }
+    double norm = 0.0;
+    for (int i = 0; i < D; i++) norm += acc[i] * acc[i];
+    norm = sqrt(norm);
+    if (!(norm > 0.0) || !isfinite(norm)) coli_serve_write_error(stdout, q->id, "EMBED_FAILED the hidden state has no direction");
+    else {
+        for (int i = 0; i < D; i++) out[i] = (float)(acc[i] / norm);
+        const double elapsed = now_s() - started;
+        ColiServeDone done = {0, elapsed > 0 ? np / elapsed : 0.0, 0.0, rss_gb(), np, 0};
+        coli_serve_write_embedding(stdout, q->id, out, D);
+        coli_serve_write_done(stdout, q->id, &done);
+    }
+    fprintf(stderr, "[qwen36] EMBED %s: %d tokens, %s, %.1f ms\n", q->id, np, q->pool ? "last token" : "mean",
+            (now_s() - started) * 1e3);
+    free(hidden); free(out); free(acc); free(ids);
+}
+
 static char *q36_read_file(const char *path){
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -11842,12 +11932,14 @@ static void serve_mux(Model *m){
                         free(rq[i].q.payload); rq[i].q.payload = NULL; rq[i].waiting = 0;
                     } else rq[i].stop = 1;   /* stopped: it starts and its first pick ends it, as for a running one */
                 }
-            } else if (r == 2 || r == 3) {
+            } else if (r == 2 || r == 3 || r == Q36_REQ_EMBED) {
                 int bad = q.slot < 0 || q.slot >= n;
                 if (bad || rq[q.slot].active || rq[q.slot].waiting) {
                     printf("ERROR %s %s\n", q.id, bad ? "invalid cache slot" : "SLOT_BUSY"); fflush(stdout);
                 } else if (r == 3) {
                     q36_mux_bind(m, q.slot); clef_serve_one(m, &q);
+                } else if (r == Q36_REQ_EMBED) {
+                    q36_mux_bind(m, q.slot); q36_embed_serve_one(m, &q);
                 } else {
                     Q36MuxReq *t = &rq[q.slot];
                     memset(t, 0, sizeof *t); t->q = q; q.payload = NULL;
@@ -11978,7 +12070,10 @@ static void serve_loop(Model *m){
      * modalita' serve prima della prima richiesta (docs/serve_protocol.md) */
     /* Clef answers DECIDE too, and still chats: decide=1 without chat=0. Its
      * records come in the raw form (decide_record=raw, decide_serve.h). */
-    printf("CAPS vision=%d%s\n",m->vis_ready?1:0,g_clef?" decide=1 decide_record=raw":"");
+    /* embed=<hidden>: EMBED is answered, with vectors of that size (q36_embed_serve_one) */
+    g_q36_embed = !QWEN_GRAPH(m);
+    { char embed[32] = ""; if(g_q36_embed) snprintf(embed, sizeof embed, " embed=%d", m->c.hidden);
+      printf("CAPS vision=%d%s%s\n",m->vis_ready?1:0,g_clef?" decide=1 decide_record=raw":"",embed); }
     printf("STAT 0 0.00 0.0 %.2f\n",rss_gb());
     fflush(stdout);
     emap_emit(m);          /* dopo READY e STAT: il boot reader legge STAT dopo il sentinel */
@@ -12000,6 +12095,7 @@ vkc_restart_if_lost("qwen36");   /* a device lost for real: a fresh engine (the 
          * already do this. */
         if(r==2){ serve_one(m,&q); q36_vision_detach(m); free(q.payload); emap_emit(m); }
         if(r==3){ clef_serve_one(m,&q); free(q.payload); }
+        if(r==Q36_REQ_EMBED){ q36_embed_serve_one(m,&q); free(q.payload); }
     }
 }
 

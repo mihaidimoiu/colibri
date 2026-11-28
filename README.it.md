@@ -555,6 +555,7 @@ API:
   `/v1/models`, con streaming, risposte JSON, sequenze di stop e logprobs;
 - **compatibile Anthropic**: `/v1/messages`, quindi Claude Code e gli SDK di
   Anthropic funzionano con esso;
+- **embedding**: `/v1/embeddings` su Qwen3.6, lo stato nascosto aggregato del modello di chat stesso, non un modello addestrato per gli embedding ([che cos'è un vettore](docs/api.md#embeddings-v1embeddings));
 - **tool calling** su ogni motore di chat tranne Inkling v1 e OLMoE, ciascuno nel
   formato nativo del suo modello ([la tabella per motore](docs/api.md#tool-calling-support));
 - **immagini in ingresso** su GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6,

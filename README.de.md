@@ -547,6 +547,7 @@ APIs:
   mit Streaming, JSON-Antworten, Stop-Sequenzen und Logprobs;
 - **Anthropic-kompatibel**: `/v1/messages`, sodass Claude Code und die Anthropic-SDKs
   damit arbeiten;
+- **Embeddings**: `/v1/embeddings` auf Qwen3.6, der gepoolte Hidden State des Chat-Modells selbst, kein dafür trainiertes Embedding-Modell ([was ein Vektor ist](docs/api.md#embeddings-v1embeddings));
 - **Tool Calling** auf jeder Chat-Engine außer Inkling v1 und OLMoE, jeweils im nativen
   Format des Modells ([die Tabelle pro Engine](docs/api.md#tool-calling-support));
 - **Bilder als Eingabe** bei GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6,

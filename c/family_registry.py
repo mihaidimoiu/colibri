@@ -55,6 +55,12 @@ class FamilyCapabilities:
     # after top_p), so handing them the extra field puts a bare `0` where their
     # parser wants `key=value` and the engine refuses the header ("bad submit header").
     submit_gbytes: bool = False
+    # POST /v1/embeddings: the engine answers the EMBED command with the pooled final
+    # hidden state of the model (docs/serve_protocol.md). Whether the engine being
+    # served does is its own word, `embed=<dim>` in the CAPS line (qwen36 under the
+    # Metal graph does not), and that is what the gateway routes on; this bit says
+    # the family's engine has the path at all.
+    embeddings: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1641,7 +1647,7 @@ FAMILIES = (
         config_section="text_config",
         limits=FamilyLimits(8192, 262144, 1024, 8192, 16, 8, "Q36_MAXT"),
         capabilities=FamilyCapabilities(True, False, False, True, image=True,
-                                        logprobs_echo=True),
+                                        logprobs_echo=True, embeddings=True),
         has_gateway_adapter=True,
         # coli run stays unwired on purpose: cmd_run dispatches per arch after
         # this gate, and without a qwen36 branch the engine would inherit GLM's
@@ -2383,5 +2389,6 @@ def public_metadata(family):
             "thinking": family.capabilities.thinking,
             "image": family.capabilities.image,
             "decision": family.capabilities.decision,
+            "embeddings": family.capabilities.embeddings,
         },
     }

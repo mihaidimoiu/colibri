@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Docs and flags that had gone stale.** `docs/gpu-parity.md` said OLMoE has no CUDA path; it has
+  one, measured in `docs/cuda.md`. The Inkling family's `tools` flag and the docs said no tool
+  calling; Inkling-2 calls tools, and only Inkling v1 answers 400. The headers of `cu_xb.cu` and
+  `cu_tier_ops.h` listed a second device and streaming as missing from the CUDA tier; both are there.
+
 - **`coli setup` no longer promises a slow laptop CPU the speed of its RAM.** It estimated a decode on
   the CPU from the RAM's bandwidth alone, so an i7-1355U laptop (RAM as fast as a desktop's, a third of
   its compute) was offered Inkling-2-Mini at 11 tok/s where it decodes at 3. The setup now also
@@ -29,6 +34,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   Metal GPU found says so. (#2921)
 
 ### New
+
+- **`POST /v1/embeddings` on Qwen3.6.** The OpenAI embeddings shape (`input` as text, several texts
+  or token ids, `encoding_format` float or base64) on the `qwen36` engine and the models it runs.
+  A vector is the chat model's own final hidden state, pooled over the input (the mean, or the last
+  token with `colibri.pooling`) and L2-normalised: not a model trained to embed, so use it to rank
+  texts, not as an absolute similarity score. The engine announces `embed=<dim>` in its `CAPS` line
+  and answers the new `EMBED` serve command with one `EMBEDDING` frame; `/v1/models` lists
+  `embeddings` and `embedding_dimensions`. Under the Metal graph, which keeps no hidden states, the
+  route answers `unsupported_endpoint` until the server runs with `COLI_METAL=0`. Other engines
+  answer `unsupported_endpoint` ([api.md](docs/api.md#embeddings-v1embeddings)).
+- **`coli setup` builds Qwen3.6 with Metal on a Mac with Apple silicon.** The setup only ever built
+  a Mac a CPU engine. It now takes Metal for the engines measured faster there (Qwen3.6: 9.2 tok/s
+  against 1.85 on an 8 GB M1) and keeps the other engines with a Metal path (GLM-5.2, GLM-5.3-Flash,
+  Inkling, Kimi K3) on the CPU unless asked with `--backend metal`. A Metal build that fails falls
+  back to the CPU, and `coli build` builds the same way. The speed the menu shows for such a model
+  is still the CPU estimate, named as one: no Metal figure is calibrated yet.
 
 - **qwen36: teacher forcing (`TF=1`), colibri's for this engine.** On a `.json` reference the
   engine feeds `full_ids` through the model as a prompt, 256 rows at a time, reads every row's

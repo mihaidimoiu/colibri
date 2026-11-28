@@ -549,6 +549,7 @@ O `coli serve` (que a configuração inicia para você) é um servidor com vári
   `/v1/models`, com streaming, respostas em JSON, sequências de parada e logprobs;
 - **Compatível com Anthropic**: `/v1/messages`, de modo que o Claude Code e os SDKs
   da Anthropic funcionam contra ele;
+- **embeddings**: `/v1/embeddings` no Qwen3.6, o estado oculto agregado do próprio modelo de chat, não um modelo treinado para embeddings ([o que é um vetor](docs/api.md#embeddings-v1embeddings));
 - **tool calling** em todo motor de chat exceto Inkling v1 e OLMoE, cada um no
   formato nativo do seu modelo ([the per-engine table](docs/api.md#tool-calling-support));
 - **imagens de entrada** no GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6,

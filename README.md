@@ -533,6 +533,8 @@ running `coli serve`, or starts one with `--model`. See [docs/tui.md](docs/tui.m
   `/v1/models`, with streaming, JSON replies, stop sequences and logprobs;
 - **Anthropic-compatible**: `/v1/messages`, so Claude Code and the Anthropic
   SDKs work against it;
+- **embeddings**: `/v1/embeddings` on Qwen3.6, the chat model's own pooled hidden
+  state, not a model trained to embed ([what a vector is](docs/api.md#embeddings-v1embeddings));
 - **tool calling** on every chat engine except Inkling v1 and OLMoE, each in its
   model's native format ([the per-engine table](docs/api.md#tool-calling-support));
 - **images in** on GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6,

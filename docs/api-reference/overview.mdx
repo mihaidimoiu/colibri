@@ -35,7 +35,7 @@ x-api-key: local-secret
 
 <Tabs>
   <Tab title="OpenAI">
-    Use `POST /v1/chat/completions` for messages or legacy `POST /v1/completions` for a text prompt. Both support JSON and server-sent event responses.
+    Use `POST /v1/chat/completions` for messages or legacy `POST /v1/completions` for a text prompt. Both support JSON and server-sent event responses. `POST /v1/embeddings` answers on the engines that return embeddings (Qwen3.6): the chat model's own pooled hidden state, not a model trained to embed.
   </Tab>
   <Tab title="Anthropic">
     Use `POST /v1/messages`. The gateway translates supported message, thinking, and tool-use fields into the active engine's native prompt protocol.

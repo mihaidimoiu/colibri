@@ -337,6 +337,7 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 
 - **совместимый с OpenAI**: `/v1/chat/completions`, `/v1/completions` и `/v1/models`, со стримингом, JSON-ответами, стоп-последовательностями и logprobs;
 - **совместимый с Anthropic**: `/v1/messages`, так что Claude Code и SDK Anthropic работают с ним;
+- **эмбеддинги**: `/v1/embeddings` на Qwen3.6 — усреднённое скрытое состояние самой чат-модели, а не модель, обученная для эмбеддингов ([что такое вектор](docs/api.md#embeddings-v1embeddings));
 - **вызов инструментов** на каждом чат-движке, кроме Inkling v1 и OLMoE, каждый в нативном формате своей модели ([таблица по движкам](docs/api.md#tool-calling-support));
 - **входные изображения** на GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6, Qwen3.8-Flash-Next, Qwen3.8-27B, LFM3-VL и Mistral-Large-4 (из GGUF, с файлом `mmproj` рядом): путь в сообщении `coli chat`, вложение в `coli web` или `coli ui`, либо часть `image_url`;
 - **входные документы** на каждом чат-движке: `/file PATH` в `coli chat` (или `coli chat --file PATH`) отправляет текст текстового файла или PDF вместе со следующим сообщением. Читается только файл, указанный таким образом, никогда путь внутри сообщения; это должен быть обычный файл с текстовым расширением или `.pdf`, размером до 64 MiB и 2 миллионов символов. PDF разбирается в отдельном процессе с ограничением по времени и памяти, с помощью `pdftotext` (poppler) или `pypdf`;

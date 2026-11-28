@@ -307,6 +307,80 @@ static void test_decide_and_decision(void)
     fclose(output);
 }
 
+static void test_embed_and_embedding(void)
+{
+    /* text with the mean, then token ids with the last token, then the next frame */
+    static const char frame[] = "EMBED e-1 0 5 0 0\nhello\nEMBED e-2 3 5 1 1\n1 2 3\nSTOP e-2\n";
+    FILE *input = bytes_input(frame, sizeof(frame) - 1);
+    ColiServeCommand command;
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_EMBED);
+    assert(strcmp(command.id, "e-1") == 0);
+    assert(command.slot == 0 && command.payload_bytes == 5);
+    assert(command.embed_pool == 0 && command.embed_ids == 0);
+    assert(memcmp(command.payload, "hello", 5) == 0 && command.payload[5] == 0);
+    coli_serve_command_dispose(&command);
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_EMBED);
+    assert(command.slot == 3 && command.embed_pool == 1 && command.embed_ids == 1);
+    assert(memcmp(command.payload, "1 2 3", 5) == 0);
+    coli_serve_command_dispose(&command);
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_OK);
+    assert(command.kind == COLI_SERVE_COMMAND_STOP);
+    coli_serve_command_dispose(&command);
+    fclose(input);
+
+    /* DECIDE keeps its own four fields: the two frames do not read each other's */
+    static const char *const bad[] = {
+        "EMBED e-3 0 1\nx\n",            /* DECIDE's shape: no pool, no ids */
+        "EMBED e-3 0 1 0\nx\n",          /* no ids */
+        "EMBED e-3 0 1 0 0 0\nx\n",      /* a field too many */
+        "EMBED e-3 0 1 2 0\nx\n",        /* a pooling nobody defined */
+        "EMBED e-3 0 1 0 2\nx\n",        /* ids is 0 or 1 */
+        "EMBED e-3 0 1 -1 0\nx\n",
+        "EMBED e-3 -1 1 0 0\nx\n",       /* negative slot */
+        "EMBED e-3 0 9 0 0\nabc\n",      /* over the profile's payload limit */
+        "EMBED e-3 0 x 0 0\nx\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        input = bytes_input(bad[i], strlen(bad[i]));
+        assert(coli_serve_read_command(input, &profile, &command) ==
+               COLI_SERVE_READ_BAD_REQUEST);
+        assert(command.kind == COLI_SERVE_COMMAND_EMBED);
+        assert(strcmp(command.id, "e-3") == 0);
+        coli_serve_command_dispose(&command);
+        fclose(input);
+    }
+    static const char short_body[] = "EMBED e-4 0 4 0 0\nab";
+    input = bytes_input(short_body, sizeof(short_body) - 1);
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_BAD_FRAME);
+    fclose(input);
+    static const char no_newline[] = "EMBED e-5 0 2 0 0\nabX";
+    input = bytes_input(no_newline, sizeof(no_newline) - 1);
+    assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_BAD_FRAME);
+    fclose(input);
+
+    /* the answer: little-endian float32, the bytes the same on every host */
+    FILE *output = tmpfile();
+    assert(output);
+    binary_stream(output);
+    static const float values[] = {1.0f, -2.0f, 0.5f};
+    assert(coli_serve_write_embedding(output, "e-1", values, 3));
+    static const unsigned char expected[] =
+        "EMBEDDING e-1 3 12\n"
+        "\x00\x00\x80\x3f" "\x00\x00\x00\xc0" "\x00\x00\x00\x3f" "\n";
+    unsigned char actual[sizeof(expected) + 16];
+    size_t count = read_output(output, actual, sizeof(actual));
+    assert(count == sizeof(expected) - 1);
+    assert(memcmp(actual, expected, count) == 0);
+    fclose(output);
+    output = tmpfile();
+    assert(output);
+    assert(!coli_serve_write_embedding(output, "e-1", values, 0));
+    assert(!coli_serve_write_embedding(output, "e-1", NULL, 3));
+    fclose(output);
+}
+
 static void test_allocation_failures_are_fatal_to_the_caller(void)
 {
     static const char frame[] = "SUBMIT req 0 1 1 0.7 0.95\nx\n";
@@ -374,6 +448,7 @@ int main(void)
     test_writer_golden_bytes();
     test_ready_caps_golden_bytes();
     test_decide_and_decision();
+    test_embed_and_embedding();
     test_allocation_failures_are_fatal_to_the_caller();
     test_load_fail_kinds_and_line();
     puts("serve codec tests: ok");

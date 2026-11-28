@@ -570,6 +570,7 @@ dengan beberapa API:
   `/v1/models`, dengan streaming, reply JSON, stop sequences, dan logprobs;
 - **kompatibel dengan Anthropic**: `/v1/messages`, sehingga Claude Code dan SDK
   Anthropic dapat digunakan dengannya;
+- **embedding**: `/v1/embeddings` pada Qwen3.6, hidden state model chat itu sendiri yang dirata-ratakan, bukan model yang dilatih untuk embedding ([apa itu vektor](docs/api.md#embeddings-v1embeddings));
 - **tool calling** pada setiap engine chat kecuali Inkling v1 dan OLMoE, masing-masing
   dalam format native modelnya
   ([tabel per-engine](docs/api.md#tool-calling-support));

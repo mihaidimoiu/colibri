@@ -2132,6 +2132,14 @@ qwen36-echo-serve-check: qwen36-tiny-v128-generate qwen36$(EXE)
 	$(PYTHON) tests/qwen36_echo_serve_harness.py ./qwen36_tiny_v128_c
 	$(PYTHON) tests/qwen36_echo_serve_harness.py ./qwen36_tiny64_v128_c
 
+# EMBED over the serve protocol (docs/serve_protocol.md): the vector's size is the one CAPS
+# announced, one input gives one vector bit for bit, text and its token ids agree, a
+# conversation and an embedding do not change each other, and the Metal graph refuses by
+# name. The test writes its own fixture with the standard library.
+.PHONY: qwen36-embed-serve-check
+qwen36-embed-serve-check: qwen36$(EXE)
+	QWEN36_EMBED_ENGINE=./qwen36$(EXE) QWEN36_EMBED_REQUIRED=1 $(PYTHON) -m unittest -v tests.test_qwen36_embed_serve
+
 # DUMP on the generated fixture: one row a sampled token, the argmax the token sent, requests append.
 qwen36-dump-check: qwen36-tiny-v128-generate qwen36$(EXE)
 	QWEN36_TINY=./qwen36_tiny_v128_c QWEN36_TINY_REQUIRED=1 $(PYTHON) -m unittest -v tests.test_qwen36_dump

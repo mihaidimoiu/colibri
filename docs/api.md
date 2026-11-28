@@ -22,7 +22,9 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 Implemented endpoints are `GET /v1/models`, `GET /v1/models/{model}`,
-`POST /v1/chat/completions`, legacy `POST /v1/completions` and
+`POST /v1/chat/completions`, legacy `POST /v1/completions`,
+`POST /v1/embeddings` on the engines that return them
+([below](#embeddings-v1embeddings)) and
 `POST /v1/systemone`, colibri's one decision API ([systemone.md](systemone.md)):
 the request and reply of TypeSafe's Jev API, scored by a language model through
 its logprob channel or answered natively by a decision model such as
@@ -384,6 +386,58 @@ restarts in `engine_restarts`, and the log names the cause:
 ```
 
 `coli chat` waits for a restarting server instead of starting a second one.
+
+## Embeddings (`/v1/embeddings`)
+
+`POST /v1/embeddings` answers in the OpenAI shape on an engine that returns embeddings.
+Today that is Qwen3.6 (`qwen36`), and the models it runs, on the CPU, Vulkan and CUDA.
+`GET /v1/models` lists `"embeddings"` among the model's `capabilities` and gives the
+vector size in `embedding_dimensions` when the served engine does.
+
+**What a vector is.** The chat model's own final hidden state (the rows its LM head
+reads), pooled over the input's tokens and L2-normalised. It is not the output of a
+model trained to embed: nothing taught these vectors to put similar texts close
+together, and their cosines sit in a narrow, high band. Use them to rank texts
+against each other; do not read an absolute cosine as a similarity score or reuse a
+threshold tuned for an embedding model.
+
+```bash
+curl http://127.0.0.1:8000/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "qwen36-35b", "input": ["a cat sat on the mat", "quarterly tax filing"]}'
+```
+
+```json
+{"object": "list",
+ "data": [{"object": "embedding", "index": 0, "embedding": [0.0123, -0.0456, ...]},
+          {"object": "embedding", "index": 1, "embedding": [0.0234, -0.0312, ...]}],
+ "model": "qwen36-35b",
+ "usage": {"prompt_tokens": 11, "total_tokens": 11},
+ "colibri": {"pooling": "mean", "normalized": true, "dimensions": 2048,
+             "source": "final hidden state of the chat model"}}
+```
+
+| Field | Value |
+|---|---|
+| `input` | A non-empty string, a list of non-empty strings, a list of token ids, or a list of token id lists; at most 64 items. Text is tokenized as a prompt with no chat template. |
+| `encoding_format` | `"float"` (default) or `"base64"`: the little-endian float32 bytes the engine wrote. |
+| `dimensions` | Accepted only when it equals the model's hidden size. A shorter vector is meaningful only from a model trained for it, so any other value is a 400. |
+| `colibri.pooling` | `"mean"` (default): the mean of every token's state. `"last"`: the last token's. |
+| `cache_slot` | The slot the request runs on, as on the other routes. |
+
+One input gives the same vector every time, bit for bit, on one build and thread
+count. The whole request runs under one admission on one slot, one forward pass per
+input and no decoding. The engine reads each input from position 0 of that slot, so a
+conversation the slot held is read again at its next turn; with `--kv-slots` above 1,
+`cache_slot` keeps embedding requests off a conversation's slot.
+
+Errors are 400 with the usual body: `input` for a malformed or empty input, an id
+outside the vocabulary (`input[<i>]` names the item) and an item longer than the
+context (`context_length_exceeded`); `unsupported_endpoint` on an engine without
+embeddings. Qwen3.6's Metal graph keeps no hidden states, so a Metal build of
+`qwen36` (what `coli setup` builds on a Mac with Apple silicon) answers
+`unsupported_endpoint` until the server is started with `COLI_METAL=0`, which runs
+the CPU engine.
 
 ## Prometheus metrics
 

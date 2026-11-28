@@ -34,6 +34,13 @@ typedef enum {
      * receives it: the gateway sends it only after the engine announced decide=1 in
      * its CAPS line. */
     COLI_SERVE_COMMAND_DECIDE,
+    /* EMBED <id> <slot> <bytes> <pool> <ids>\n<payload>\n: one input's embedding, the
+     * pooled final hidden state of the model (docs/serve_protocol.md). <pool> is 0 for
+     * the mean over the input's tokens and 1 for the last token; <ids> is 0 when the
+     * payload is text and 1 when it is ASCII token ids (coli_ids_parse). The answer is
+     * one EMBEDDING frame followed by DONE. As for DECIDE, the gateway sends it only to
+     * an engine that announced embed=<dim> in its CAPS line. */
+    COLI_SERVE_COMMAND_EMBED,
 } ColiServeCommandKind;
 
 typedef enum {
@@ -74,6 +81,9 @@ typedef struct {
      * stesso namespace di decode_batch.h, non un secondo dialetto. */
     int logprobs;
     int pin;        /* SUBMIT pin=1, vedi decode_batch.h */
+    /* EMBED: the pooling (0 mean, 1 last token) and whether the payload is token ids.
+     * Zero for every other command. */
+    int embed_pool, embed_ids;
     unsigned char *payload;
 } ColiServeCommand;
 
@@ -160,6 +170,8 @@ static inline void coli_serve_classify_line(
         command->kind = COLI_SERVE_COMMAND_IMAGE;
     else if (name_size == 6 && !memcmp(name, "DECIDE", 6))
         command->kind = COLI_SERVE_COMMAND_DECIDE;
+    else if (name_size == 5 && !memcmp(name, "EMBED", 5))
+        command->kind = COLI_SERVE_COMMAND_EMBED;
     else
         return;
     while (*cursor == ' ' || *cursor == '\t') cursor++;
@@ -244,6 +256,7 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
     else if (!strcmp(fields[0], "CANCEL")) command->kind = COLI_SERVE_COMMAND_CANCEL;
     else if (!strcmp(fields[0], "IMAGE")) command->kind = COLI_SERVE_COMMAND_IMAGE;
     else if (!strcmp(fields[0], "DECIDE")) command->kind = COLI_SERVE_COMMAND_DECIDE;
+    else if (!strcmp(fields[0], "EMBED")) command->kind = COLI_SERVE_COMMAND_EMBED;
     else {
         free(line);
         return COLI_SERVE_READ_IGNORED;
@@ -292,13 +305,21 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         }
         return COLI_SERVE_READ_OK;
     }
-    if (command->kind == COLI_SERVE_COMMAND_DECIDE) {
+    if (command->kind == COLI_SERVE_COMMAND_DECIDE ||
+        command->kind == COLI_SERVE_COMMAND_EMBED) {
         /* DECIDE <id> <slot> <bytes>\n<payload>\n. Same rule as IMAGE: the payload
          * is consumed whenever the header parses, so an engine that cannot decide
-         * answers with an ERROR and the next frame still starts on a header. */
-        if (nfields != 4 ||
+         * answers with an ERROR and the next frame still starts on a header.
+         * EMBED <id> <slot> <bytes> <pool> <ids> is the same frame with two more
+         * fields, each 0 or 1. */
+        const int embed = command->kind == COLI_SERVE_COMMAND_EMBED;
+        if (nfields != (embed ? 6 : 4) ||
             !coli_serve_parse_i32(fields[2], &command->slot) ||
             !coli_serve_parse_u64(fields[3], &command->payload_bytes) ||
+            (embed && (!coli_serve_parse_i32(fields[4], &command->embed_pool) ||
+                       !coli_serve_parse_i32(fields[5], &command->embed_ids) ||
+                       command->embed_pool < 0 || command->embed_pool > 1 ||
+                       command->embed_ids < 0 || command->embed_ids > 1)) ||
             command->payload_bytes > profile->max_payload_bytes ||
             command->slot < 0) {
             free(line);
@@ -507,6 +528,27 @@ static inline int coli_serve_write_decision(
         fputc('\n', output) == EOF)
         return 0;
     return fflush(output) == 0;
+}
+
+/* An engine's answer to EMBED: "EMBEDDING <id> <dim> <bytes>\n<dim float32>\n", written
+ * once per request and followed by DONE. The values are little-endian IEEE float32
+ * whatever the host's order, exact as the engine computed them, so the same input
+ * gives the same bytes; <bytes> is 4 * <dim>. */
+static inline int coli_serve_write_embedding(
+    FILE *output, const char *id, const float *values, int dim)
+{
+    if (!values || dim < 1 ||
+        fprintf(output, "EMBEDDING %s %d %zu\n", id, dim, (size_t)dim * 4) < 0)
+        return 0;
+    for (int i = 0; i < dim; i++) {
+        uint32_t bits;
+        unsigned char le[4];
+        memcpy(&bits, &values[i], sizeof bits);
+        le[0] = (unsigned char)bits; le[1] = (unsigned char)(bits >> 8);
+        le[2] = (unsigned char)(bits >> 16); le[3] = (unsigned char)(bits >> 24);
+        if (fwrite(le, 1, 4, output) != 4) return 0;
+    }
+    return fputc('\n', output) != EOF && fflush(output) == 0;
 }
 
 static inline int coli_serve_write_error(FILE *output, const char *id, const char *message)
