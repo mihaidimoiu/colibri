@@ -341,6 +341,10 @@ def _recommend_measured(rows, fit, backends):
     for r in rows:
         if r["fits"] and r["entry"].modality == "text":
             backend = backends.get(r["entry"].family, "cpu")
+            # model_fit has no figures calibrated on a Mac's Metal path: the estimate is
+            # the CPU's there and is named as one, not as a Metal speed nobody measured
+            if backend == "metal":
+                backend = "cpu"
             est = model_fit.estimate(r["entry"], fit, backend)
             if est.get("tier"):
                 r["est"] = dict(est, backend=backend)

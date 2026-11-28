@@ -195,6 +195,17 @@ class ThePick(unittest.TestCase):
         self.assertGreater(est["qwen38-flash-next"]["tok_s"], model_fit.SMOOTH)
         self.assertEqual([r["entry"].id for r in rows if r["recommended"]], ["qwen38-flash-next-iq3"])
 
+    def test_a_metal_build_is_estimated_with_the_cpu_figures_and_says_so(self):
+        """No figure here was calibrated on a Mac's Metal path, so a family the setup builds
+        with Metal gets the CPU's estimate, named as the CPU's."""
+        where = machine(32, 100)
+        cpu = {r["entry"].id: r.get("est") for r in
+               setup_catalog.recommend(where["ram"], 4000 * GB, fit=where, backends={"qwen36": "cpu"})}
+        metal = {r["entry"].id: r.get("est") for r in
+                 setup_catalog.recommend(where["ram"], 4000 * GB, fit=where, backends={"qwen36": "metal"})}
+        self.assertEqual(metal["qwen36-35b"], cpu["qwen36-35b"])
+        self.assertEqual(metal["qwen36-35b"]["backend"], "cpu")
+
     def test_a_mac_runs_from_its_fast_ram(self):
         model, est = pick(machine(64, 200), "cpu")
         self.assertEqual((model, est["tier"]), ("qwen38-flash-next-iq2xs", "ram"))

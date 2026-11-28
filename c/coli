@@ -1440,8 +1440,14 @@ def cmd_build(a):
                   f"  Clone https://github.com/JustVugg/colibri and run ./setup.sh, or make -C c colibri.")
     family=resolve_model(a.model).descriptor if a.model else family_by_id("glm")
     target=family.build_target
-    from setup_flow import gnu_make   # gmake on the BSDs, where make is BSD make
-    sys.exit(subprocess.call([gnu_make() or "make","-C",HERE,target]))
+    from setup_flow import gnu_make, host_os, host_machine, METAL_MEASURED   # gmake on the BSDs, where make is BSD make
+    args=[gnu_make() or "make","-C",HERE,target]
+    # As the setup builds it (choose_backend): Metal on a Mac with Apple silicon for the
+    # engines measured faster there. METAL=0 in the environment keeps the CPU build.
+    if (host_os()=="darwin" and host_machine() in ("arm64","aarch64")
+            and family.id in METAL_MEASURED and os.environ.get("METAL")!="0"):
+        args.append("METAL=1")
+    sys.exit(subprocess.call(args))
 
 def cmd_info(a):
     banner("info", model=a.model)
@@ -4501,9 +4507,11 @@ def main():
                       help="use a model already on disk instead of downloading one")
     pset.add_argument("--dir",default=None,metavar="DIR",
                       help="folder for downloaded models (default ~/colibri-models)")
-    pset.add_argument("--backend",choices=("auto","cpu","vulkan","cuda"),default=None,
+    pset.add_argument("--backend",choices=("auto","cpu","vulkan","cuda","metal"),default=None,
                       help="engine build: auto (default) picks CUDA when the toolkit builds for the "
-                      "card, then Vulkan, then the CPU, and a build that fails falls back to the next")
+                      "card, then Vulkan, then the CPU (on a Mac with Apple silicon: Metal for the "
+                      "engines measured faster there, else the CPU), and a build that fails falls "
+                      "back to the next")
     pset.add_argument("--no-gpu",action="store_true",help="same as --backend cpu")
     pset.add_argument("--host",default=None,help="address to serve on (default 127.0.0.1)")
     pset.add_argument("--port",type=int,default=None,help="port to serve on (default 8000)")

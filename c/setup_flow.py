@@ -354,7 +354,7 @@ def toolchain(here=None):
             prefix = os.path.dirname(os.path.dirname(tc["cc"]))
             tc["vulkan_headers"] = os.path.isfile(os.path.join(prefix, "include", "vulkan", "vulkan.h"))
     elif sys.platform == "darwin":
-        tc["vulkan_headers"] = False   # macOS: the GPU path is Metal, not offered here
+        tc["vulkan_headers"] = False   # macOS: the GPU path is Metal (can_build_metal below)
     else:
         tc["vulkan_headers"] = any(os.path.isfile(os.path.join(p, "vulkan", "vulkan.h"))
                                    for p in ("/usr/include", "/usr/local/include")) or _cc_finds_vulkan_h(tc["cc"])
@@ -366,6 +366,9 @@ def toolchain(here=None):
         tc["libgomp_missing"] = True
     tc["can_build_vulkan"] = bool(tc["can_build"] and tc["glslc"] and tc["vulkan_headers"])
     tc["can_build_cuda"] = bool(tc["can_build"] and tc["nvcc"] and sys.platform.startswith("linux"))
+    # Metal: the Makefile's METAL=1, an Apple-silicon Mac's own compiler (METAL_ENGINES)
+    tc["can_build_metal"] = bool(tc["can_build"] and sys.platform == "darwin"
+                                 and host_machine() in ("arm64", "aarch64"))
     # A toolkit is not enough: CUDA 13 cannot build for a V100 (#1852).
     # choose_backend asks toolkit_builds() about each card.
     tc["cuda_version"], tc["cuda_archs"] = None, None
@@ -417,6 +420,7 @@ TEXT_HINTS = {
     "vulkan-driver": "plus your GPU's Vulkan driver if it is not installed yet",
     "build-darwin": "xcode-select --install && brew install libomp",
     "vulkan-darwin": "not offered on macOS (the Apple GPU path is Metal, see docs/metal.md)",
+    "metal-darwin": "then rerun the setup, which builds the engine with METAL=1 (docs/metal.md)",
     "python": "install Python 3.10 or newer from https://www.python.org/downloads/",
 }
 
@@ -504,9 +508,30 @@ CUDA_ENGINES = {
                     "min_toolkit": (12, 0), "no_tc_below": (12, 8)},
 }
 
+#: The engines whose Makefile rule links the Metal backend under METAL=1 (macOS on
+#: Apple silicon; tests/test_setup_flow.py, MetalEngineTable, reads the same from the
+#: Makefile): backend_metal.o for all five, and qwen36_metal.o too for qwen36, whose
+#: whole forward then runs as one Metal graph (qwen36_graph.h).
+METAL_ENGINES = frozenset({"qwen36", "glm", "glm53", "inkling", "kimi"})
+
+#: The engines the setup builds with Metal on its own, as VULKAN_IGPU_MEASURED does for
+#: an integrated GPU: those measured faster there than on the CPU. Qwen3.6's graph wrote
+#: at 9.2 tok/s against 1.85 and read a prompt at 111 against 3.1 on an 8 GB M1
+#: (docs/experiments/qwen36-metal-graph-2026-10-05). The others stay on the CPU unless
+#: asked (--backend metal): GLM-5.2's defaults ran slower on Metal than its tuned run
+#: (docs/METAL-M5MAX-PERF-REPORT.md), Kimi K3's decode lands close to the CPU's
+#: (docs/kimi_k3_metal_tuning.md), and Inkling and GLM-5.3-Flash have no Mac figure.
+METAL_MEASURED = frozenset({"qwen36"})
+
+#: What a Metal build of each engine reads to use the GPU (run_environment). Qwen3.6
+#: needs nothing: its Metal build runs the graph unless COLI_METAL=0 (qwen36.c).
+METAL_RUN_ENV = {"glm": {"COLI_METAL": "1"}, "glm53": {"COLI_METAL": "1"},
+                 "inkling": {"COLI_METAL": "1", "INK2_METAL": "1"},
+                 "kimi": {"K3_METAL": "1"}}
+
 #: How a backend is named in a sentence: "the CUDA build", "using the CPU".
-BACKEND_NAME = {"cuda": "CUDA", "vulkan": "Vulkan", "cpu": "CPU"}
-USING = {"cuda": "CUDA", "vulkan": "Vulkan", "cpu": "the CPU"}
+BACKEND_NAME = {"cuda": "CUDA", "vulkan": "Vulkan", "metal": "Metal", "cpu": "CPU"}
+USING = {"cuda": "CUDA", "vulkan": "Vulkan", "metal": "Metal", "cpu": "the CPU"}
 
 
 def cuda_problem(cards, family, tc):
@@ -589,6 +614,32 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
     if requested == "cpu":
         decision["reason"] = "CPU only, as requested"
         return decision
+    metal_note = ""
+    apple = host_os() == "darwin" and host_machine() in ("arm64", "aarch64")
+    if requested == "metal" and not apple:
+        raise SetupError("--backend metal: Metal runs on a Mac with Apple silicon; "
+                         "run with --backend auto to see what this machine can use")
+    if requested == "metal" and family.id not in METAL_ENGINES:
+        raise SetupError(f"--backend metal: {family.display_name} has no Metal path; "
+                         "run with --backend auto to use the CPU")
+    if apple and family.id in METAL_ENGINES and "metal" not in exclude:
+        chip = (hw.get("cpu") or {}).get("name") or "Apple silicon"
+        if requested == "metal" or family.id in METAL_MEASURED:
+            if tc.get("can_build_metal") or prebuilt_runs(family, "metal"):
+                reason = f"{chip}, the Apple GPU through Metal"
+                if family.id == "qwen36":
+                    reason += ("; its Metal graph takes no images and returns no prompt "
+                               "logprobs, COLI_METAL=0 runs the CPU engine, which does")
+                decision.update(backend="metal", gpu=chip, reason=reason)
+                return decision
+            if requested == "metal":
+                raise SetupError("--backend metal: nothing here can build the Metal engine: "
+                                 f"{package_hint(['build'], hw.get('os'))}")
+            decision["missing"].append(("metal", package_hint(["build"], hw.get("os"))))
+        else:
+            metal_note = (f"{family.display_name} has a Metal path that was not measured "
+                          "faster than the CPU on a Mac: the engine runs on the CPU "
+                          "(--backend metal uses the GPU anyway)")
     cuda_engine = family.id in CUDA_ENGINES and host_os().startswith("linux")
     win_cuda = host_os() == "win32" and family.id in WINDOWS_CUDA_ENGINES
     blocked = None
@@ -665,7 +716,9 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
         raise SetupError(f"--backend vulkan: no Vulkan device answered{_no_vulkan_detail(nvidia)}; "
                          "run with --backend auto to see what this machine can use")
     if not vk and not nvidia:
-        decision["reason"] = "no GPU found: the engine runs on the CPU"
+        decision["reason"] = metal_note or (
+            "the Metal build failed: the engine runs on the CPU" if "metal" in exclude
+            else "no GPU found: the engine runs on the CPU")
     elif nvidia and blocked is None and not decision["missing"]:
         # An NVIDIA card with no path to it and nothing to install that would open one:
         # say which card and why, and the setup asks before the download (#2846).
@@ -741,13 +794,15 @@ def binary_backends(path):
         found.add("cuda")
     if binary_links(path, (b"libvulkan.so", b"vulkan-1.dll", b"libvulkan.1.dylib")):
         found.add("vulkan")
+    if binary_links(path, (b"Metal.framework",)):   # only a METAL=1 build links it
+        found.add("metal")
     return found
 
 
 def binary_backend(path):
     """The kind of build the binary is, which a rebuild keeps: CUDA before Vulkan."""
     found = binary_backends(path)
-    return "cuda" if "cuda" in found else "vulkan" if "vulkan" in found else "cpu"
+    return next((kind for kind in ("cuda", "vulkan", "metal") if kind in found), "cpu")
 
 
 def prebuilt_runs(family, backend, directory=None):
@@ -835,6 +890,8 @@ def make_command(family, backend, tc, make_args=()):
     args = [target, f"ARCH={os.environ.get('ARCH') or 'native'}"]
     if backend == "vulkan":
         args.append("VK=1")
+    elif backend == "metal":
+        args.append("METAL=1")
     elif backend == "cuda":
         args.append("CUDA=1")
         # Vulkan too where it builds, for the engines that run on it when their CUDA path
@@ -1175,7 +1232,8 @@ def seed_expert_profile(entry, model_dir, out=print):
         "loads first); your own use extends it")
     return True
 # What the toolchain needs to build each kind of engine (toolchain()).
-CAN_BUILD = {"cpu": "can_build", "vulkan": "can_build_vulkan", "cuda": "can_build_cuda"}
+CAN_BUILD = {"cpu": "can_build", "vulkan": "can_build_vulkan", "cuda": "can_build_cuda",
+             "metal": "can_build_metal"}
 
 
 def refresh_engine(family, backend, tc, path, out=print, make_args=()):
@@ -1298,6 +1356,8 @@ def run_environment(backend, engine, family, hw):
             cores = (hw.get("cpu") or {}).get("physical_cores")
             if cores:
                 env["OMP_NUM_THREADS"] = str(cores)
+    elif backend == "metal":
+        env.update(METAL_RUN_ENV.get(family.id, {}))
     return env
 
 
@@ -2292,7 +2352,7 @@ def cmd_setup(a, ui=None):
     # A build that failed in the run this one resumes is not tried again; a new
     # choice (another model, --reconfigure, --backend) starts clean.
     failed = [] if (a.backend or a.no_gpu or picking or not resume) else \
-        [b for b in (resume.get("failed_builds") or []) if b in ("cuda", "vulkan")]
+        [b for b in (resume.get("failed_builds") or []) if b in ("cuda", "vulkan", "metal")]
     decision = choose_backend(hw, family, tc, requested, exclude=tuple(failed))
     if failed:
         decision["reason"] = (f"the {BACKEND_NAME[failed[-1]]} build failed in the last run "

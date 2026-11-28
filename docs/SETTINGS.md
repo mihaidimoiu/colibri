@@ -89,7 +89,7 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 | `--model ID` | the recommendation | Catalog model to install (`--list` shows the ids). |
 | `--model-dir DIR` | none | Use a model already on disk instead of downloading one. |
 | `--dir DIR` | `~/colibri-models` | Folder for downloaded models. |
-| `--backend` | `auto` | `auto`, `cpu`, `vulkan` or `cuda`: the engine build. `auto` takes CUDA, then Vulkan, then the CPU. |
+| `--backend` | `auto` | `auto`, `cpu`, `vulkan`, `cuda` or `metal`: the engine build. `auto` takes CUDA, then Vulkan, then the CPU. On a Mac with Apple silicon `auto` takes Metal for the engines measured faster there (Qwen3.6) and the CPU for the rest; `metal` asks for it on any engine with a Metal path (GLM-5.2, GLM-5.3-Flash, Inkling, Kimi K3, Qwen3.6). |
 | `--no-gpu` | off | Same as `--backend cpu`. |
 | `--host`, `--port` | `127.0.0.1`, `8000` | Where the configured server listens. |
 | `--no-start` | off | Stop after writing the run configuration. |

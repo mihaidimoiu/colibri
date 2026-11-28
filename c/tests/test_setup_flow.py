@@ -741,6 +741,151 @@ class CudaEngineTable(unittest.TestCase):
                 self.assertNotIn("min_toolkit", entry, family_id)
 
 
+TC_MAC = dict(TC_ALL, glslc=None, vulkan_headers=False, nvcc=None, can_build_vulkan=False,
+              can_build_cuda=False, can_build_metal=True)
+
+
+def mac_report():
+    hw = hw_report(os_id="macos")
+    hw["cpu"] = dict(hw["cpu"], name="Apple M1 Max", arch="arm64")
+    return hw
+
+
+class MetalBackendChoice(unittest.TestCase):
+    """A Mac with Apple silicon: Metal for the engines measured faster there
+    (METAL_MEASURED), by name for any engine with a Metal path (METAL_ENGINES)."""
+
+    def choose(self, family="qwen36", requested="auto", tc=TC_MAC, platform="darwin",
+               machine="arm64", exclude=(), hw=None):
+        with modeled(platform, machine), tempfile.TemporaryDirectory() as empty, \
+                mock.patch.object(setup_flow, "HERE", empty):
+            return setup_flow.choose_backend(hw or mac_report(), family_by_id(family), tc,
+                                             requested, exclude=exclude)
+
+    def test_auto_takes_metal_for_the_measured_engine(self):
+        decision = self.choose()
+        self.assertEqual(decision["backend"], "metal")
+        self.assertEqual(decision["gpu"], "Apple M1 Max")
+        self.assertIn("COLI_METAL=0", decision["reason"])   # what the graph does not do
+
+    def test_auto_keeps_the_other_metal_engines_on_the_cpu(self):
+        for family in sorted(setup_flow.METAL_ENGINES - setup_flow.METAL_MEASURED):
+            with self.subTest(family=family):
+                decision = self.choose(family)
+                self.assertEqual(decision["backend"], "cpu")
+                self.assertIn("--backend metal", decision["reason"])
+                self.assertEqual(self.choose(family, "metal")["backend"], "metal")
+
+    def test_an_engine_without_a_metal_path(self):
+        decision = self.choose("olmoe")
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertIn("no GPU found", decision["reason"])
+        with self.assertRaisesRegex(setup_flow.SetupError, "no Metal path"):
+            self.choose("olmoe", "metal")
+
+    def test_metal_is_a_mac_with_apple_silicon(self):
+        self.assertEqual(self.choose(machine="x86_64")["backend"], "cpu")       # an Intel Mac
+        self.assertEqual(self.choose(platform="linux", machine="aarch64")["backend"], "cpu")
+        for platform, machine in (("darwin", "x86_64"), ("linux", "x86_64"), ("win32", "amd64")):
+            with self.subTest(platform=platform, machine=machine), \
+                    self.assertRaisesRegex(setup_flow.SetupError, "Apple silicon"):
+                self.choose(requested="metal", platform=platform, machine=machine)
+
+    def test_cpu_by_name_and_after_a_failed_build(self):
+        self.assertEqual(self.choose(requested="cpu")["backend"], "cpu")
+        failed = self.choose(exclude=("metal",))
+        self.assertEqual(failed["backend"], "cpu")
+        self.assertIn("Metal build failed", failed["reason"])
+
+    def test_no_compiler(self):
+        tc = dict(TC_MAC, make=None, cc=None, can_build=False, can_build_metal=False)
+        decision = self.choose(tc=tc)
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertEqual([kind for kind, _hint in decision["missing"]], ["metal"])
+        with self.assertRaisesRegex(setup_flow.SetupError, "nothing here can build"):
+            self.choose(requested="metal", tc=tc)
+
+    def test_a_metal_engine_already_here_needs_no_compiler(self):
+        tc = dict(TC_MAC, make=None, cc=None, can_build=False, can_build_metal=False)
+        with modeled("darwin", "arm64"), tempfile.TemporaryDirectory() as here, \
+                mock.patch.object(setup_flow, "HERE", here):
+            path = os.path.join(here, "qwen36")
+            with open(path, "wb") as handle:
+                handle.write(b"\xcf\xfa\xed\xfe /System/Library/Frameworks/Metal.framework/Versions/A/Metal")
+            self.assertEqual(setup_flow.binary_backends(path), {"metal"})
+            self.assertEqual(setup_flow.binary_backend(path), "metal")
+            decision = setup_flow.choose_backend(mac_report(), family_by_id("qwen36"), tc, "auto")
+            self.assertEqual(decision["backend"], "metal")
+            with open(path, "wb") as handle:
+                handle.write(b"\xcf\xfa\xed\xfe /usr/lib/libSystem.B.dylib")
+            self.assertEqual(setup_flow.binary_backend(path), "cpu")
+
+    def test_make_command_and_run_environment(self):
+        with modeled("darwin", "arm64"), mock.patch.dict(os.environ, {"ARCH": ""}):
+            cmd, _cwd, _env = setup_flow.make_command(family_by_id("qwen36"), "metal", TC_MAC)
+            self.assertEqual(cmd[-3:], ["qwen36", "ARCH=native", "METAL=1"])
+        hw = mac_report()
+        # Qwen3.6's Metal build runs its graph with nothing set (qwen36.c)
+        self.assertEqual(setup_flow.run_environment("metal", "x", family_by_id("qwen36"), hw), {})
+        self.assertEqual(setup_flow.run_environment("metal", "x", family_by_id("glm"), hw),
+                         {"COLI_METAL": "1"})
+        self.assertEqual(setup_flow.run_environment("metal", "x", family_by_id("kimi"), hw)["K3_METAL"], "1")
+        self.assertEqual(setup_flow.run_environment("metal", "x", family_by_id("inkling"), hw)["INK2_METAL"], "1")
+        self.assertEqual(setup_flow.CAN_BUILD["metal"], "can_build_metal")
+        self.assertEqual(setup_flow.BACKEND_NAME["metal"], "Metal")
+
+    def test_a_failed_metal_build_falls_back_to_the_cpu(self):
+        calls = []
+
+        def build(family, backend, tc, out=print, make_args=(), update=False):
+            calls.append(backend)
+            if backend == "metal":
+                raise setup_flow.BuildError("the qwen36 Metal build failed", "metal", "/tmp/log")
+            return "/x/qwen36"
+
+        ui = mock.Mock(interactive=False)
+        with modeled("darwin", "arm64"), tempfile.TemporaryDirectory() as empty, \
+                mock.patch.object(setup_flow, "HERE", empty), \
+                mock.patch.object(setup_flow, "build_engine", side_effect=build):
+            hw = mac_report()
+            decision = setup_flow.choose_backend(hw, family_by_id("qwen36"), TC_MAC, "auto")
+            info, decision, failed = setup_flow.resolve_with_fallback(
+                ui, family_by_id("qwen36"), None, decision, TC_MAC, hw, "auto")
+        self.assertEqual(calls, ["metal", "cpu"])
+        self.assertEqual((info["backend"], decision["backend"], failed), ("cpu", "cpu", ["metal"]))
+
+
+class MetalEngineTable(unittest.TestCase):
+    """METAL_ENGINES and METAL_RUN_ENV say which engines a METAL=1 build gives a Metal
+    path and what turns it on; this reads the same from the Makefile and the sources."""
+
+    def test_the_engines_whose_rule_links_the_metal_backend(self):
+        makefile = (C_DIR / "Makefile").read_text(encoding="utf-8")
+        linked = set()
+        for family in family_registry.FAMILIES:
+            match = re.search(rf"^{re.escape(family.engine_artifact)}\$\(EXE\):.*$", makefile, re.M)
+            if match and "$(METAL_OBJ)" in match.group(0):
+                linked.add(family.id)
+        self.assertEqual(linked, set(setup_flow.METAL_ENGINES))
+        self.assertLessEqual(setup_flow.METAL_MEASURED, setup_flow.METAL_ENGINES)
+        self.assertIn("METAL     ?= 0", makefile)        # a plain make is a CPU build
+        self.assertIn("LDFLAGS  += -framework Metal", makefile)   # binary_backends' needle
+
+    def test_what_turns_each_metal_path_on(self):
+        sources = {"glm": "colibri.c", "glm53": "glm53.c", "inkling": "inkling.c",
+                   "kimi": "kimi_k3.c"}
+        self.assertEqual(set(sources) | {"qwen36"}, set(setup_flow.METAL_ENGINES))
+        for family_id, name in sources.items():
+            text = (C_DIR / name).read_text(encoding="utf-8")
+            for variable in setup_flow.METAL_RUN_ENV[family_id]:
+                with self.subTest(family=family_id, variable=variable):
+                    self.assertIn(f'"{variable}"', text)
+        # Qwen3.6: on unless COLI_METAL=0, so the setup sets nothing
+        qwen36 = (C_DIR / "qwen36.c").read_text(encoding="utf-8")
+        self.assertIn("(!metal_option || atoi(metal_option))", qwen36)
+        self.assertNotIn("qwen36", setup_flow.METAL_RUN_ENV)
+
+
 class WindowsCudaPackage(unittest.TestCase):
     """WINDOWS_CUDA_ENGINES says which engines the release's windows-x86_64-cuda.zip
     carries; this reads the same list from release.yml's cuda-windows job, which builds,
