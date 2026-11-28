@@ -397,9 +397,11 @@ vector size in `embedding_dimensions` when the served engine does.
 **What a vector is.** The chat model's own final hidden state (the rows its LM head
 reads), pooled over the input's tokens and L2-normalised. It is not the output of a
 model trained to embed: nothing taught these vectors to put similar texts close
-together, and their cosines sit in a narrow, high band. Use them to rank texts
-against each other; do not read an absolute cosine as a similarity score or reuse a
-threshold tuned for an embedding model.
+together. On Qwen3.6-35B-A3B three sentences about a cat on a mat score 0.88 to 0.93
+against each other and 0.58 to 0.64 against two about tax filing, which score 0.81
+together (mean pooling), so unrelated texts still sit well above zero. Use the
+vectors to rank texts against each other; do not read an absolute cosine as a
+similarity score or reuse a threshold tuned for an embedding model.
 
 ```bash
 curl http://127.0.0.1:8000/v1/embeddings \

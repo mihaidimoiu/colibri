@@ -21,8 +21,8 @@ here is `qwen36`.
 
 - [ ] 0. Baseline: `make -C c check` passes on untouched `main`
 - [x] 1. Stale docs and flags
-- [ ] 2. Metal in macOS setup
-- [ ] 3. `POST /v1/embeddings` for qwen36
+- [ ] 2. Metal in macOS setup (code and tests done; real tok/s comparison open)
+- [ ] 3. `POST /v1/embeddings` for qwen36 (code, tests and docs done; real-model run open)
 - [ ] 4. Performance experiment: Metal graph expert cache on 32 GB
 
 ## 1. Stale docs and flags
@@ -56,28 +56,34 @@ win (1.85 to 9.2 tok/s on an 8 GB M1,
 `docs/experiments/qwen36-metal-graph-2026-10-05/`). The other Metal-capable engines
 (glm, inkling, glm53, kimi) are reachable with `--backend metal`.
 
-- [ ] `c/setup_flow.py`
-  - [ ] `METAL_ENGINES`, `METAL_MEASURED` beside `VULKAN_IGPU_MEASURED`
-  - [ ] `"metal"` in `BACKEND_NAME` / `USING` / `CAN_BUILD`
-  - [ ] `toolchain()`: `can_build_metal` on darwin/arm64
-  - [ ] `choose_backend`: darwin branch, honours `exclude` so a failed build falls
+- [x] `c/setup_flow.py`
+  - [x] `METAL_ENGINES`, `METAL_MEASURED` beside `VULKAN_IGPU_MEASURED`
+  - [x] `"metal"` in `BACKEND_NAME` / `USING` / `CAN_BUILD`
+  - [x] `toolchain()`: `can_build_metal` on darwin/arm64
+  - [x] `choose_backend`: darwin branch, honours `exclude` so a failed build falls
     back to CPU
-  - [ ] `make_command`: `METAL=1`
-  - [ ] `binary_backends`: recognise a binary linked against `Metal.framework`
-  - [ ] `run_environment`: `COLI_METAL=1` (`K3_METAL=1` kimi, `INK2_METAL=1` inkling);
-    nothing for qwen36, whose Metal build runs the graph unless `COLI_METAL=0`
-  - [ ] resume filter accepts `"metal"`
-  - [ ] the reason line names the limits: no images or logprobs under the graph,
-    `KV_SLOTS>1` falls back to the CPU engine, `COLI_METAL=0` restores them
-- [ ] `c/coli`: `--backend metal` choice; `cmd_build` passes `METAL=1` on darwin/arm64
+  - [x] `make_command`: `METAL=1`
+  - [x] `binary_backends`: recognise a binary linked against `Metal.framework`
+  - [x] `run_environment`: `COLI_METAL=1` for glm and glm53, plus `INK2_METAL=1` for
+    inkling; `K3_METAL=1` alone for kimi (it reads no `COLI_METAL`); nothing for qwen36,
+    whose Metal build runs the graph unless `COLI_METAL=0`
+  - [x] resume filter accepts `"metal"`
+  - [x] the reason line names the limits: no images or prompt logprobs under the graph,
+    `COLI_METAL=0` restores them
+- [x] `c/coli`: `--backend metal` choice; `cmd_build` passes `METAL=1` on darwin/arm64
   for `METAL_MEASURED` families
-- [ ] `docs/SETTINGS.md`
-- [ ] Tests in `c/tests/test_setup_flow.py` (backend choice, run configuration, make
+- [x] `docs/SETTINGS.md`
+- [x] Tests in `c/tests/test_setup_flow.py` (backend choice, run configuration, make
   command, a `MetalEngineTable` modelled on `CudaEngineTable`)
 - [ ] Real run on this Mac: qwen36 tok/s with Metal and with `COLI_METAL=0`
 
+Done on this Mac: `coli setup --model qwen36-35b --backend auto --no-start --yes` chose
+Metal, built `qwen36` with `METAL=1` and downloaded the model to
+`~/colibri-models/qwen36-35b`.
+
 Known and left alone: `c/model_fit.py` has no Metal speed figures, so setup's speed
-estimate for a Mac stays the CPU one.
+estimate for a Mac is the CPU one. `c/setup_catalog.py` now labels it CPU instead of
+Metal.
 
 ## 3. `POST /v1/embeddings` for qwen36
 
@@ -90,21 +96,26 @@ Semantics: mean pooling then L2 normalisation (`colibri.pooling: "mean" | "last"
 input a string, a list of strings, a token array or a list of token arrays, at most 64;
 raw text with no chat template.
 
-- [ ] Codec (`c/serve_codec.h`): `EMBED <id> <slot> <bytes> <pool> <ids>` request,
+- [x] Codec (`c/serve_codec.h`): `EMBED <id> <slot> <bytes> <pool> <ids>` request,
   `EMBEDDING <id> <dim> <bytes>` + little-endian f32 response, C test in
   `c/tests/test_serve_codec.c`
-- [ ] Engine (`c/qwen36.c`): reader code, both dispatchers, `q36_embed_serve_one`
-  (park the slot's conversation, reset, encode, step, pool, write),
+- [x] Engine (`c/qwen36.c`): reader code, both dispatchers, `q36_embed_serve_one`
+  (reset the slot as a Clef decision does, encode, step, pool, write; the slot's
+  conversation is not parked, it is read again at its next turn),
   `CAPS embed=<hidden>` only when the Metal graph is off
-- [ ] Engine harness `c/tests/qwen36_embed_serve_harness.py` + make target on the tiny
-  fixture: repeat is byte-identical, norm about 1, text and its ids agree, a chat turn
+- [x] Engine test `c/tests/test_qwen36_embed_serve.py` + `make qwen36-embed-serve-check`,
+  on the stdlib fixture `test_qwen36_graph.py` writes (the v128 fixtures need torch): repeat is byte-identical, norm about 1, text and its ids agree, a chat turn
   afterwards still works
-- [ ] Registry (`c/family_registry.py`): `embeddings` capability, true for qwen36
-- [ ] Gateway (`c/openai_server.py`): `Engine.embed()`, route, handler, 501 when the
-  family or the running engine lacks it, `/v1/models` reporting
-- [ ] Gateway tests `c/tests/test_embeddings_api.py` with a fake engine
-- [ ] Golden fixtures in `c/tests/golden_fixture_capture.py`
-- [ ] Docs: `docs/api.md`, `docs/serve_protocol.md`,
+- [x] Registry (`c/family_registry.py`): `embeddings` capability, true for qwen36
+- [x] Gateway (`c/openai_server.py`): `Engine.embed()`, route, handler, 400
+  `unsupported_endpoint` when the family or the running engine lacks it (the code the
+  other routes use), `/v1/models` reporting
+- [x] Gateway tests `c/tests/test_embeddings_api.py` with a fake engine
+- [ ] Golden fixtures: `c/tests/golden_fixture_capture.py` is a before/after tool
+  against a running server with nothing committed, so no case is added to it; it is
+  run before and after the change on the real model to show the other routes did not
+  move
+- [x] Docs: `docs/api.md`, `docs/serve_protocol.md`,
   `docs/api-reference/openapi.json`, `README.md` + translations, `docs/qwen36.md`,
   `CHANGELOG.md`
 - [ ] Real run: same request twice gives identical vectors; a paraphrase pair scores
