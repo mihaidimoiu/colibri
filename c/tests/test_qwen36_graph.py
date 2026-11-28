@@ -616,8 +616,10 @@ class GraphRuns(unittest.TestCase):
         for e in envs:
             env.update(e)
         p = subprocess.run([ENGINE, "8", "4", path], env=env, capture_output=True, timeout=600)
+        # the tokens the run samples, a DUMP row each (assert_ran): N_NEW on a text, and on a ref.json the
+        # tokens of the full ids after the prompt's, whatever N_NEW says
         run = {"code": p.returncode, "stdout": p.stdout, "stderr": p.stderr.decode(errors="replace"), "env": env,
-               "n_new": n_new}
+               "n_new": len(ref[1]) - len(ref[0]) if ref else n_new}
         for key in ("layers", "logits"):
             path = os.path.join(out, key + ".f32")
             run[key] = floats_of(path) if os.path.exists(path) else array("f")
