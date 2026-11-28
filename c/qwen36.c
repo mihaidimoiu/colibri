@@ -5135,8 +5135,15 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
     if (m->metal_graph) {
         double built = now_s();
         /* The graph's expert cache: QWEN_EXPERT_CACHE_BYTES, else a sixteenth
-         * of the RAM (512 MiB on 8 GB). Every token needs every non-expert
-         * weight too; a larger cache helps only while the rest still fits. */
+         * of the RAM (512 MiB on 8 GB), and a quarter from 32 GB up (8 GiB on
+         * 32 GB). Every token needs every non-expert weight too; a larger cache
+         * helps only while the rest still fits. On 8 GB the sixteenth is what
+         * fits. On a 32 GB M1 Max the quarter, 8 GiB, is the size measured: a
+         * server answers 36 chat requests 31% faster with it than with the
+         * sixteenth and a long answer comes 19% faster, with 9 to 10 GB of the
+         * machine held against 4 to 5 and no swap, where 18 GiB swapped
+         * (docs/experiments/qwen36-server-cache-2026-11-28). Between the two
+         * sizes nothing is measured, so the sixteenth stays there. */
         const char *budget = getenv("QWEN_EXPERT_CACHE_BYTES");
         if (budget && *budget) {
             char *end = NULL; errno = 0; unsigned long long bytes = strtoull(budget, &end, 10);
@@ -5147,7 +5154,7 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
         } else {
             uint64_t ram = 0; size_t len = sizeof(ram);
             if (sysctlbyname("hw.memsize", &ram, &len, NULL, 0) || !ram) ram = (uint64_t)8 << 30;
-            m->global_cache_budget = (size_t)(ram / 16);
+            m->global_cache_budget = (size_t)(ram / (ram >= ((uint64_t)32 << 30) ? 4 : 16));
         }
         qwen_expert_file_open(m, snap);
         qwen36_graph_mtp_load(m);

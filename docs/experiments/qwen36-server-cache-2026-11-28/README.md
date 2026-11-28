@@ -82,9 +82,11 @@ of a chat, above, it is not.
 On this machine a server gains 31% from `QWEN_EXPERT_CACHE_BYTES=8589934592`, a long
 answer in a process of its own 19%, and a short one loses nothing when the memory is
 free. The cost is memory: 9 to 10 GB resident against 4 to 5, and 18 GiB pushed this
-machine into swap. The default stays a sixteenth of the RAM in this record: it is
-what an 8 GB Mac needs, and what share a 32 GB one should take by default is a
-choice about how much of the machine a model may hold, with other programs open.
+machine into swap. The default was a sixteenth of the RAM on every machine when
+these runs were made, which is what an 8 GB Mac needs. After this record the
+default became a quarter of the RAM on a Mac with 32 GB or more, 8 GiB on this one,
+the trial arm above; between 8 and 32 GB nothing is measured and the sixteenth
+stays. `QWEN_EXPERT_CACHE_BYTES=2147483648` gives the baseline arm again.
 
 Not measured: several conversations at once (the Metal graph runs one), a cold file
 cache, another machine or model, mains power (the machine was on battery, kept

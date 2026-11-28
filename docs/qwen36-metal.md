@@ -183,7 +183,9 @@ beside the model that does not match is set aside with the reason and the
 matrices are converted, while one named by `QWEN_DENSE_CACHE` stops the start.
 
 The routed-expert cache defaults to a sixteenth of the RAM (512 MiB on an
-8 GB Mac); `QWEN_EXPERT_CACHE_BYTES=<bytes>` changes it. A larger cache means
+8 GB Mac), and to a quarter on a Mac with 32 GB or more (8 GiB on 32 GB, the
+size measured there); `QWEN_EXPERT_CACHE_BYTES=<bytes>` changes it
+(`2147483648` is the sixteenth of 32 GB, the default before). A larger cache means
 fewer disk reads, as long as the rest of the working set still fits. Its slots
 are cut from shared Metal heaps of 64 MiB (`QWEN36_SLOT_HEAP=0`: a buffer a
 slot, as before): the kernel's part of every batch grew with the number of

@@ -26,6 +26,7 @@ here is `qwen36`.
 - [x] 4. Performance experiment: Metal graph expert cache on 32 GB (a regression: the default holds)
 - [x] 5. Follow-ups: why a larger cache was slower, the heap fix, the Metal graph test
 - [x] 6. The warm-up cost (no engine fix: it is the system's memory state) and the server case (+31% with 8 GiB)
+- [x] 7. The default expert cache on 32 GB and up: a quarter of the RAM
 
 ## 1. Stale docs and flags
 
@@ -180,6 +181,15 @@ Answered in item 5.
   (+30.7%), the same answers, ahead from the first request. Record and manifest in
   `docs/experiments/qwen36-server-cache-2026-11-28/`.
 
-Open, and a decision more than a measurement: whether a machine with 32 GB or more
-should take a larger expert cache by default. It gains 19 to 31% here and holds 9 to
-10 GB of the machine against 4 to 5.
+## 7. The default cache on 32 GB and up
+
+- [x] Decided: raise it. `c/qwen36.c` takes a quarter of the RAM for the Metal graph's
+  expert cache from 32 GB up (8 GiB on 32 GB, the measured size) and a sixteenth below,
+  as before. `QWEN_EXPERT_CACHE_BYTES=2147483648` is the old size on a 32 GB Mac.
+- [x] Checked: the engine reports 4,854 slots with nothing set; the 34 graph tests pass.
+  The measurements are the 8 GiB arms of the two records above, the same configuration.
+
+Known cost, stated in the changelog and the docs: 9 to 10 GB held against 4 to 5, and a
+short answer in a new process can be 6 to 11% slower when less memory than that is
+free. Not measured: 64 GB and up (a quarter there holds nearly every expert of this
+model), 16 to 24 GB machines, other models.

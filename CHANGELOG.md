@@ -75,15 +75,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   instead of running the whole model on the CPU at a fraction of the speed. Default off.
 ### Changed
 
+- **qwen36 on a Mac with 32 GB or more: the expert cache defaults to a quarter of the RAM.** It was
+  a sixteenth on every machine (2 GiB on 32 GB, 1,213 of Qwen3.6-35B's 10,240 experts). From 32 GB
+  up it is now a quarter (8 GiB on 32 GB), the size measured on an M1 Max: a server answers 36 chat
+  requests 31% faster and a 1,024-token answer comes 19% faster, the same tokens. The engine then
+  holds 9 to 10 GB of the machine where it held 4 to 5; when less memory than that is free, a short
+  answer in a new process can be 6 to 11% slower while the system finds it. Below 32 GB nothing
+  changes. `QWEN_EXPERT_CACHE_BYTES=2147483648` is the size before on a 32 GB Mac
+  ([the record](docs/experiments/qwen36-server-cache-2026-11-28/README.md)).
+
 - **qwen36 on a Mac: a larger expert cache no longer slows every step.** Each slot of the Metal
   graph's expert cache was a Metal buffer of its own, and the kernel's part of every batch the GPU
   queue takes grew with the number of buffers, about 156 batches a decoded token. The slots are now
   cut from shared heaps of 64 MiB. On a 32 GB M1 Max, 1,024 tokens with `QWEN_EXPERT_CACHE_BYTES`
   at 8 GiB went from 19.7 to 25.1 tok/s, the same tokens and logits; the default cache (2 GiB
   there) is unchanged at 21.1 to 21.2, and a server there answers 36 chat requests 31% faster with
-  8 GiB than with the default (27.9 against 21.3 tok/s). The default size stays a sixteenth of the
-  RAM: 8 GiB holds 9 to 10 GB of the machine against 4 to 5, and is the user's choice.
-  `QWEN36_SLOT_HEAP=0` gives every slot its own buffer again (the records:
+  8 GiB than with 2 GiB (27.9 against 21.3 tok/s). `QWEN36_SLOT_HEAP=0` gives every slot its own
+  buffer again (the records:
   [the heaps](docs/experiments/qwen36-slot-heap-2026-11-28/README.md),
   [the server](docs/experiments/qwen36-server-cache-2026-11-28/README.md)).
 
