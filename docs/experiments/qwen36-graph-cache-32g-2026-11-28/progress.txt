@@ -1,0 +1,19 @@
+# first series (stopped after the 18 GiB run wrote swap)
+00-warmup B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b Speed: 17.57 tok/s (14.6s for 256 tokens) | Expert cache hit rate: 57.3% (hit=50667 miss=37707) | TTFT: 2.413 s (time to first token) | exit=0
+01-B B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b Speed: 17.75 tok/s (14.4s for 256 tokens) | Expert cache hit rate: 57.3% (hit=50667 miss=37707) | TTFT: 2.423 s (time to first token) | exit=0
+02-T18 T18 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b Speed: 13.26 tok/s (19.3s for 256 tokens) | Expert cache hit rate: 91.3% (hit=80669 miss=7705) | TTFT: 4.923 s (time to first token) | exit=0
+# second series
+s00-warmup B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=7373.44->7373.44 Speed: 18.79 tok/s (13.6s for 256 tokens) | Expert cache hit rate: 57.3% (hit=50667 miss=37707) | TTFT: 2.041 s (time to first token) | exit=0
+s01-B B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=7373.44->7373.44 Speed: 18.93 tok/s (13.5s for 256 tokens) | Expert cache hit rate: 57.3% (hit=50667 miss=37707) | TTFT: 2.086 s (time to first token) | exit=0
+s02-T8 T8 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=7373.44->7357.44 Speed: 12.87 tok/s (19.9s for 256 tokens) | Expert cache hit rate: 85.0% (hit=75138 miss=13236) | TTFT: 4.041 s (time to first token) | exit=0
+s03-T8 T8 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=7349.44->7349.44 Speed: 13.27 tok/s (19.3s for 256 tokens) | Expert cache hit rate: 85.0% (hit=75138 miss=13236) | TTFT: 3.711 s (time to first token) | exit=0
+s04-B B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=7301.44->7301.44 Speed: 18.89 tok/s (13.6s for 256 tokens) | Expert cache hit rate: 57.3% (hit=50667 miss=37707) | TTFT: 2.098 s (time to first token) | exit=0
+s05-B B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=7101.38->6997.38 Speed: 17.56 tok/s (14.6s for 256 tokens) | Expert cache hit rate: 57.3% (hit=50667 miss=37707) | TTFT: 2.616 s (time to first token) | exit=0
+s06-T8 T8 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=6989.38->6989.38 Speed: 12.11 tok/s (21.1s for 256 tokens) | Expert cache hit rate: 85.0% (hit=75138 miss=13236) | TTFT: 4.257 s (time to first token) | exit=0
+s07-T8 T8 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=6973.38->6973.38 Speed: 13.01 tok/s (19.7s for 256 tokens) | Expert cache hit rate: 85.0% (hit=75138 miss=13236) | TTFT: 3.773 s (time to first token) | exit=0
+s08-B B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=6973.38->6965.38 Speed: 18.72 tok/s (13.7s for 256 tokens) | Expert cache hit rate: 57.3% (hit=50667 miss=37707) | TTFT: 2.098 s (time to first token) | exit=0
+timers-B B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=6965.38->6965.38 Speed: 18.24 tok/s (14.0s for 256 tokens) | Expert cache hit rate: 57.3% (hit=50667 miss=37707) | TTFT: 2.096 s (time to first token) | exit=0
+timers-T8 T8 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=6957.38->6957.38 Speed: 12.45 tok/s (20.6s for 256 tokens) | Expert cache hit rate: 85.0% (hit=75138 miss=13236) | TTFT: 3.928 s (time to first token) | exit=0
+dump-B B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=6957.38->6957.38 Speed: 18.81 tok/s (13.6s for 256 tokens) | Expert cache hit rate: 57.3% (hit=50667 miss=37707) | TTFT: 2.051 s (time to first token) | exit=0
+dump-T8 T8 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=6957.38->6957.38 Speed: 12.75 tok/s (20.1s for 256 tokens) | Expert cache hit rate: 85.0% (hit=75138 miss=13236) | TTFT: 3.986 s (time to first token) | exit=0
+DONE

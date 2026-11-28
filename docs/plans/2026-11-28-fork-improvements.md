@@ -19,11 +19,11 @@ here is `qwen36`.
 
 ## Progress
 
-- [ ] 0. Baseline: `make -C c check` passes on untouched `main`
+- [x] 0. Baseline: `make -C c check` passes on the untouched tree (3,844 Python tests, 685 skipped; 107 compiler warnings from Apple clang 21 before any change here)
 - [x] 1. Stale docs and flags
-- [ ] 2. Metal in macOS setup (code and tests done; real tok/s comparison open)
-- [ ] 3. `POST /v1/embeddings` for qwen36 (code, tests and docs done; real-model run open)
-- [ ] 4. Performance experiment: Metal graph expert cache on 32 GB
+- [x] 2. Metal in macOS setup
+- [x] 3. `POST /v1/embeddings` for qwen36
+- [x] 4. Performance experiment: Metal graph expert cache on 32 GB (a regression: the default holds)
 
 ## 1. Stale docs and flags
 
@@ -75,7 +75,7 @@ win (1.85 to 9.2 tok/s on an 8 GB M1,
 - [x] `docs/SETTINGS.md`
 - [x] Tests in `c/tests/test_setup_flow.py` (backend choice, run configuration, make
   command, a `MetalEngineTable` modelled on `CudaEngineTable`)
-- [ ] Real run on this Mac: qwen36 tok/s with Metal and with `COLI_METAL=0`
+- [x] Real run on this Mac, served as setup launches it (`coli serve --auto-tier`), 128 tokens, 3 runs after a warm-up: 5.75 to 5.90 s on Metal (about 22 tok/s) against 9.75 to 10.22 s with `COLI_METAL=0` (about 13 tok/s)
 
 Done on this Mac: `coli setup --model qwen36-35b --backend auto --no-start --yes` chose
 Metal, built `qwen36` with `METAL=1` and downloaded the model to
@@ -111,15 +111,16 @@ raw text with no chat template.
   `unsupported_endpoint` when the family or the running engine lacks it (the code the
   other routes use), `/v1/models` reporting
 - [x] Gateway tests `c/tests/test_embeddings_api.py` with a fake engine
-- [ ] Golden fixtures: `c/tests/golden_fixture_capture.py` is a before/after tool
-  against a running server with nothing committed, so no case is added to it; it is
-  run before and after the change on the real model to show the other routes did not
-  move
+- [x] Golden fixtures: `c/tests/golden_fixture_capture.py` is a before/after tool
+  against a running server with nothing committed, so no case is added to it. Run
+  before and after the change on the real model: 9 of 10 cases byte-identical, and
+  `/v1/models` differs only by the new `embeddings` capability and
+  `embedding_dimensions`
 - [x] Docs: `docs/api.md`, `docs/serve_protocol.md`,
   `docs/api-reference/openapi.json`, `README.md` + translations, `docs/qwen36.md`,
   `CHANGELOG.md`
-- [ ] Real run: same request twice gives identical vectors; a paraphrase pair scores
-  higher than an unrelated pair
+- [x] Real run: same request twice gives identical vectors, also after a chat turn;
+  paraphrases score 0.88 to 0.93, unrelated texts 0.58 to 0.64
 
 Limit to remember: with item 2's Metal build, embeddings need `COLI_METAL=0`.
 
@@ -130,23 +131,21 @@ experts) although all 18.1 GB of experts would fit in 32 GB. Every existing reco
 from an 8 GB M1. Does a larger cache raise decode speed by at least 3% with identical
 tokens?
 
-Single variable: `QWEN_EXPERT_CACHE_BYTES` (unset vs `18133549056`; a second manifest
-at `8589934592`). No code change.
+**Result: no, it is a regression.** Record in
+`docs/experiments/qwen36-graph-cache-32g-2026-11-28/`.
 
-- [ ] Download the weights, build `qwen36` and `qwen36-canonical` with `METAL=1`,
-  generate `canonical.qc` / `experts.qc`
-- [ ] Gates: `test-qwen36-kernels`, `test-qwen36-graph METAL=1`, `make check`
-- [ ] Runs: fixed `QWEN36_MTP=0`, `QWEN36_PROMPT_ROWS=1024`, `N_NEW=256`, one 2048-byte
-  prompt, clean environment; warm the file cache before each run; one discarded
-  warm-up; order B T T B B T T B; 60 s rest
-- [ ] Record tok/s, TTFT, hit rate, peak footprint, swap before and after; one extra
-  `COLI_TIMERS=1` run per arm kept out of the samples
-- [ ] Correctness: generated text hash identical across runs, last logits equal between
-  arms
-- [ ] Write-up in `docs/experiments/qwen36-graph-cache-32g-<date>/` with raw logs and
-  manifests validated by `c/experiment_manifest.py`, whatever the outcome
+- [x] Weights downloaded by `coli setup`; `qwen36` built with `METAL=1`. Run on the
+  model as setup leaves it, without `canonical.qc` / `experts.qc` (a change from the
+  plan: it is what a new user has, and saves 19 GB).
+- [x] 8 GiB against the default, 4 timed runs each: 12.94 against 18.81 tok/s
+  (−31%), time to first token 3.9 s against 2.1 s, same text and same logits. Manifest
+  validated by `c/experiment_manifest.py`, outcome `regression`.
+- [x] 18 GiB: stopped after one run (13.26 tok/s, and swap in use rose from 1.77 GB
+  to 7.38 GB). One sample, so no manifest; the log is kept.
+- [x] Timer runs: the loss is outside the timed phases of `step()` (11.3 → 28.1 ms a
+  token with four times the slots); the misses fall by two thirds and the fetch time
+  by a tenth.
 
-Claims are limited to a warm file cache (a cold one needs `sudo purge`). A run that
-writes swap is kept in the log and excluded with the reason. If misses turn out not to
-matter on this machine, the next candidate is loading missed experts in parallel in the
-CPU engine (`moe_xf_run` in `c/qwen36.c`).
+Open question it leaves: what in `step()` grows with the number of cache slots. Until
+that is found a larger cache cannot pay on the Metal graph. Claims are limited to a
+warm file cache on this machine.
