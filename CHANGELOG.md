@@ -80,10 +80,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   queue takes grew with the number of buffers, about 156 batches a decoded token. The slots are now
   cut from shared heaps of 64 MiB. On a 32 GB M1 Max, 1,024 tokens with `QWEN_EXPERT_CACHE_BYTES`
   at 8 GiB went from 19.7 to 25.1 tok/s, the same tokens and logits; the default cache (2 GiB
-  there) is unchanged at 21.1 to 21.2. The default size stays a sixteenth of the RAM: memory the
-  GPU reads for the first time still costs once, so a short answer on a large cache that is not
-  full yet is slower. `QWEN36_SLOT_HEAP=0` gives every slot its own buffer again
-  ([the record](docs/experiments/qwen36-slot-heap-2026-11-28/README.md)).
+  there) is unchanged at 21.1 to 21.2, and a server there answers 36 chat requests 31% faster with
+  8 GiB than with the default (27.9 against 21.3 tok/s). The default size stays a sixteenth of the
+  RAM: 8 GiB holds 9 to 10 GB of the machine against 4 to 5, and is the user's choice.
+  `QWEN36_SLOT_HEAP=0` gives every slot its own buffer again (the records:
+  [the heaps](docs/experiments/qwen36-slot-heap-2026-11-28/README.md),
+  [the server](docs/experiments/qwen36-server-cache-2026-11-28/README.md)).
 
 - **qwen36, qwen38: `DUMP` writes every sampled row, `SNAP` falls back to `COLI_MODEL`.** `DUMP=<path>` used
   to keep the last token's logits only; it now appends every row a token is sampled from, raw f32,

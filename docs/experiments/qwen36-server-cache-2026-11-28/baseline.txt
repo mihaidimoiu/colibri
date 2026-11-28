@@ -1,0 +1,340 @@
+===== server 00-warmup =====
+--- 00-warmup.before
+2026-11-28T20:46:29Z
+vm.swapusage: total = 8192.00M  used = 6750.31M  free = 1441.69M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     3957.
+Pages active:                                 550884.
+Pages inactive:                               978725.
+Pages speculative:                               167.
+Pages throttled:                                   0.
+Pages wired down:                             155816.
+Pages purgeable:                                4564.
+Now drawing from 'Battery Power'
+--- 00-warmup.client.log
+{"block": 1, "n": 1, "wall": 6.592, "completion_tokens": 128, "prompt_tokens": 23, "sha": "0d08fd2cd722f14d"}
+{"block": 1, "n": 2, "wall": 5.767, "completion_tokens": 128, "prompt_tokens": 25, "sha": "8db948f82742c261"}
+{"block": 1, "n": 3, "wall": 5.838, "completion_tokens": 128, "prompt_tokens": 24, "sha": "dad87c1ced301b07"}
+{"block": 1, "n": 4, "wall": 6.091, "completion_tokens": 128, "prompt_tokens": 23, "sha": "2dce9cebc59b4436"}
+{"block": 1, "n": 5, "wall": 5.963, "completion_tokens": 128, "prompt_tokens": 25, "sha": "199f662302520f4b"}
+{"block": 1, "n": 6, "wall": 5.766, "completion_tokens": 128, "prompt_tokens": 24, "sha": "97f1e42e0c94d8e7"}
+{"block": 1, "n": 7, "wall": 5.972, "completion_tokens": 128, "prompt_tokens": 24, "sha": "3acbff15c968c188"}
+{"block": 1, "n": 8, "wall": 5.984, "completion_tokens": 128, "prompt_tokens": 24, "sha": "602b1e2f4acf13cc"}
+{"block": 1, "n": 9, "wall": 6.241, "completion_tokens": 128, "prompt_tokens": 23, "sha": "8901813412c573ef"}
+{"block": 1, "n": 10, "wall": 6.14, "completion_tokens": 128, "prompt_tokens": 26, "sha": "d60e9f0ae5a0ffb3"}
+{"block": 1, "n": 11, "wall": 5.927, "completion_tokens": 128, "prompt_tokens": 23, "sha": "4b6a92ebe94af82d"}
+{"block": 1, "n": 12, "wall": 5.968, "completion_tokens": 128, "prompt_tokens": 24, "sha": "57b5ac7df3e3480a"}
+{"block": 2, "n": 13, "wall": 6.06, "completion_tokens": 128, "prompt_tokens": 24, "sha": "79f01a3853ba5a48"}
+{"block": 2, "n": 14, "wall": 6.111, "completion_tokens": 128, "prompt_tokens": 26, "sha": "874ce73313f048f2"}
+{"block": 2, "n": 15, "wall": 6.189, "completion_tokens": 128, "prompt_tokens": 25, "sha": "ed937713cfb45ae0"}
+{"block": 2, "n": 16, "wall": 6.067, "completion_tokens": 128, "prompt_tokens": 24, "sha": "bb523712e271a842"}
+{"block": 2, "n": 17, "wall": 6.042, "completion_tokens": 128, "prompt_tokens": 26, "sha": "c840bbc12aba2fa6"}
+{"block": 2, "n": 18, "wall": 6.089, "completion_tokens": 128, "prompt_tokens": 25, "sha": "1e98b91499a82a6e"}
+{"block": 2, "n": 19, "wall": 6.024, "completion_tokens": 128, "prompt_tokens": 25, "sha": "832fd350f084ef5e"}
+{"block": 2, "n": 20, "wall": 6.137, "completion_tokens": 128, "prompt_tokens": 25, "sha": "44c6a3b166fceae6"}
+{"block": 2, "n": 21, "wall": 6.062, "completion_tokens": 128, "prompt_tokens": 24, "sha": "8572a121a03d290a"}
+{"block": 2, "n": 22, "wall": 6.321, "completion_tokens": 128, "prompt_tokens": 27, "sha": "6721b8bb755da372"}
+{"block": 2, "n": 23, "wall": 6.119, "completion_tokens": 128, "prompt_tokens": 24, "sha": "2c5bc77b54ec3296"}
+{"block": 2, "n": 24, "wall": 6.031, "completion_tokens": 128, "prompt_tokens": 25, "sha": "3828ddaa559aae10"}
+{"block": 3, "n": 25, "wall": 6.099, "completion_tokens": 128, "prompt_tokens": 26, "sha": "4945e0e52b496d78"}
+{"block": 3, "n": 26, "wall": 6.17, "completion_tokens": 128, "prompt_tokens": 28, "sha": "95083e741926f369"}
+{"block": 3, "n": 27, "wall": 6.33, "completion_tokens": 128, "prompt_tokens": 27, "sha": "ae3788129d74ee33"}
+{"block": 3, "n": 28, "wall": 6.229, "completion_tokens": 128, "prompt_tokens": 26, "sha": "4aaf94fcd92ff8ad"}
+{"block": 3, "n": 29, "wall": 6.197, "completion_tokens": 128, "prompt_tokens": 28, "sha": "d50f5773d7b9d374"}
+{"block": 3, "n": 30, "wall": 6.351, "completion_tokens": 128, "prompt_tokens": 27, "sha": "352a8bf05f7784a3"}
+{"block": 3, "n": 31, "wall": 6.196, "completion_tokens": 128, "prompt_tokens": 27, "sha": "ad5427d68091e078"}
+{"block": 3, "n": 32, "wall": 6.082, "completion_tokens": 128, "prompt_tokens": 27, "sha": "e4db9120ec77cc89"}
+{"block": 3, "n": 33, "wall": 6.2, "completion_tokens": 128, "prompt_tokens": 26, "sha": "85334d3f3f809c15"}
+{"block": 3, "n": 34, "wall": 6.314, "completion_tokens": 128, "prompt_tokens": 29, "sha": "a45c6506bec1cf22"}
+{"block": 3, "n": 35, "wall": 6.206, "completion_tokens": 128, "prompt_tokens": 26, "sha": "b9f2c50403fcbf12"}
+{"block": 3, "n": 36, "wall": 6.282, "completion_tokens": 128, "prompt_tokens": 27, "sha": "04ce650de80fa7aa"}
+block 1: 1536 tokens in 72.2 s = 21.26 tok/s
+block 2: 1536 tokens in 73.3 s = 20.97 tok/s
+block 3: 1536 tokens in 74.7 s = 20.57 tok/s
+--- 00-warmup.after
+2026-11-28T20:50:14Z
+vm.swapusage: total = 8192.00M  used = 6750.31M  free = 1441.69M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   426516.
+Pages active:                                 528404.
+Pages inactive:                               539957.
+Pages speculative:                             18942.
+Pages throttled:                                   0.
+Pages wired down:                             164337.
+Pages purgeable:                                 193.
+Now drawing from 'Battery Power'
+--- 00-warmup.server.log (without the 38 access-log lines)
+[gateway] 65536 tokens of context (2.7 GB of conversation state of 15.7 GB); --ctx sets it
+[env] unknown variable COLI_NOOP -- did you mean COLI_DOCS?
+[env] COLI_POLICY is not read by qwen36 (it belongs to colibri) -- it will have no effect
+== qwen36 Phase-2 engine | cache=95/layer bits=4 ctx=65536 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/qwen36-35b/tokenizer.json
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen-cache] global_bytes=2146369536 slots=1213 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=2048 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.7s | RSS after load: 3.61 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[gateway] input modalities: text (the engine loaded no vision tower; a picture gets a 400)
+OpenAI-compatible API listening on http://127.0.0.1:8031/v1
+[PREFIX] store: up to 3694 MiB of the prompts read, kept by content for any later request (blocks of 256 tokens; COLI_PREFIX_STORE=0 off)
+[qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+===== server 01-B =====
+--- 01-B.before
+2026-11-28T20:51:03Z
+vm.swapusage: total = 8192.00M  used = 6750.31M  free = 1441.69M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     4127.
+Pages active:                                 540342.
+Pages inactive:                               984513.
+Pages speculative:                                45.
+Pages throttled:                                   0.
+Pages wired down:                             154161.
+Pages purgeable:                                 124.
+Now drawing from 'Battery Power'
+--- 01-B.client.log
+{"block": 1, "n": 1, "wall": 6.56, "completion_tokens": 128, "prompt_tokens": 23, "sha": "0d08fd2cd722f14d"}
+{"block": 1, "n": 2, "wall": 5.798, "completion_tokens": 128, "prompt_tokens": 25, "sha": "8db948f82742c261"}
+{"block": 1, "n": 3, "wall": 5.843, "completion_tokens": 128, "prompt_tokens": 24, "sha": "dad87c1ced301b07"}
+{"block": 1, "n": 4, "wall": 6.038, "completion_tokens": 128, "prompt_tokens": 23, "sha": "2dce9cebc59b4436"}
+{"block": 1, "n": 5, "wall": 5.944, "completion_tokens": 128, "prompt_tokens": 25, "sha": "199f662302520f4b"}
+{"block": 1, "n": 6, "wall": 5.737, "completion_tokens": 128, "prompt_tokens": 24, "sha": "97f1e42e0c94d8e7"}
+{"block": 1, "n": 7, "wall": 5.962, "completion_tokens": 128, "prompt_tokens": 24, "sha": "3acbff15c968c188"}
+{"block": 1, "n": 8, "wall": 6.037, "completion_tokens": 128, "prompt_tokens": 24, "sha": "602b1e2f4acf13cc"}
+{"block": 1, "n": 9, "wall": 6.236, "completion_tokens": 128, "prompt_tokens": 23, "sha": "8901813412c573ef"}
+{"block": 1, "n": 10, "wall": 6.15, "completion_tokens": 128, "prompt_tokens": 26, "sha": "d60e9f0ae5a0ffb3"}
+{"block": 1, "n": 11, "wall": 5.895, "completion_tokens": 128, "prompt_tokens": 23, "sha": "4b6a92ebe94af82d"}
+{"block": 1, "n": 12, "wall": 6.002, "completion_tokens": 128, "prompt_tokens": 24, "sha": "57b5ac7df3e3480a"}
+{"block": 2, "n": 13, "wall": 6.077, "completion_tokens": 128, "prompt_tokens": 24, "sha": "79f01a3853ba5a48"}
+{"block": 2, "n": 14, "wall": 6.079, "completion_tokens": 128, "prompt_tokens": 26, "sha": "874ce73313f048f2"}
+{"block": 2, "n": 15, "wall": 6.173, "completion_tokens": 128, "prompt_tokens": 25, "sha": "ed937713cfb45ae0"}
+{"block": 2, "n": 16, "wall": 6.037, "completion_tokens": 128, "prompt_tokens": 24, "sha": "bb523712e271a842"}
+{"block": 2, "n": 17, "wall": 6.052, "completion_tokens": 128, "prompt_tokens": 26, "sha": "c840bbc12aba2fa6"}
+{"block": 2, "n": 18, "wall": 6.087, "completion_tokens": 128, "prompt_tokens": 25, "sha": "1e98b91499a82a6e"}
+{"block": 2, "n": 19, "wall": 5.992, "completion_tokens": 128, "prompt_tokens": 25, "sha": "832fd350f084ef5e"}
+{"block": 2, "n": 20, "wall": 6.121, "completion_tokens": 128, "prompt_tokens": 25, "sha": "44c6a3b166fceae6"}
+{"block": 2, "n": 21, "wall": 5.901, "completion_tokens": 128, "prompt_tokens": 24, "sha": "8572a121a03d290a"}
+{"block": 2, "n": 22, "wall": 6.18, "completion_tokens": 128, "prompt_tokens": 27, "sha": "6721b8bb755da372"}
+{"block": 2, "n": 23, "wall": 6.051, "completion_tokens": 128, "prompt_tokens": 24, "sha": "2c5bc77b54ec3296"}
+{"block": 2, "n": 24, "wall": 6.057, "completion_tokens": 128, "prompt_tokens": 25, "sha": "3828ddaa559aae10"}
+{"block": 3, "n": 25, "wall": 6.114, "completion_tokens": 128, "prompt_tokens": 26, "sha": "4945e0e52b496d78"}
+{"block": 3, "n": 26, "wall": 6.172, "completion_tokens": 128, "prompt_tokens": 28, "sha": "95083e741926f369"}
+{"block": 3, "n": 27, "wall": 6.294, "completion_tokens": 128, "prompt_tokens": 27, "sha": "ae3788129d74ee33"}
+{"block": 3, "n": 28, "wall": 6.216, "completion_tokens": 128, "prompt_tokens": 26, "sha": "4aaf94fcd92ff8ad"}
+{"block": 3, "n": 29, "wall": 6.222, "completion_tokens": 128, "prompt_tokens": 28, "sha": "d50f5773d7b9d374"}
+{"block": 3, "n": 30, "wall": 6.267, "completion_tokens": 128, "prompt_tokens": 27, "sha": "352a8bf05f7784a3"}
+{"block": 3, "n": 31, "wall": 6.145, "completion_tokens": 128, "prompt_tokens": 27, "sha": "ad5427d68091e078"}
+{"block": 3, "n": 32, "wall": 6.223, "completion_tokens": 128, "prompt_tokens": 27, "sha": "e4db9120ec77cc89"}
+{"block": 3, "n": 33, "wall": 6.321, "completion_tokens": 128, "prompt_tokens": 26, "sha": "85334d3f3f809c15"}
+{"block": 3, "n": 34, "wall": 6.391, "completion_tokens": 128, "prompt_tokens": 29, "sha": "a45c6506bec1cf22"}
+{"block": 3, "n": 35, "wall": 6.178, "completion_tokens": 128, "prompt_tokens": 26, "sha": "b9f2c50403fcbf12"}
+{"block": 3, "n": 36, "wall": 6.27, "completion_tokens": 128, "prompt_tokens": 27, "sha": "04ce650de80fa7aa"}
+block 1: 1536 tokens in 72.2 s = 21.27 tok/s
+block 2: 1536 tokens in 72.8 s = 21.10 tok/s
+block 3: 1536 tokens in 74.8 s = 20.53 tok/s
+--- 01-B.after
+2026-11-28T20:54:47Z
+vm.swapusage: total = 8192.00M  used = 6750.31M  free = 1441.69M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   403570.
+Pages active:                                 544365.
+Pages inactive:                               559400.
+Pages speculative:                             18311.
+Pages throttled:                                   0.
+Pages wired down:                             164230.
+Pages purgeable:                                 248.
+Now drawing from 'Battery Power'
+--- 01-B.server.log (without the 38 access-log lines)
+[gateway] 65536 tokens of context (2.7 GB of conversation state of 16.1 GB); --ctx sets it
+[env] unknown variable COLI_NOOP -- did you mean COLI_DOCS?
+[env] COLI_POLICY is not read by qwen36 (it belongs to colibri) -- it will have no effect
+== qwen36 Phase-2 engine | cache=101/layer bits=4 ctx=65536 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/qwen36-35b/tokenizer.json
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen-cache] global_bytes=2146369536 slots=1213 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=2048 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.7s | RSS after load: 3.80 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[gateway] input modalities: text (the engine loaded no vision tower; a picture gets a 400)
+OpenAI-compatible API listening on http://127.0.0.1:8032/v1
+[PREFIX] store: up to 3806 MiB of the prompts read, kept by content for any later request (blocks of 256 tokens; COLI_PREFIX_STORE=0 off)
+[qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+===== server 04-B =====
+--- 04-B.before
+2026-11-28T21:02:54Z
+vm.swapusage: total = 8192.00M  used = 6742.31M  free = 1449.69M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     4079.
+Pages active:                                 317696.
+Pages inactive:                              1144160.
+Pages speculative:                               106.
+Pages throttled:                                   0.
+Pages wired down:                             164326.
+Pages purgeable:                                   4.
+Now drawing from 'Battery Power'
+--- 04-B.client.log
+{"block": 1, "n": 1, "wall": 6.514, "completion_tokens": 128, "prompt_tokens": 23, "sha": "0d08fd2cd722f14d"}
+{"block": 1, "n": 2, "wall": 5.726, "completion_tokens": 128, "prompt_tokens": 25, "sha": "8db948f82742c261"}
+{"block": 1, "n": 3, "wall": 5.694, "completion_tokens": 128, "prompt_tokens": 24, "sha": "dad87c1ced301b07"}
+{"block": 1, "n": 4, "wall": 5.807, "completion_tokens": 128, "prompt_tokens": 23, "sha": "2dce9cebc59b4436"}
+{"block": 1, "n": 5, "wall": 5.704, "completion_tokens": 128, "prompt_tokens": 25, "sha": "199f662302520f4b"}
+{"block": 1, "n": 6, "wall": 5.532, "completion_tokens": 128, "prompt_tokens": 24, "sha": "97f1e42e0c94d8e7"}
+{"block": 1, "n": 7, "wall": 5.757, "completion_tokens": 128, "prompt_tokens": 24, "sha": "3acbff15c968c188"}
+{"block": 1, "n": 8, "wall": 5.757, "completion_tokens": 128, "prompt_tokens": 24, "sha": "602b1e2f4acf13cc"}
+{"block": 1, "n": 9, "wall": 5.977, "completion_tokens": 128, "prompt_tokens": 23, "sha": "8901813412c573ef"}
+{"block": 1, "n": 10, "wall": 5.972, "completion_tokens": 128, "prompt_tokens": 26, "sha": "d60e9f0ae5a0ffb3"}
+{"block": 1, "n": 11, "wall": 5.657, "completion_tokens": 128, "prompt_tokens": 23, "sha": "4b6a92ebe94af82d"}
+{"block": 1, "n": 12, "wall": 5.798, "completion_tokens": 128, "prompt_tokens": 24, "sha": "57b5ac7df3e3480a"}
+{"block": 2, "n": 13, "wall": 5.81, "completion_tokens": 128, "prompt_tokens": 24, "sha": "79f01a3853ba5a48"}
+{"block": 2, "n": 14, "wall": 5.805, "completion_tokens": 128, "prompt_tokens": 26, "sha": "874ce73313f048f2"}
+{"block": 2, "n": 15, "wall": 5.906, "completion_tokens": 128, "prompt_tokens": 25, "sha": "ed937713cfb45ae0"}
+{"block": 2, "n": 16, "wall": 5.861, "completion_tokens": 128, "prompt_tokens": 24, "sha": "bb523712e271a842"}
+{"block": 2, "n": 17, "wall": 5.761, "completion_tokens": 128, "prompt_tokens": 26, "sha": "c840bbc12aba2fa6"}
+{"block": 2, "n": 18, "wall": 5.817, "completion_tokens": 128, "prompt_tokens": 25, "sha": "1e98b91499a82a6e"}
+{"block": 2, "n": 19, "wall": 5.748, "completion_tokens": 128, "prompt_tokens": 25, "sha": "832fd350f084ef5e"}
+{"block": 2, "n": 20, "wall": 5.863, "completion_tokens": 128, "prompt_tokens": 25, "sha": "44c6a3b166fceae6"}
+{"block": 2, "n": 21, "wall": 5.661, "completion_tokens": 128, "prompt_tokens": 24, "sha": "8572a121a03d290a"}
+{"block": 2, "n": 22, "wall": 5.871, "completion_tokens": 128, "prompt_tokens": 27, "sha": "6721b8bb755da372"}
+{"block": 2, "n": 23, "wall": 5.734, "completion_tokens": 128, "prompt_tokens": 24, "sha": "2c5bc77b54ec3296"}
+{"block": 2, "n": 24, "wall": 5.769, "completion_tokens": 128, "prompt_tokens": 25, "sha": "3828ddaa559aae10"}
+{"block": 3, "n": 25, "wall": 5.831, "completion_tokens": 128, "prompt_tokens": 26, "sha": "4945e0e52b496d78"}
+{"block": 3, "n": 26, "wall": 5.836, "completion_tokens": 128, "prompt_tokens": 28, "sha": "95083e741926f369"}
+{"block": 3, "n": 27, "wall": 5.943, "completion_tokens": 128, "prompt_tokens": 27, "sha": "ae3788129d74ee33"}
+{"block": 3, "n": 28, "wall": 5.901, "completion_tokens": 128, "prompt_tokens": 26, "sha": "4aaf94fcd92ff8ad"}
+{"block": 3, "n": 29, "wall": 5.907, "completion_tokens": 128, "prompt_tokens": 28, "sha": "d50f5773d7b9d374"}
+{"block": 3, "n": 30, "wall": 5.998, "completion_tokens": 128, "prompt_tokens": 27, "sha": "352a8bf05f7784a3"}
+{"block": 3, "n": 31, "wall": 5.906, "completion_tokens": 128, "prompt_tokens": 27, "sha": "ad5427d68091e078"}
+{"block": 3, "n": 32, "wall": 5.922, "completion_tokens": 128, "prompt_tokens": 27, "sha": "e4db9120ec77cc89"}
+{"block": 3, "n": 33, "wall": 5.963, "completion_tokens": 128, "prompt_tokens": 26, "sha": "85334d3f3f809c15"}
+{"block": 3, "n": 34, "wall": 6.186, "completion_tokens": 128, "prompt_tokens": 29, "sha": "a45c6506bec1cf22"}
+{"block": 3, "n": 35, "wall": 5.946, "completion_tokens": 128, "prompt_tokens": 26, "sha": "b9f2c50403fcbf12"}
+{"block": 3, "n": 36, "wall": 6.111, "completion_tokens": 128, "prompt_tokens": 27, "sha": "04ce650de80fa7aa"}
+block 1: 1536 tokens in 69.9 s = 21.98 tok/s
+block 2: 1536 tokens in 69.6 s = 22.07 tok/s
+block 3: 1536 tokens in 71.5 s = 21.50 tok/s
+--- 04-B.after
+2026-11-28T21:06:30Z
+vm.swapusage: total = 8192.00M  used = 6734.31M  free = 1457.69M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   417647.
+Pages active:                                 446808.
+Pages inactive:                               619767.
+Pages speculative:                             16651.
+Pages throttled:                                   0.
+Pages wired down:                             164072.
+Pages purgeable:                                8343.
+Now drawing from 'Battery Power'
+--- 04-B.server.log (without the 38 access-log lines)
+[gateway] 65536 tokens of context (2.7 GB of conversation state of 17.6 GB); --ctx sets it
+[env] unknown variable COLI_NOOP -- did you mean COLI_DOCS?
+[env] COLI_POLICY is not read by qwen36 (it belongs to colibri) -- it will have no effect
+== qwen36 Phase-2 engine | cache=122/layer bits=4 ctx=65536 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/qwen36-35b/tokenizer.json
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen-cache] global_bytes=2146369536 slots=1213 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=2048 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.1s | RSS after load: 5.66 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[gateway] input modalities: text (the engine loaded no vision tower; a picture gets a 400)
+OpenAI-compatible API listening on http://127.0.0.1:8035/v1
+[PREFIX] store: up to 4096 MiB of the prompts read, kept by content for any later request (blocks of 256 tokens; COLI_PREFIX_STORE=0 off)
+[qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+===== server 05-B =====
+--- 05-B.before
+2026-11-28T21:07:18Z
+vm.swapusage: total = 8192.00M  used = 6734.31M  free = 1457.69M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     3962.
+Pages active:                                 450833.
+Pages inactive:                              1058372.
+Pages speculative:                                60.
+Pages throttled:                                   0.
+Pages wired down:                             154149.
+Pages purgeable:                                3411.
+Now drawing from 'Battery Power'
+--- 05-B.client.log
+{"block": 1, "n": 1, "wall": 6.605, "completion_tokens": 128, "prompt_tokens": 23, "sha": "0d08fd2cd722f14d"}
+{"block": 1, "n": 2, "wall": 5.744, "completion_tokens": 128, "prompt_tokens": 25, "sha": "8db948f82742c261"}
+{"block": 1, "n": 3, "wall": 5.681, "completion_tokens": 128, "prompt_tokens": 24, "sha": "dad87c1ced301b07"}
+{"block": 1, "n": 4, "wall": 5.867, "completion_tokens": 128, "prompt_tokens": 23, "sha": "2dce9cebc59b4436"}
+{"block": 1, "n": 5, "wall": 5.772, "completion_tokens": 128, "prompt_tokens": 25, "sha": "199f662302520f4b"}
+{"block": 1, "n": 6, "wall": 5.631, "completion_tokens": 128, "prompt_tokens": 24, "sha": "97f1e42e0c94d8e7"}
+{"block": 1, "n": 7, "wall": 5.75, "completion_tokens": 128, "prompt_tokens": 24, "sha": "3acbff15c968c188"}
+{"block": 1, "n": 8, "wall": 5.814, "completion_tokens": 128, "prompt_tokens": 24, "sha": "602b1e2f4acf13cc"}
+{"block": 1, "n": 9, "wall": 6.135, "completion_tokens": 128, "prompt_tokens": 23, "sha": "8901813412c573ef"}
+{"block": 1, "n": 10, "wall": 6.137, "completion_tokens": 128, "prompt_tokens": 26, "sha": "d60e9f0ae5a0ffb3"}
+{"block": 1, "n": 11, "wall": 5.804, "completion_tokens": 128, "prompt_tokens": 23, "sha": "4b6a92ebe94af82d"}
+{"block": 1, "n": 12, "wall": 5.843, "completion_tokens": 128, "prompt_tokens": 24, "sha": "57b5ac7df3e3480a"}
+{"block": 2, "n": 13, "wall": 5.941, "completion_tokens": 128, "prompt_tokens": 24, "sha": "79f01a3853ba5a48"}
+{"block": 2, "n": 14, "wall": 5.994, "completion_tokens": 128, "prompt_tokens": 26, "sha": "874ce73313f048f2"}
+{"block": 2, "n": 15, "wall": 6.051, "completion_tokens": 128, "prompt_tokens": 25, "sha": "ed937713cfb45ae0"}
+{"block": 2, "n": 16, "wall": 5.973, "completion_tokens": 128, "prompt_tokens": 24, "sha": "bb523712e271a842"}
+{"block": 2, "n": 17, "wall": 5.844, "completion_tokens": 128, "prompt_tokens": 26, "sha": "c840bbc12aba2fa6"}
+{"block": 2, "n": 18, "wall": 5.886, "completion_tokens": 128, "prompt_tokens": 25, "sha": "1e98b91499a82a6e"}
+{"block": 2, "n": 19, "wall": 5.902, "completion_tokens": 128, "prompt_tokens": 25, "sha": "832fd350f084ef5e"}
+{"block": 2, "n": 20, "wall": 6.039, "completion_tokens": 128, "prompt_tokens": 25, "sha": "44c6a3b166fceae6"}
+{"block": 2, "n": 21, "wall": 5.929, "completion_tokens": 128, "prompt_tokens": 24, "sha": "8572a121a03d290a"}
+{"block": 2, "n": 22, "wall": 6.097, "completion_tokens": 128, "prompt_tokens": 27, "sha": "6721b8bb755da372"}
+{"block": 2, "n": 23, "wall": 6.045, "completion_tokens": 128, "prompt_tokens": 24, "sha": "2c5bc77b54ec3296"}
+{"block": 2, "n": 24, "wall": 5.999, "completion_tokens": 128, "prompt_tokens": 25, "sha": "3828ddaa559aae10"}
+{"block": 3, "n": 25, "wall": 6.064, "completion_tokens": 128, "prompt_tokens": 26, "sha": "4945e0e52b496d78"}
+{"block": 3, "n": 26, "wall": 6.046, "completion_tokens": 128, "prompt_tokens": 28, "sha": "95083e741926f369"}
+{"block": 3, "n": 27, "wall": 6.189, "completion_tokens": 128, "prompt_tokens": 27, "sha": "ae3788129d74ee33"}
+{"block": 3, "n": 28, "wall": 6.089, "completion_tokens": 128, "prompt_tokens": 26, "sha": "4aaf94fcd92ff8ad"}
+{"block": 3, "n": 29, "wall": 6.117, "completion_tokens": 128, "prompt_tokens": 28, "sha": "d50f5773d7b9d374"}
+{"block": 3, "n": 30, "wall": 6.176, "completion_tokens": 128, "prompt_tokens": 27, "sha": "352a8bf05f7784a3"}
+{"block": 3, "n": 31, "wall": 6.089, "completion_tokens": 128, "prompt_tokens": 27, "sha": "ad5427d68091e078"}
+{"block": 3, "n": 32, "wall": 5.979, "completion_tokens": 128, "prompt_tokens": 27, "sha": "e4db9120ec77cc89"}
+{"block": 3, "n": 33, "wall": 6.136, "completion_tokens": 128, "prompt_tokens": 26, "sha": "85334d3f3f809c15"}
+{"block": 3, "n": 34, "wall": 6.218, "completion_tokens": 128, "prompt_tokens": 29, "sha": "a45c6506bec1cf22"}
+{"block": 3, "n": 35, "wall": 6.246, "completion_tokens": 128, "prompt_tokens": 26, "sha": "b9f2c50403fcbf12"}
+{"block": 3, "n": 36, "wall": 6.277, "completion_tokens": 128, "prompt_tokens": 27, "sha": "04ce650de80fa7aa"}
+block 1: 1536 tokens in 70.8 s = 21.70 tok/s
+block 2: 1536 tokens in 71.7 s = 21.42 tok/s
+block 3: 1536 tokens in 73.6 s = 20.86 tok/s
+--- 05-B.after
+2026-11-28T21:10:59Z
+vm.swapusage: total = 8192.00M  used = 6726.31M  free = 1465.69M  (encrypted)
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   411380.
+Pages active:                                 488291.
+Pages inactive:                               601739.
+Pages speculative:                             16603.
+Pages throttled:                                   0.
+Pages wired down:                             163879.
+Pages purgeable:                                 251.
+Now drawing from 'Battery Power'
+--- 05-B.server.log (without the 38 access-log lines)
+[gateway] 65536 tokens of context (2.7 GB of conversation state of 16.7 GB); --ctx sets it
+[env] unknown variable COLI_NOOP -- did you mean COLI_DOCS?
+[env] COLI_POLICY is not read by qwen36 (it belongs to colibri) -- it will have no effect
+== qwen36 Phase-2 engine | cache=109/layer bits=4 ctx=65536 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/qwen36-35b/tokenizer.json
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen-cache] global_bytes=2146369536 slots=1213 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=2048 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.4s | RSS after load: 4.98 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+[gateway] input modalities: text (the engine loaded no vision tower; a picture gets a 400)
+OpenAI-compatible API listening on http://127.0.0.1:8036/v1
+[PREFIX] store: up to 3957 MiB of the prompts read, kept by content for any later request (blocks of 256 tokens; COLI_PREFIX_STORE=0 off)
+[qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+

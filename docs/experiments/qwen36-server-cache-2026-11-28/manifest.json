@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "hypothesis": "In a server that stays up on a 32 GB M1 Max, an expert cache of 8 GiB for qwen36's Metal graph against its default of a sixteenth of the RAM (2 GiB) answers 36 different chat requests of 128 tokens at least 3% faster, with the same answers.",
+  "commit": "e92cc6238016f9b8943a67dab289f70e1ae815ba",
+  "model": "Qwen3.6-35B-A3B converted to Colibri's qwen36 container (Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64): INT4 routed experts with gs=64 group scales, 22 GB of safetensors, downloaded by coli setup on 2026-11-28; nothing beside it but the files of the repository",
+  "command": "make -C c qwen36 METAL=1 ARCH=native; every run: cat $SNAP/model-*.safetensors > /dev/null; [QWEN_EXPERT_CACHE_BYTES=8589934592] ./coli serve --model $SNAP --host 127.0.0.1 --port <port> --auto-tier; python3 client.py http://127.0.0.1:<port> <out> (driver.sh, under caffeinate -i -s)",
+  "prompt_hash": "1ec6a4db530c03ac7acb3d344a93247981412ef79369695d2af9dbf74bb6550a",
+  "hardware": {
+    "cpu": "Apple M1 Max, 8 performance + 2 efficiency cores (MacBook Pro, MacBookPro18,2)",
+    "ram": "32 GB unified memory",
+    "storage": "internal APPLE SSD AP1024R, 1 TB, APFS",
+    "os": "macOS 27.2.1 (26B131), Apple clang 21.0.0, Homebrew libomp 23.1.3"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "QWEN_EXPERT_CACHE_BYTES"
+  ],
+  "baseline": {
+    "config": {
+      "SNAP": "Qwen3.6-35B-A3B, Colibri qwen36 container, INT4 experts gs=64, 22 GB of safetensors on the internal SSD, as coli setup leaves it: no canonical.qc, no experts.qc, no MTP head",
+      "BUILD": "make -C c qwen36 METAL=1 ARCH=native (Apple clang 21.0.0, Homebrew libomp 23.1.3), the expert cache's slots cut from heaps (QWEN36_SLOT_HEAP unset)",
+      "SERVER": "one `./coli serve --model $SNAP --host 127.0.0.1 --port <port> --auto-tier` a run, the Metal graph, one conversation slot, stopped after its requests",
+      "REQUESTS": "client.py: 36 different chat requests one after another through POST /v1/chat/completions, 12 topics in each of 3 forms, a 23-token prompt, max_tokens 128, temperature 0, not streamed; no prompt is sent twice",
+      "ORDER": "1 warm-up server (baseline, discarded), then baseline trial trial baseline baseline trial, one server each",
+      "REST": "45 s, then the model's shards read once (cat model-*.safetensors > /dev/null), before every server",
+      "FILE_CACHE": "warm: the shards read just before the server starts; no cold-cache claim",
+      "MACHINE_STATE": "on battery (69% to about 45%), kept awake with caffeinate; other programs open; about 6.7 GB of swap in use from an earlier experiment, and no server added to it",
+      "MEASURED": "the tokens of the 36 answers (4,608) over the sum of the requests' wall times at the client, prompt and HTTP included",
+      "QWEN_EXPERT_CACHE_BYTES": "unset: a sixteenth of the RAM, 2,146,369,536 bytes, 1,213 slots of 1,769,472 bytes"
+    },
+    "samples": {
+      "tok_s": [
+        20.962,
+        21.844,
+        21.323
+      ]
+    },
+    "median_tok_s": 21.323,
+    "quality": {
+      "method": "SHA-256 of each answer's reasoning and text, the 36 hashes the same in all 7 servers (SHA-256 of the 36 joined: 95aa073ee2a0a3db92f8360ad49cd845f86ef1e76fe27fc2c975817c750a4496); every answer 128 tokens",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen36-server-cache-2026-11-28/baseline.txt",
+      "sha256": "55ecbc5f494c03eed161944a8f8dac1c76f9a1868269d6223274192fd2c872ac"
+    }
+  },
+  "trial": {
+    "config": {
+      "SNAP": "Qwen3.6-35B-A3B, Colibri qwen36 container, INT4 experts gs=64, 22 GB of safetensors on the internal SSD, as coli setup leaves it: no canonical.qc, no experts.qc, no MTP head",
+      "BUILD": "make -C c qwen36 METAL=1 ARCH=native (Apple clang 21.0.0, Homebrew libomp 23.1.3), the expert cache's slots cut from heaps (QWEN36_SLOT_HEAP unset)",
+      "SERVER": "one `./coli serve --model $SNAP --host 127.0.0.1 --port <port> --auto-tier` a run, the Metal graph, one conversation slot, stopped after its requests",
+      "REQUESTS": "client.py: 36 different chat requests one after another through POST /v1/chat/completions, 12 topics in each of 3 forms, a 23-token prompt, max_tokens 128, temperature 0, not streamed; no prompt is sent twice",
+      "ORDER": "1 warm-up server (baseline, discarded), then baseline trial trial baseline baseline trial, one server each",
+      "REST": "45 s, then the model's shards read once (cat model-*.safetensors > /dev/null), before every server",
+      "FILE_CACHE": "warm: the shards read just before the server starts; no cold-cache claim",
+      "MACHINE_STATE": "on battery (69% to about 45%), kept awake with caffeinate; other programs open; about 6.7 GB of swap in use from an earlier experiment, and no server added to it",
+      "MEASURED": "the tokens of the 36 answers (4,608) over the sum of the requests' wall times at the client, prompt and HTTP included",
+      "QWEN_EXPERT_CACHE_BYTES": "8589934592: 8,589,017,088 bytes, 4,854 slots of 1,769,472 bytes"
+    },
+    "samples": {
+      "tok_s": [
+        27.597,
+        27.875,
+        28.324
+      ]
+    },
+    "median_tok_s": 27.875,
+    "quality": {
+      "method": "SHA-256 of each answer's reasoning and text, the 36 hashes the same in all 7 servers (SHA-256 of the 36 joined: 95aa073ee2a0a3db92f8360ad49cd845f86ef1e76fe27fc2c975817c750a4496); every answer 128 tokens",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/qwen36-server-cache-2026-11-28/trial.txt",
+      "sha256": "9abf3acdb7da086e765605e70a2fae3eb506c38716a7713b7b7249a040d8a29b"
+    }
+  },
+  "outcome": "improvement"
+}

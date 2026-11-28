@@ -25,6 +25,7 @@ here is `qwen36`.
 - [x] 3. `POST /v1/embeddings` for qwen36
 - [x] 4. Performance experiment: Metal graph expert cache on 32 GB (a regression: the default holds)
 - [x] 5. Follow-ups: why a larger cache was slower, the heap fix, the Metal graph test
+- [x] 6. The warm-up cost (no engine fix: it is the system's memory state) and the server case (+31% with 8 GiB)
 
 ## 1. Stale docs and flags
 
@@ -166,5 +167,19 @@ Answered in item 5.
   change here (a run on a `ref.json` was counted as decoding `N_NEW=0` tokens). Fixed
   in `c/tests/test_qwen36_graph.py`; 34 of 34 pass.
 
-Not done, for a later item: paying the first-use cost at start-up or making it
-smaller, and whether a server that stays up should take a larger cache by default.
+## 6. The warm-up cost and the server case
+
+- [x] **Warm-up cost: no engine fix, and a corrected explanation.** Writing the
+  cache's memory at the start was tried and dropped without a commit: in the same
+  machine state it is no faster (16.75 and 17.33 tok/s against 18.48 and 17.99; 18.66
+  against 18.66). The slow start is the system finding memory when less is free than
+  the cache takes (6 to 11% on 256 tokens); with the memory free there is none. The
+  heap record's reading of it is corrected in place.
+- [x] **Server case:** one `coli serve` a run, 36 different chat requests of 128
+  tokens, 3 servers an arm: 27.88 against 21.32 tok/s with 8 GiB against the default
+  (+30.7%), the same answers, ahead from the first request. Record and manifest in
+  `docs/experiments/qwen36-server-cache-2026-11-28/`.
+
+Open, and a decision more than a measurement: whether a machine with 32 GB or more
+should take a larger expert cache by default. It gains 19 to 31% here and holds 9 to
+10 GB of the machine against 4 to 5.

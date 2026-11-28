@@ -5,6 +5,13 @@ a larger expert cache made qwen36's Metal graph slower on a 32 GB M1 Max, with t
 outside the timed phases of a step, and left open what grows with the cache. This
 record finds it and removes most of it.
 
+> **Corrected by [the next record](../qwen36-server-cache-2026-11-28/README.md).** The
+> first of the two costs below is not a cost of memory the GPU reads for the first
+> time: it is the system finding memory while the cache fills, and it is there only
+> when less memory is free than the cache takes, as it was in every run here (the
+> shards are read before each). With the memory free a large cache loses nothing on a
+> short answer. The measurements of this record stand; that reading of them does not.
+
 ## What grows
 
 Every slot of the expert cache was a Metal buffer of its own

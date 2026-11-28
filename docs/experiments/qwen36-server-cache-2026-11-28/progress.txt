@@ -1,0 +1,8 @@
+00-warmup swap_mb=6750.31->6750.31 engine_rss_gb=3.45 | block 1: 1536 tokens in 72.2 s = 21.26 tok/s;block 2: 1536 tokens in 73.3 s = 20.97 tok/s;block 3: 1536 tokens in 74.7 s = 20.57 tok/s; | slots=1213
+01-B swap_mb=6750.31->6750.31 engine_rss_gb=3.71 | block 1: 1536 tokens in 72.2 s = 21.27 tok/s;block 2: 1536 tokens in 72.8 s = 21.10 tok/s;block 3: 1536 tokens in 74.8 s = 20.53 tok/s; | slots=1213
+02-T swap_mb=6750.31->6750.31 engine_rss_gb=8.82 | block 1: 1536 tokens in 56.4 s = 27.22 tok/s;block 2: 1536 tokens in 54.2 s = 28.36 tok/s;block 3: 1536 tokens in 56.4 s = 27.24 tok/s; | slots=4854
+03-T swap_mb=6750.31->6742.31 engine_rss_gb=9.95 | block 1: 1536 tokens in 55.6 s = 27.61 tok/s;block 2: 1536 tokens in 53.7 s = 28.62 tok/s;block 3: 1536 tokens in 56.0 s = 27.42 tok/s; | slots=4854
+04-B swap_mb=6742.31->6734.31 engine_rss_gb=5.41 | block 1: 1536 tokens in 69.9 s = 21.98 tok/s;block 2: 1536 tokens in 69.6 s = 22.07 tok/s;block 3: 1536 tokens in 71.5 s = 21.50 tok/s; | slots=1213
+05-B swap_mb=6734.31->6726.31 engine_rss_gb=5.11 | block 1: 1536 tokens in 70.8 s = 21.70 tok/s;block 2: 1536 tokens in 71.7 s = 21.42 tok/s;block 3: 1536 tokens in 73.6 s = 20.86 tok/s; | slots=1213
+06-T swap_mb=6726.31->6726.31 engine_rss_gb=8.87 | block 1: 1536 tokens in 55.6 s = 27.63 tok/s;block 2: 1536 tokens in 52.8 s = 29.11 tok/s;block 3: 1536 tokens in 54.3 s = 28.27 tok/s; | slots=4854
+DONE
