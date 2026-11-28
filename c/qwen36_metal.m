@@ -281,6 +281,59 @@ q36_tensor *q36_tensor_new(size_t bytes) {
     }
 }
 
+/* ---- pooled tensors: the expert cache's slots ---------------------------
+ * A slot of the expert cache was a buffer of its own, and the kernel's part of
+ * every batch the queue submits takes time in proportion to the buffers the
+ * process holds, whether the batch reads them or not: 0.030 ms a batch with the
+ * 1,213 slots of a 2 GiB cache, 0.127 ms with the 4,854 of an 8 GiB one, on an M1
+ * Max, about 156 batches a decoded token (docs/experiments/
+ * qwen36-graph-cache-32g-2026-11-28). The slots are now cut from heaps of
+ * Q36_POOL_BYTES (36 slots of Qwen3.6-35B's 1.77 MB each; a heap is made when the
+ * ones before it are full, so a small cache reserves one), and a cache of any
+ * size is a few resources to the kernel. A
+ * heap's buffers are untracked (MTLHeapDescriptor's default): nothing orders two
+ * encoders by them, which the slots do not need, since the CPU writes a slot
+ * while no batch reads it (the cache's leases) and the kernels only read it.
+ * QWEN36_SLOT_HEAP=0 gives every slot its own buffer again. */
+#define Q36_POOL_BYTES ((size_t)64 << 20)
+static NSMutableArray<id<MTLHeap>> *g_pool;
+static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_pool_on = -1;
+
+q36_tensor *q36_tensor_new_pooled(size_t bytes) {
+    if (!g_device || !bytes) return NULL;
+    if (g_pool_on < 0) {
+        const char *e = getenv("QWEN36_SLOT_HEAP");
+        g_pool_on = !(e && *e == '0');
+    }
+    if (!g_pool_on) return q36_tensor_new(bytes);
+    @autoreleasepool {
+        const MTLResourceOptions options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+        id<MTLBuffer> buffer = nil;
+        pthread_mutex_lock(&g_pool_lock);
+        if (!g_pool) g_pool = [NSMutableArray array];
+        /* the newest heap first: the ones before it are full but for what was freed */
+        for (NSInteger i = (NSInteger)g_pool.count - 1; i >= 0 && !buffer; i--)
+            buffer = [g_pool[(NSUInteger)i] newBufferWithLength:bytes options:options];
+        if (!buffer) {
+            MTLSizeAndAlign need = [g_device heapBufferSizeAndAlignWithLength:bytes options:options];
+            MTLHeapDescriptor *d = [MTLHeapDescriptor new];
+            d.storageMode = MTLStorageModeShared;
+            d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+            d.size = need.size > Q36_POOL_BYTES ? need.size : Q36_POOL_BYTES;
+            id<MTLHeap> heap = [g_device newHeapWithDescriptor:d];
+            if (heap) {
+                [g_pool addObject:heap];
+                buffer = [heap newBufferWithLength:bytes options:options];
+            }
+        }
+        pthread_mutex_unlock(&g_pool_lock);
+        if (!buffer) return q36_tensor_new(bytes);   /* no heap to be had: a buffer of its own */
+        memset(buffer.contents, 0, bytes);
+        return q36_tensor_make(buffer, 0, bytes);
+    }
+}
+
 q36_tensor *q36_tensor_upload(const void *data, size_t bytes) {
     q36_tensor *t = q36_tensor_new(bytes);
     if (t && data) memcpy(q36_tensor_data(t), data, bytes);

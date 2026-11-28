@@ -5522,14 +5522,14 @@ static int container_layer_is_int4(Model *m, int layer) {
 static int qwen_slot_storage(Model *m, Slot *s) {
     Cfg *c = &m->c;
     if (g_gguf) {   /* a GGUF's expert as the file holds it, gate | up | down (load_expert_merged) */
-        s->gpu = q36_tensor_new((size_t)m->gqe_max);
+        s->gpu = q36_tensor_new_pooled((size_t)m->gqe_max);
         if (!s->gpu) return 0;
         s->gqe = q36_tensor_data(s->gpu); s->eid = -1; s->is_int4 = 0;
         return 1;
     }
     size_t packed = (size_t)3 * c->hidden * c->inter / 2;
     size_t gu = (size_t)scale_count_gu(c), ns = 2 * gu + (size_t)scale_count_d(c);
-    s->gpu = q36_tensor_new(packed + ns * sizeof(float));
+    s->gpu = q36_tensor_new_pooled(packed + ns * sizeof(float));
     if (!s->gpu) return 0;
     s->pw = q36_tensor_data(s->gpu);
     s->gs = (float *)(s->pw + packed);

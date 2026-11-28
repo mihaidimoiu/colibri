@@ -36,6 +36,9 @@ const char *q36_gpu_default_device_name(void);
 int q36_gpu_compile_check(void);
 
 q36_tensor *q36_tensor_new(size_t bytes);    /* zero filled */
+/* Zero filled too, cut from a heap shared with the other pooled tensors: for the many
+ * tensors of one size that live as long as the process (the expert cache's slots). */
+q36_tensor *q36_tensor_new_pooled(size_t bytes);
 q36_tensor *q36_tensor_view(q36_tensor *base, size_t offset, size_t bytes);
 void q36_tensor_free(q36_tensor *t);
 void *q36_tensor_data(q36_tensor *t);
