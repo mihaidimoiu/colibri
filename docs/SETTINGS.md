@@ -18,7 +18,7 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 
 | Subcommand | Purpose |
 |---|---|
-| `build` | Build/prepare the engine. |
+| `build` | Build/prepare the engine, as the setup recorded it: with Metal when the run configuration's backend for this engine is `metal` (with none recorded, for Qwen3.6 on a Mac with Apple silicon); `METAL=0` in the environment keeps the CPU build. |
 | `info` | Print model / build info. |
 | `plan` | Show the computed RAM/VRAM placement plan (`--json` for machine-readable). |
 | `mirror` | Plan, stage, or verify a usage-ranked partial model mirror (see [multidisk.md](multidisk.md)). |
@@ -31,7 +31,7 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 | `ui` | The chat UI alone, against a `coli serve` that is already running (`--backend`, default `$COLIBRI_BACKEND` or `http://127.0.0.1:8000`; `--port`, default `8790`). See [ui/README.md](../ui/README.md). |
 | `tui` | The chat in the terminal (`colibri-tui`), on a running `coli serve` (`--attach URL`) or on one it starts for `--model`. See [tui.md](tui.md). |
 | `stop` | Shut down a running `coli serve` and its engine (default port: the one `coli setup` configured, else `8000`). |
-| `setup` | One step: detect the hardware, recommend a model, build or fetch the engine (Vulkan/CUDA when usable), download with resume, write the run configuration, start. A rerun starts directly, once `make` has brought the engine up to date with the sources (a rebuild only when they changed, as after `git pull`). See [AI_SETUP.md](AI_SETUP.md). |
+| `setup` | One step: detect the hardware, recommend a model, build or fetch the engine (Vulkan/CUDA when usable; Metal on a Mac with Apple silicon for Qwen3.6), download with resume, write the run configuration, start. A rerun starts directly, once `make` has brought the engine up to date with the sources (a rebuild only when they changed, as after `git pull`). See [AI_SETUP.md](AI_SETUP.md). |
 | `start` | Start what `coli setup` configured (`--background`, `--no-browser`, `--no-ui`: the API without the chat UI, `--json`). |
 | `status` | What is set up, install progress, server state, URLs, API model id, tok/s of the last answer (`--json`). |
 | `logs` | Tail of the background server log (`-n N`, `--install` for the install log). |
@@ -89,7 +89,7 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 | `--model ID` | the recommendation | Catalog model to install (`--list` shows the ids). |
 | `--model-dir DIR` | none | Use a model already on disk instead of downloading one. |
 | `--dir DIR` | `~/colibri-models` | Folder for downloaded models. |
-| `--backend` | `auto` | `auto`, `cpu`, `vulkan`, `cuda` or `metal`: the engine build. `auto` takes CUDA, then Vulkan, then the CPU. On a Mac with Apple silicon `auto` takes Metal for the engines measured faster there (Qwen3.6) and the CPU for the rest; `metal` asks for it on any engine with a Metal path (GLM-5.2, GLM-5.3-Flash, Inkling, Kimi K3, Qwen3.6). |
+| `--backend` | `auto` | `auto`, `cpu`, `vulkan`, `cuda` or `metal`: the engine build. `auto` takes CUDA, then Vulkan, then the CPU. On a Mac with Apple silicon `auto` takes Metal for the engines measured faster there (Qwen3.6) and the CPU for the rest; `metal` asks for it on any engine with a Metal path (GLM-5.2, GLM-5.3-Flash, Inkling, Kimi K3, Qwen3.6); without a compiler, for the ones the macOS release builds with Metal (GLM-5.2, Inkling, Kimi K3). `cpu` on a Mac whose Qwen3.6 engine is a Metal build records `COLI_METAL=0`, so the run is the CPU engine. `vulkan` and `cuda` are not answered with Metal. |
 | `--no-gpu` | off | Same as `--backend cpu`. |
 | `--host`, `--port` | `127.0.0.1`, `8000` | Where the configured server listens. |
 | `--no-start` | off | Stop after writing the run configuration. |

@@ -7,6 +7,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **A CPU setup on a Mac runs the CPU engine.** Qwen3.6's Metal build runs its graph with nothing
+  set, and `coli setup --backend cpu` (or `--no-gpu`) after a Metal setup kept that build and
+  recorded a CPU run that was the graph: no images, no prompt logprobs, no `/v1/embeddings`. The
+  run configuration now carries `COLI_METAL=0` there. `coli build` follows the backend the setup
+  recorded (it relinked a `--backend metal` GLM, Inkling or Kimi K3 as a CPU engine, and a CPU
+  Qwen3.6 as a Metal one); `--backend vulkan` or `cuda` on a Mac is no longer answered with Metal
+  for Qwen3.6; `--backend metal` without a compiler takes the release's Metal engines; the
+  `[PLAN]` line says Metal for Qwen3.6 and Kimi K3.
+
+- **`/v1/embeddings`: restarts, cancels and the conversation.** A request that waited through an
+  engine restart called the engine that had gone and answered 500; it now runs on the one started
+  in its place, as chat does. A client that leaves cancels the input being read (`EMBED` takes
+  `CANCEL`). qwen36 parks the slot's conversation for the embedding and brings it back at its next
+  turn, as for any short request, instead of reading it again. A value that is not a finite number
+  is a 500, not invalid JSON; a slot other than 0 with one conversation is refused; an
+  embedding's experts no longer show in the next turn's `HITS`.
+
 - **`make test-qwen36-graph METAL=1` passes on a Mac again.** Two of its tests failed with
   `3072 != 0` since `DUMP` writes a row for every sampled token: their runs on a `ref.json` pass
   `N_NEW=0` and decode the reference's tokens, and the check counted `N_NEW`. CI skips the graph on

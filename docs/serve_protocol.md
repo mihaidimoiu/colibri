@@ -32,7 +32,7 @@ recognize**; that is the protocol's forward-compatibility rule.
 
 `CAPS key=value ...` is optional and sits *between* `READY` and `STAT`: it says what
 the engine actually loaded, and the server reads it while waiting for `STAT`, so the
-served modalities are known before the first request. Today the one key is `vision`
+served modalities are known before the first request. The first key is `vision`
 (`1`: a vision tower is loaded; `0`: none — a text-only checkpoint, or a config that
 declares a tower whose tensors are not in the container). Engines that say nothing
 leave the server's flag unknown. glm53, qwen38, qwen36 and deepseek_v41 emit it;
@@ -140,8 +140,12 @@ EMBED <id> <slot> <bytes> <pool> <ids>\n<payload>\n
   mean over the input's tokens and `1` for the last token; `<ids>` is `0` when the
   payload is UTF-8 text, tokenized as a prompt with no chat template, and `1` when it
   is ASCII decimal token ids separated by whitespace. The engine reads the input from
-  position 0 of `<slot>` with one prefill and no decode, so a conversation that slot
-  held is read again at its next turn. It answers with one `EMBEDDING` frame and
+  position 0 of `<slot>` with one prefill and no decode. qwen36 parks a conversation
+  that slot held and its next turn brings it back, as for any short request between
+  two turns: one of `COLI_PARK_MIN` tokens (1024) or more, with one slot; a shorter
+  one, or one of several slots, is read again at its next turn. A `CANCEL` or `STOP`
+  for the id ends the read with `ERROR <id> CANCELLED` and no vector; with several
+  slots the other conversations wait while an input is read. It answers with one `EMBEDDING` frame and
   `DONE`, or with `ERROR <id> EMBED_INVALID <reason>` for an input it refuses (no
   tokens, an id outside the vocabulary; the client's 400),
   `ERROR <id> CONTEXT_EXCEEDED prompt_tokens=N requested=0 capacity=C` for one longer
@@ -208,7 +212,7 @@ turn: `HWINFO`, `PERF`, `ENTROPY`, `GPUS`, `TIERS`, `EMAP`, `HITS` (formats belo
 |---|---|---|
 | `TIERS` | `TIERS <vram> <ram> <disk> <vram_gb> <ram_gb>` | expert count per tier + resident bytes |
 | `HWINFO` | `HWINFO <cores> <ram_total> <ram_avail> <ngpu> <vram_total> <cpu>\|<gpu>` | host snapshot (GBs are floats) |
-| `CAPS` | `CAPS key=value ...` | handshake only, between `READY` and `STAT`: what the engine loaded (`vision=0\|1`) |
+| `CAPS` | `CAPS key=value ...` | handshake only, between `READY` and `STAT`: what the engine loaded and takes (`vision=0\|1`, `concurrent=N`, `decide=1`, `chat=0`, `decide_record=raw`, `embed=<dim>`) |
 | `LOAD_FAIL` | `LOAD_FAIL kind=<kind> <detail>` | handshake only, instead of `READY`: why the model did not load (`nomem`, `io`, `format`, `unsupported`); the engine exits after it |
 | `EMAP` | `EMAP <rows> <cols> <hex>` | one byte per expert, row-major over `rows×cols` (sparse layers +MTP × experts): `byte = (tier<<6) \| heat` — 2-bit tier (0 disk / 1 RAM / 2 VRAM), 6-bit log₂-bucketed usage heat |
 | `HITS` | `HITS <rows> <cols> <hex>` | 1 bit per expert, experts routed since the previous `HITS` |

@@ -439,7 +439,10 @@ context (`context_length_exceeded`); `unsupported_endpoint` on an engine without
 embeddings. Qwen3.6's Metal graph keeps no hidden states, so a Metal build of
 `qwen36` (what `coli setup` builds on a Mac with Apple silicon) answers
 `unsupported_endpoint` until the server is started with `COLI_METAL=0`, which runs
-the CPU engine.
+the CPU engine; `coli setup --backend cpu` records that for the Metal build it
+keeps. An engine that ends under a request is answered by the one started in its
+place, as for chat; a failure of the engine itself is a 500 `engine_error`, and a
+client that leaves cancels the input being read.
 
 ## Prometheus metrics
 

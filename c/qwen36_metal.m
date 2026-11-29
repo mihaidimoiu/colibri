@@ -288,7 +288,7 @@ q36_tensor *q36_tensor_new(size_t bytes) {
  * 1,213 slots of a 2 GiB cache, 0.127 ms with the 4,854 of an 8 GiB one, on an M1
  * Max, about 156 batches a decoded token (docs/experiments/
  * qwen36-graph-cache-32g-2026-11-28). The slots are now cut from heaps of
- * Q36_POOL_BYTES (36 slots of Qwen3.6-35B's 1.77 MB each; a heap is made when the
+ * Q36_POOL_BYTES (37 slots of Qwen3.6-35B's 1.77 MB each; a heap is made when the
  * ones before it are full, so a small cache reserves one), and a cache of any
  * size is a few resources to the kernel. A
  * heap's buffers are untracked (MTLHeapDescriptor's default): nothing orders two

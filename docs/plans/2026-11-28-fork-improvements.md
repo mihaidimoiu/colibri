@@ -193,3 +193,5 @@ Known cost, stated in the changelog and the docs: 9 to 10 GB held against 4 to 5
 short answer in a new process can be 6 to 11% slower when less memory than that is
 free. Not measured: 64 GB and up (a quarter there holds nearly every expert of this
 model), 16 to 24 GB machines, other models.
+
+What came next: [the audit of 2026-11-29](2026-11-29-audit.md).
