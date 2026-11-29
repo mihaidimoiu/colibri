@@ -1,0 +1,105 @@
+--- timers, the default cache (8 GiB), a 28-byte prompt, 1,024 tokens
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/qwen36-35b/tokenizer.json
+[enc] prompt tokens: 5 | generating 1024 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 4.2s | RSS after load: 5.11 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (1024 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+[timers] window: moe 30 ms/token (last 32)
+[timers] window: moe 19 ms/token (last 32)
+[timers] window: moe 16 ms/token (last 32)
+[timers] window: moe 15 ms/token (last 32)
+[timers] window: moe 15 ms/token (last 32)
+[timers] window: moe 18 ms/token (last 32)
+[timers] window: moe 16 ms/token (last 32)
+[timers] window: moe 16 ms/token (last 32)
+[timers] window: moe 14 ms/token (last 32)
+[timers] window: moe 13 ms/token (last 32)
+[timers] window: moe 12 ms/token (last 32)
+[timers] window: moe 12 ms/token (last 32)
+[timers] window: moe 11 ms/token (last 32)
+[timers] window: moe 11 ms/token (last 32)
+[timers] window: moe 11 ms/token (last 32)
+[timers] window: moe 11 ms/token (last 32)
+[timers] window: moe 11 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+[timers] window: moe 10 ms/token (last 32)
+
+TTFT: 0.703 s (time to first token)
+[timers] decode: 1023 tokens  (shared/router are subsets of moe_total)
+[timers]   deltanet      6942.4 ms      6.79 ms/token
+[timers]   attention     2171.8 ms      2.12 ms/token
+[timers]   moe_total    12805.1 ms     12.52 ms/token
+[timers]   (shared)      2386.4 ms      2.33 ms/token
+[timers]   (router)      2170.8 ms      2.12 ms/token
+[timers]   lm_head       1409.9 ms      1.38 ms/token
+[timers]   TOTAL        23329.2 ms     22.80 ms/token
+[timers]   step() total: 33.3 ms/token (outside the phases: 10.5)
+[timers]   expert kernel: fetch 4.01 | compute 4.05 ms/token
+[timers] prefill: 5 tokens  dn=52 attn=13 moe=374(sh=12 rt=6) head=3 ms
+
+PEAK RSS: 10.79 GB
+Expert cache hit rate: 96.2% (hit=316058 miss=12398)
+Speed: 29.11 tok/s (35.2s for 1024 tokens)
+--- colibri on the GGUF, default cache then QWEN_EXPERT_CACHE_BYTES=21474836480 (the second run's log; the first run's lines are in progress.txt)
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/compare/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf: 1 file(s), 733 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248320 pieces (max id 248319) from $HOME/colibri-models/compare/q36-gguf/tokenizer.json
+[enc] prompt tokens: 476 | generating 256 new tokens
+[gguf] qwen35moe: 40 layers (10 attention), hidden 2048, 256 experts top-8, inter 512, vocab 248320, DeltaNet v/k heads 32/16
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q5_K, 1.95 MB per expert at most
+[qwen-cache] global_bytes=20903952384 slots=10248 slot_bytes=2039808 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=mapped kv=half (1910087680 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36-metal] GGUF: the dense matrices read in place as the file's ggml blocks, and the routed experts as its blocks too (layer 0: gate Q4_K, up Q4_K, down Q5_K), with no second quantization
+resident weights loaded in 0.1s | RSS after load: 0.37 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36-metal] GGUF: the dense matrices locked in memory (1914208256 bytes) from each prompt to the decode step after it
+
+TTFT: 3.148 s (time to first token)
+
+PEAK RSS: 12.61 GB
+Expert cache hit rate: 91.6% (hit=80914 miss=7445)
+Speed: 11.99 tok/s (21.4s for 256 tokens)
+[qwen36-metal] GGUF: 85598 products with the file's dense matrices and 23286 with its routed experts ran on the GPU
+[qwen36-metal] GGUF: the dense matrices locked for 1 prompts, unlocked after 1 first decode steps and at the end of 0 requests; 0 still locked at exit
+       21.63 real         1.87 user        16.50 sys
+         13542883328  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1083037  page reclaims
+                 276  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 215  voluntary context switches
+              343570  involuntary context switches
+         64020400645  instructions retired
+         55829448597  cycles elapsed
+         16079864272  peak memory footprint

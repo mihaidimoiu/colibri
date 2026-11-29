@@ -1,0 +1,81 @@
+{
+ "version": 1,
+ "hypothesis": "With an expert cache that holds every routed expert (18,133,549,056 bytes) on a 32 GB M1 Max, reading experts through an F_NOCACHE descriptor, so that their pages do not also stay in the file cache, makes the 1,024 tokens after a 476-token prompt at least 3% faster, with the same tokens.",
+ "commit": "5ebda597cb6392ed85282827d010c6544a988675",
+ "model": "Qwen3.6-35B-A3B converted to Colibri's qwen36 container (Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64): INT4 routed experts with gs=64 group scales, 22 GB of safetensors, downloaded by coli setup on 2026-11-28; nothing beside it but the files of the repository",
+ "command": "make -C c qwen36 METAL=1; every run: /usr/bin/time -l env -i PATH=/usr/bin:/bin HOME=$HOME SNAP=$SNAP N_NEW=1024 QWEN36_MTP=0 QWEN36_PROMPT_ROWS=1024 QWEN_EXPERT_CACHE_BYTES=18133549056 [QWEN36_EXPERT_NOCACHE=1] ./qwen36 8 8 prompt.txt",
+ "prompt_hash": "c2b33c72da8aa90eaee1f6b42bc4945362681845882d5f95d92331ef101d4f7e",
+ "hardware": {
+  "cpu": "Apple M1 Max, 8 performance + 2 efficiency cores (MacBook Pro, MacBookPro18,2)",
+  "ram": "32 GB unified memory",
+  "storage": "internal APPLE SSD AP1024R, 1 TB, APFS",
+  "os": "macOS 27.2.1 (26B131), Apple clang 21.0.0, Homebrew libomp 23.1.3"
+ },
+ "warmup_runs": 0,
+ "changed_variables": [
+  "QWEN36_EXPERT_NOCACHE"
+ ],
+ "baseline": {
+  "config": {
+   "SNAP": "Qwen3.6-35B-A3B, Colibri qwen36 container, INT4 experts gs=64, 22 GB of safetensors on the internal SSD, as coli setup leaves it: no canonical.qc, no experts.qc, no MTP head",
+   "BUILD": "make -C c qwen36 METAL=1 (Apple clang 21.0.0, Homebrew libomp 23.1.3); the binary's SHA-256 is b0aaf898e10623f0c69d0eaf6c57ea56674eaf2c3036a649b28803174c95d370",
+   "ENGINE": "the Metal graph, default kernels, QWEN36_MTP=0 (no drafts), QWEN36_PROMPT_ROWS=1024, arguments 8 8",
+   "QWEN_EXPERT_CACHE_BYTES": "18133549056: 10,248 slots of 1,769,472 bytes, every routed expert",
+   "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt (476 tokens), from an empty state, then N_NEW=1024 greedy tokens",
+   "ORDER": "no warm-up run; baseline trial trial baseline trial baseline, one process each",
+   "REST": "30 s before every run; the shards are not read before a run",
+   "FILE_CACHE": "as the runs before left it: 2.8 to 7.9 GB of file-backed pages before a run (progress.txt); no cold-cache claim",
+   "MACHINE_STATE": "other programs open; 9.0 to 10.7 GB of swap in use, and no run added to it",
+   "MEASURED": "the engine's `Speed:` line: tokens per second over the 1,024 generated tokens",
+   "QWEN36_EXPERT_NOCACHE": "unset: an expert is read through the shard's ordinary descriptor, and macOS keeps its pages in the file cache until it wants the memory"
+  },
+  "samples": {
+   "tok_s": [
+    25.96,
+    21.49,
+    24.9
+   ]
+  },
+  "median_tok_s": 24.9,
+  "quality": {
+   "method": "SHA-256 of the 1,024 generated tokens' text, 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 in the four runs whose output was kept (two an arm) and its first 12 digits printed for all six; the 34 tests of test-qwen36-graph pass on this build",
+   "passed": true
+  },
+  "evidence": {
+   "uri": "docs/experiments/qwen36-vs-llamacpp-2026-11-29/progress.txt",
+   "sha256": "a845ee464f0d8b63ec26caac1fd4c74842a7a3b82d1a82a50ee63c4374cf97b1"
+  }
+ },
+ "trial": {
+  "config": {
+   "SNAP": "Qwen3.6-35B-A3B, Colibri qwen36 container, INT4 experts gs=64, 22 GB of safetensors on the internal SSD, as coli setup leaves it: no canonical.qc, no experts.qc, no MTP head",
+   "BUILD": "make -C c qwen36 METAL=1 (Apple clang 21.0.0, Homebrew libomp 23.1.3); the binary's SHA-256 is b0aaf898e10623f0c69d0eaf6c57ea56674eaf2c3036a649b28803174c95d370",
+   "ENGINE": "the Metal graph, default kernels, QWEN36_MTP=0 (no drafts), QWEN36_PROMPT_ROWS=1024, arguments 8 8",
+   "QWEN_EXPERT_CACHE_BYTES": "18133549056: 10,248 slots of 1,769,472 bytes, every routed expert",
+   "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt (476 tokens), from an empty state, then N_NEW=1024 greedy tokens",
+   "ORDER": "no warm-up run; baseline trial trial baseline trial baseline, one process each",
+   "REST": "30 s before every run; the shards are not read before a run",
+   "FILE_CACHE": "as the runs before left it: 2.8 to 7.9 GB of file-backed pages before a run (progress.txt); no cold-cache claim",
+   "MACHINE_STATE": "other programs open; 9.0 to 10.7 GB of swap in use, and no run added to it",
+   "MEASURED": "the engine's `Speed:` line: tokens per second over the 1,024 generated tokens",
+   "QWEN36_EXPERT_NOCACHE": "1: an expert is read through the shard's F_NOCACHE descriptor"
+  },
+  "samples": {
+   "tok_s": [
+    20.49,
+    24.79,
+    25.74
+   ]
+  },
+  "median_tok_s": 24.79,
+  "quality": {
+   "method": "SHA-256 of the 1,024 generated tokens' text, 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 in the four runs whose output was kept (two an arm) and its first 12 digits printed for all six; the 34 tests of test-qwen36-graph pass on this build",
+   "passed": true
+  },
+  "evidence": {
+   "uri": "docs/experiments/qwen36-vs-llamacpp-2026-11-29/progress.txt",
+   "sha256": "a845ee464f0d8b63ec26caac1fd4c74842a7a3b82d1a82a50ee63c4374cf97b1"
+  }
+ },
+ "outcome": "no-change"
+}

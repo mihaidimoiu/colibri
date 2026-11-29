@@ -1,0 +1,27 @@
+# Every run, in the order made, 2026-11-29 on the M1 Max. The lines are the runs' own
+# summary lines as printed at the time. The full logs of nocache runs 1 (B) and 2 (T)
+# were overwritten by runs 4 and 3, which reused their file names; the logs of runs
+# 3 to 6 are in baseline.txt and trial.txt.
+
+## llama.cpp 1.1.0 (Homebrew, build 12774, commit 171527522), Metal, 8 threads
+## llama-bench -m Qwen3.6-35B-A3B-UD-Q4_K_M.gguf -p 476 -n 256 -r 3 -ngl 99
+swap before: used = 4622.81M
+| qwen35moe 35B.A3B Q4_K - Medium |  20.60 GiB |    34.66 B | BLAS,MTL   |       8 |           pp476 |       770.33 ± 79.47 |
+| qwen35moe 35B.A3B Q4_K - Medium |  20.60 GiB |    34.66 B | BLAS,MTL   |       8 |           tg256 |         52.41 ± 1.84 |
+swap after: used = 11180.88M
+
+## colibri qwen36 (Metal graph) on the same GGUF, coli import --mode link --no-mtp
+## env -i ... SNAP=<import> N_NEW=256 QWEN36_MTP=0 QWEN36_PROMPT_ROWS=1024 ./qwen36 8 8 prompt.txt  (476-token prompt)
+default cache: [qwen-cache] global_bytes=8589631488 slots=4211 slot_bytes=2039808 | TTFT: 2.332 s | hit rate 84.8% (hit=74895 miss=13464) | Speed: 20.91 tok/s (12.2s for 256 tokens) | peak memory footprint 9465933560 | swap 10876.81M -> 10852.81M
+QWEN_EXPERT_CACHE_BYTES=21474836480: global_bytes=20903952384 slots=10248 | TTFT: 3.148 s | hit rate 91.6% (hit=80914 miss=7445) | Speed: 11.99 tok/s (21.4s for 256 tokens) | peak memory footprint 16079864272 | swap 10852.81M -> 10836.81M
+
+## colibri qwen36 on its own container, COLI_TIMERS=1, default cache (8 GiB), a 28-byte prompt, N_NEW=1024
+hit rate 96.2% (hit=316058 miss=12398) | Speed: 29.11 tok/s (35.2s for 1024 tokens) | step() 33.3 ms/token: deltanet 6.79, attention 2.12, moe 12.52 (shared 2.33, router 2.12; expert kernel fetch 4.01, compute 4.05), lm_head 1.38, outside the phases 10.5
+
+## QWEN36_EXPERT_NOCACHE, own container, QWEN_EXPERT_CACHE_BYTES=18133549056, 476-token prompt, N_NEW=1024, 30 s rest, no warm-up run, the shards not read before a run
+1 B  file cache 7.9 -> 3.6 GB | swap 10668.81 -> 10596.75 MB | TTFT 3.692 s | hit rate 97.5% | Speed: 25.96 tok/s | footprint 18747472296 | out 49373179ba3b
+2 T  file cache 3.9 -> 2.7 GB | swap 10580.75 -> 10548.75 MB | TTFT 3.547 s | hit rate 97.5% | Speed: 20.49 tok/s | footprint 18744916368 | out 49373179ba3b
+3 T  file cache 2.9 -> 4.3 GB | swap  9699.31 ->  9691.31 MB | TTFT 3.409 s | hit rate 97.5% | Speed: 24.79 tok/s | footprint 18745162152 | out 49373179ba3b
+4 B  file cache 4.9 -> 2.5 GB | swap  9683.31 ->  9080.56 MB | TTFT 3.473 s | hit rate 97.5% | Speed: 21.49 tok/s | footprint 18736281976 | out 49373179ba3b
+5 T  file cache 3.1 -> 2.6 GB | swap  9040.56 ->  9032.56 MB | TTFT 3.924 s | hit rate 97.5% | Speed: 25.74 tok/s | footprint 18739427704 | out 49373179ba3b
+6 B  file cache 2.8 -> 2.9 GB | swap  9016.56 ->  9016.56 MB | TTFT 2.571 s | hit rate 97.5% | Speed: 24.90 tok/s | footprint 18742901136 | out 49373179ba3b
