@@ -1,0 +1,25 @@
+# w-*: the measurement (w-off: QWEN36_WAIT_STATS=0). s-spin*: the status watched for up to 2 ms before sleeping; s-base*: its baseline.
+# mT*: the shared expert's batch merged with the next when every expert of the layer is cached; mB*: its baseline.
+w-1 sha256(out)=49373179ba3b4847 | Speed: 22.16 tok/s (46.2s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 39.84 ms a step | GPU busy 19.64 | CPU blocked on the GPU 32.82 in 42.0 waits | CPU not blocked 7.02 | GPU idle 20.20 | kernel 8.70 | 91.7 batches a step
+w-2 sha256(out)=49373179ba3b4847 | Speed: 25.19 tok/s (40.7s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 35.61 ms a step | GPU busy 19.74 | CPU blocked on the GPU 28.71 in 42.0 waits | CPU not blocked 6.90 | GPU idle 15.87 | kernel 4.45 | 91.7 batches a step
+w-3 sha256(out)=49373179ba3b4847 | Speed: 25.40 tok/s (40.3s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 35.56 ms a step | GPU busy 19.63 | CPU blocked on the GPU 28.69 in 42.0 waits | CPU not blocked 6.87 | GPU idle 15.92 | kernel 4.60 | 91.7 batches a step
+w-off sha256(out)=49373179ba3b4847 | Speed: 25.18 tok/s (40.7s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+s-spin2000 sha256(out)=49373179ba3b4847 | Speed: 24.62 tok/s (41.6s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 36.46 ms a step | GPU busy 19.47 | CPU blocked on the GPU 29.38 in 42.0 waits | CPU not blocked 7.08 | GPU idle 16.99 | kernel 5.54 | 91.7 batches a step
+s-base sha256(out)=49373179ba3b4847 | Speed: 24.84 tok/s (41.2s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 36.15 ms a step | GPU busy 19.47 | CPU blocked on the GPU 28.60 in 42.0 waits | CPU not blocked 7.55 | GPU idle 16.68 | kernel 4.88 | 91.7 batches a step
+s-spin2000b sha256(out)=49373179ba3b4847 | Speed: 24.54 tok/s (41.7s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 36.68 ms a step | GPU busy 19.49 | CPU blocked on the GPU 29.44 in 42.0 waits | CPU not blocked 7.24 | GPU idle 17.20 | kernel 5.52 | 91.7 batches a step
+s-baseb sha256(out)=49373179ba3b4847 | Speed: 24.67 tok/s (41.5s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 36.35 ms a step | GPU busy 19.69 | CPU blocked on the GPU 29.06 in 42.0 waits | CPU not blocked 7.29 | GPU idle 16.66 | kernel 4.87 | 91.7 batches a step
+mT1 sha256(out)=49373179ba3b4847 | Speed: 25.06 tok/s (40.9s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 35.66 ms a step | GPU busy 19.72 | CPU blocked on the GPU 28.15 in 42.0 waits | CPU not blocked 7.51 | GPU idle 15.94 | kernel 3.62 | 61.4 batches a step
+mB1 sha256(out)=49373179ba3b4847 | Speed: 25.64 tok/s (39.9s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 34.97 ms a step | GPU busy 19.66 | CPU blocked on the GPU 27.76 in 42.0 waits | CPU not blocked 7.22 | GPU idle 15.31 | kernel 3.74 | 91.7 batches a step
+mB2 sha256(out)=49373179ba3b4847 | Speed: 25.03 tok/s (40.9s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 35.78 ms a step | GPU busy 19.38 | CPU blocked on the GPU 28.49 in 42.0 waits | CPU not blocked 7.29 | GPU idle 16.40 | kernel 5.00 | 91.7 batches a step
+mT2 sha256(out)=49373179ba3b4847 | Speed: 25.36 tok/s (40.4s for 1024 tokens) | Expert cache hit rate: 93.7% (hit=312925 miss=21209)
+[wait-stats] 1023 plain decode steps: 35.39 ms a step | GPU busy 19.55 | CPU blocked on the GPU 28.35 in 42.0 waits | CPU not blocked 7.04 | GPU idle 15.85 | kernel 3.95 | 61.4 batches a step

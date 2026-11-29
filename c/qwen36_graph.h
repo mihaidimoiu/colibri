@@ -1589,6 +1589,16 @@ static int qg_prompt_layers(Model *m, const int *ids, int S, int pos, FILE *lf, 
 /* The final residuals of the forward's rows first.. (n of them, from x), those from
  * row lo on, at h_rows[row - lo]: a step's or a verify's rows (lo 0), a prompt's
  * last QG_MTP_WINDOW + 1 (qg_mtp_window). */
+/* QWEN36_WAIT_STATS=1: where a plain decode step's wall time goes (qg_wait_report). */
+static Q36WaitStats g_qws; static double g_qws_wall; static unsigned long long g_qws_steps;
+static void qg_wait_report(void) {
+    if (!g_qws_steps) return;
+    const double n = (double)g_qws_steps, ms = 1e3 / n;
+    fprintf(stderr, "[wait-stats] %llu plain decode steps: %.2f ms a step | GPU busy %.2f | CPU blocked on the GPU %.2f "
+                    "in %.1f waits | CPU not blocked %.2f | GPU idle %.2f | kernel %.2f | %.1f batches a step\n",
+            g_qws_steps, g_qws_wall * ms, g_qws.gpu_s * ms, g_qws.wait_s * ms, g_qws.waits / n,
+            (g_qws_wall - g_qws.wait_s) * ms, (g_qws_wall - g_qws.gpu_s) * ms, g_qws.kernel_s * ms, g_qws.batches / n);
+}
 static int qg_keep(Qwen36Graph *g, const float *x, int first, int n, int lo, int H) {
     int cut = lo - first < 0 ? 0 : lo - first < n ? lo - first : n;
     x += (size_t)cut * H;
@@ -1618,6 +1628,10 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
     Cfg *c = &m->c;
     int verify = g->verify;
     qas_clear(&g->ahead_advice);
+    static int ws_on = -1;
+    if (ws_on < 0) { const char *e = getenv("QWEN36_WAIT_STATS"); ws_on = e && atoi(e) != 0; }
+    Q36WaitStats ws0 = {0}; double ws_t0 = 0;
+    if (ws_on) { q36_gpu_sync(); q36_gpu_wait_stats(&ws0); ws_t0 = now_s(); }
     g->vadv_n = 0;
     g->guess_layer = -1;                        /* a forward's guesses are its own (QWEN36_FAST_GUESSED) */
     g->guess_n = 0;
@@ -1709,6 +1723,12 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
     qg_prompt_done(g, &lp);
     ok = ok && qg_mm(out, last, &g->head, nl) && qg_cut(g, 5) && q36_gpu_sync();
     if (ok) memcpy(logits, q36_tensor_data(out), (size_t)nl * c->vocab * sizeof(float));
+    if (ws_on && S == 1 && !verify) {   /* QWEN36_WAIT_STATS: a plain decode step's share (everything is synced above) */
+        Q36WaitStats w1; q36_gpu_wait_stats(&w1);
+        g_qws.gpu_s += w1.gpu_s - ws0.gpu_s; g_qws.kernel_s += w1.kernel_s - ws0.kernel_s;
+        g_qws.wait_s += w1.wait_s - ws0.wait_s; g_qws.batches += w1.batches - ws0.batches;
+        g_qws.waits += w1.waits - ws0.waits; g_qws_wall += now_s() - ws_t0; g_qws_steps++;
+    }
     if (tm_on()) {      /* as on the CPU, the MoE time holds the router, the shared expert and the disk */
         const double *t = g->ms;
         tm_add(S, 0, t[0]); tm_add(S, 1, t[1]); tm_add(S, 2, t[2] + t[3] + t[4] + t[6]);

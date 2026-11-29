@@ -13264,6 +13264,9 @@ int main(int argc, char **argv) {
     q36_spec_report(&g_q36_run_spec, "run");
     q36_spec_free(&g_q36_run_spec);
     tm_report();
+#ifdef QWEN36_METAL_GRAPH
+    qg_wait_report();
+#endif
     qt_stats();
     /* qpack dispatch evidence, mirroring what the parity gates assert: which
      * path computed the routed projections (coli_metal_matmul_affine_slot

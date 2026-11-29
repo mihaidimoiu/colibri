@@ -59,6 +59,9 @@ void q36_map_free(q36_map *m);
 
 int q36_gpu_flush(void);
 int q36_gpu_sync(void);
+/* QWEN36_WAIT_STATS=1: totals since the start, complete after a q36_gpu_sync(). */
+typedef struct { double gpu_s, kernel_s, wait_s; unsigned long long batches, waits; } Q36WaitStats;
+void q36_gpu_wait_stats(Q36WaitStats *out);
 /* q36_gpu_flush, and q36_gpu_wait_mark(mark) then waits until the GPU has done
  * what was encoded before the mark, while it runs what is encoded after: the
  * CPU can read those results meanwhile. The mark is a ticket (0 on failure);

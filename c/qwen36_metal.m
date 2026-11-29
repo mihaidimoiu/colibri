@@ -461,6 +461,33 @@ void q36_gpu_barrier(void) {
     if (g_encoder && g_concurrent) [g_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
+/* QWEN36_WAIT_STATS=1 (an experiment's measurement, docs/experiments/
+ * qwen36-decode-wait-2026-11-29): every batch committed is kept until the next sync,
+ * which adds up what the GPU itself reports for it (its time on the GPU and the
+ * kernel's time scheduling it) and how long the CPU stood in the wait. */
+#define Q36_WS_CAP 8192
+static int g_ws_on = -1, g_ws_n;
+static id<MTLCommandBuffer> g_ws[Q36_WS_CAP];
+static Q36WaitStats g_ws_sum;
+static double q36_ws_now(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+static int q36_ws_enabled(void) {
+    if (g_ws_on < 0) { const char *e = getenv("QWEN36_WAIT_STATS"); g_ws_on = e && atoi(e) != 0; }
+    return g_ws_on;
+}
+static void q36_ws_collect(void) {
+    for (int i = 0; i < g_ws_n; i++) {
+        [g_ws[i] waitUntilCompleted];
+        g_ws_sum.gpu_s += g_ws[i].GPUEndTime - g_ws[i].GPUStartTime;
+        g_ws_sum.kernel_s += g_ws[i].kernelEndTime - g_ws[i].kernelStartTime;
+        g_ws[i] = nil;
+    }
+    g_ws_n = 0;
+}
+void q36_gpu_wait_stats(Q36WaitStats *out) { *out = g_ws_sum; }
+
 int q36_gpu_flush(void) {
     if (g_encoder) {
         [g_encoder endEncoding];
@@ -472,6 +499,11 @@ int q36_gpu_flush(void) {
         }];
         [g_batch commit];
         g_last = g_batch;
+        if (q36_ws_enabled()) {
+            if (g_ws_n == Q36_WS_CAP) q36_ws_collect();
+            g_ws[g_ws_n++] = g_batch;
+            g_ws_sum.batches++;
+        }
         g_batch = nil;
     }
     return !atomic_load(&g_failed);
@@ -500,7 +532,9 @@ int q36_gpu_wait_mark(int mark) {
     if (mark < 1 || mark > 4) return 0;
     @autoreleasepool {
         if (g_marks[mark - 1]) {
+            const double t0 = q36_ws_enabled() ? q36_ws_now() : 0;
             [g_marks[mark - 1] waitUntilCompleted];
+            if (q36_ws_enabled()) { g_ws_sum.wait_s += q36_ws_now() - t0; g_ws_sum.waits++; }
             g_marks[mark - 1] = nil;
         }
     }
@@ -512,9 +546,12 @@ int q36_gpu_sync(void) {
     @autoreleasepool {
         q36_gpu_flush();
         if (g_last) {
+            const double t0 = q36_ws_enabled() ? q36_ws_now() : 0;
             [g_last waitUntilCompleted];
+            if (q36_ws_enabled()) { g_ws_sum.wait_s += q36_ws_now() - t0; g_ws_sum.waits++; }
             g_last = nil;
         }
+        if (g_ws_n) q36_ws_collect();
         for (int i = 0; i < g_ntimed; i++) {
             [g_timed[i] waitUntilCompleted];
             *g_timed_ms[i] += (g_timed[i].GPUEndTime - g_timed[i].GPUStartTime) * 1e3;
