@@ -258,7 +258,11 @@ class Qwen36EmbedServeTest(unittest.TestCase):
         self.assertEqual(kind, "error")
         self.assertTrue(line.startswith("ERROR g1 EMBED_UNSUPPORTED"), line)
         self.assertIn("COLI_METAL=0", line)
-        self.assertTrue(engine.chat("c1", graph_fixture.chat(("user", "Hello"))) is not None)
+        # the session is whole after the refusal: a turn answers, and the same way twice
+        prompt = graph_fixture.chat(("user", "Hello"))
+        reply = engine.chat("c1", prompt)
+        self.assertTrue(reply)
+        self.assertEqual(engine.chat("c2", prompt), reply)
 
 
 if __name__ == "__main__":

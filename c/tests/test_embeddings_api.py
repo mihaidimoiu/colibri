@@ -242,6 +242,51 @@ class Gateway(unittest.TestCase):
 
 
 class EmbeddingsGateway(Gateway):
+    def test_an_engine_that_went_is_answered_by_the_one_started_again(self):
+        # keep_engine replaces a dead engine; the request used to keep the dead one (a 500)
+        fresh = FakeEmbedEngine()
+        test = self
+
+        class Dying(FakeEmbedEngine):
+            alive = True
+
+            def embed(self, item, pooling="mean", cache_slot=0):
+                self.calls.append((item, pooling, cache_slot))
+                self.alive = False
+                test.server.engine = fresh
+                raise RuntimeError("colibri engine exited unexpectedly (-11)")
+
+        dying = Dying()
+        self.serve(dying)
+        reply, _ = self.post("/v1/embeddings", {"input": ["ab", "abcd"]})
+        self.assertEqual([len(item["embedding"]) for item in reply["data"]], [DIM, DIM])
+        self.assertEqual(len(dying.calls), 1)
+        self.assertEqual([call[0] for call in fresh.calls], ["ab", "abcd"])
+
+    def test_an_engine_that_went_and_did_not_come_back_is_a_server_error(self):
+        class Gone(FakeEmbedEngine):
+            alive = False
+
+            def embed(self, item, pooling="mean", cache_slot=0):
+                raise RuntimeError("colibri engine exited unexpectedly (-11)")
+
+        self.serve(Gone())
+        with patch.object(APIServer, "ENGINE_RETRY_WAIT_S", 0.3):
+            status, error = self.post_error("/v1/embeddings", {"input": "ab"})
+        self.assertEqual(status, 500)
+
+    def test_a_value_that_is_not_a_number_is_not_sent_as_json(self):
+        class Broken(FakeEmbedEngine):
+            def embed(self, item, pooling="mean", cache_slot=0):
+                return packed([float("nan")] + [0.0] * (self.embed_dim - 1)), {"prompt_tokens": 1}
+
+        self.serve(Broken())
+        for encoding in ("float", "base64"):
+            with self.subTest(encoding=encoding):
+                status, error = self.post_error("/v1/embeddings",
+                                                {"input": "a", "encoding_format": encoding})
+                self.assertEqual(status, 500)
+
     def test_the_openai_shape(self):
         self.serve(FakeEmbedEngine())
         reply, headers = self.post("/v1/embeddings", {"model": "qwen36-test", "input": "hello"})

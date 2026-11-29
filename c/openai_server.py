@@ -8173,10 +8173,11 @@ class Engine:
                     raise RuntimeError(f"the engine sent an EMBEDDING of {len(vector) // 4} values "
                                        f"after announcing embed={self.embed_dim}")
                 return vector, value
-            elif kind == "accept":
-                continue
-            else:
+            elif isinstance(value, BaseException):
                 raise value
+            # anything else (ACCEPT, a frame of another request kind the engine should not
+            # have sent) is not this request's end: raising it was a TypeError, and the
+            # admission went back before the engine's terminal frame
 
     def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None, stopped=None, on_accept=None, audio=None,
@@ -9904,9 +9905,11 @@ class APIHandler(BaseHTTPRequestHandler):
             if family_embeds:
                 # the family's engine has the path and this one did not announce it
                 raise APIError(400, f"`{self.server.model_id}` returns no embeddings as it is "
-                                    "running: its engine did not announce them (Qwen3.6's Metal "
-                                    "graph keeps no hidden states; start the server with "
-                                    "COLI_METAL=0 for the CPU engine, which does).",
+                                    "running: its engine did not announce them. A Metal build "
+                                    "of Qwen3.6 runs its graph, which keeps no hidden states "
+                                    "(start the server with COLI_METAL=0 for the CPU engine, "
+                                    "which does); an engine built before embeddings needs a "
+                                    "rebuild.",
                                "model", "unsupported_endpoint")
             raise APIError(400, f"`{self.server.model_id}` returns no embeddings: its engine has "
                                 "no embedding path.", "model", "unsupported_endpoint")
@@ -9938,12 +9941,31 @@ class APIHandler(BaseHTTPRequestHandler):
         with self.server.scheduler.admit(self.client_disconnected, cache_slot) as admission:
             queue_wait, cache_slot = admission
             call = time.monotonic()
+            # the engine as it is now: keep_engine may have replaced it while this waited
+            current = self.server.engine
+            if current is not engine and getattr(current, "embed_dim", 0) == dim:
+                engine = current
             try:
                 for index, item in enumerate(items):
                     if index and self.client_disconnected():
                         raise ClientCancelled()
                     try:
-                        raw, stats = engine.embed(item, pooling, cache_slot)
+                        try:
+                            raw, stats = engine.embed(item, pooling, cache_slot)
+                        except RuntimeError as error:
+                            # The engine went under this input, or was replaced while the
+                            # request waited for its turn: keep_engine starts it again and the
+                            # input runs there once, as a chat request does (APIServer.generate).
+                            if not (engine_gone_error(error) or not engine_alive(engine)):
+                                raise
+                            waiter = getattr(self.server, "await_fresh_engine", None)
+                            fresh = waiter(engine) if waiter else None
+                            if fresh is None or getattr(fresh, "embed_dim", 0) != dim:
+                                raise
+                            print(f"[gateway] the embedding runs on the engine started again "
+                                  f"({error})", file=sys.stderr)
+                            engine = fresh
+                            raw, stats = engine.embed(item, pooling, cache_slot)
                     except APIError as error:
                         if error.code == "context_length_exceeded":
                             used, limit = getattr(error, "context", None) or ("?", "the context")
@@ -9956,10 +9978,13 @@ class APIHandler(BaseHTTPRequestHandler):
                                            "input", error.code) from None
                         raise
                     tokens += int(stats.get("prompt_tokens") or 0)
-                    if encoding == "base64":
-                        embedding = base64.b64encode(raw).decode("ascii")
-                    else:
-                        embedding = list(struct.unpack(f"<{dim}f", raw))
+                    values = struct.unpack(f"<{dim}f", raw)
+                    if not all(map(math.isfinite, values)):
+                        # json.dumps would write NaN or Infinity, which is not JSON
+                        raise RuntimeError(f"the engine sent an embedding for `input[{index}]` "
+                                           "with a value that is not a finite number")
+                    embedding = (base64.b64encode(raw).decode("ascii") if encoding == "base64"
+                                 else list(values))
                     data.append({"object": "embedding", "index": index, "embedding": embedding})
             finally:
                 self.server.scheduler.observe_timing("engine_call_seconds", time.monotonic() - call)
