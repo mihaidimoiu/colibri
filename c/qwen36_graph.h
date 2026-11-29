@@ -91,6 +91,7 @@ struct Qwen36Graph {
      * after it: a forward keeps its rows' residuals as pending rows, and qg_mtp_draft
      * runs them through the head once the token after the last is known. */
     int verify, no_tail, tail_keep;             /* tail_keep: a prompt's last rows that run the last layer whole (qg_layer_tail) */
+    int keep_all;                               /* an embedding's forward: every row's final residual in h_rows (qg_keep), no head */
     int vadv_layer, vadv_n, vadv_ids[8 * Q36_SPEC_ROWS];    /* a verify's guesses for the next layer (qg_advise_ahead) */
     int guess_layer, guess_n, guess_ids[8 * Q36_SPEC_ROWS];  /* QWEN36_FAST_GUESSED, QWEN36_PREFETCH: the
                                                               * guesses for guess_layer */
@@ -1635,6 +1636,9 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
         else g->no_tail = 1;
         lo = S - need;
     }
+    /* An embedding reads every row's final residual: the last layer runs whole for all of
+     * them and they are kept from the first (the caller has put the head aside, m->mtp 0). */
+    if (g->keep_all) { g->no_tail = 1; lo = 0; }
     int H = c->hidden, rows = 0, ok = S >= 1 && pos >= 0 && qg_reserve(m, pos + S) && qg_rows(m, S < R ? S : R);
     if (ok && S > 1 && !verify) qg_gguf_lock(m, g, 1, 0);
     /* Decode leaves the GPU waiting at every layer, and a prompt waits for
@@ -1664,7 +1668,7 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
         /* x and the RoPE table are rewritten by the CPU: nothing may be in flight */
         ok = q36_gpu_sync();
         qg_settle(m, g, ok);
-        if (ok && m->mtp && s0 > 0) ok = qg_keep(g, q36_tensor_data(g->x), s0 - prev, prev, lo, H);
+        if (ok && (m->mtp || g->keep_all) && s0 > 0) ok = qg_keep(g, q36_tensor_data(g->x), s0 - prev, prev, lo, H);
         /* a verify is decode for the expert cache's reuse estimates */
         if (ok && s0 == 0) ok = qgc_expected_phase(m->global_cache, verify ? 1 : S, pos);
         float *x = q36_tensor_data(g->x);
@@ -1694,7 +1698,7 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
             L->snap_state = L->spec_state[0]; L->snap_ring = L->spec_ring[0];
             L->spec_state[0] = s; L->spec_ring[0] = r;
         }
-    if (ok && m->mtp)       /* the rows' final residuals: the whole prompt layer by layer, else the last batch */
+    if (ok && (m->mtp || g->keep_all))   /* the rows' final residuals: the whole prompt layer by layer, else the last batch */
         ok = lp.x ? qg_keep(g, q36_tensor_data(lp.x), 0, S, lo, H)
                   : qg_keep(g, q36_tensor_data(g->x), S - rows, rows, lo, H);
     int nl = verify ? S : 1;                    /* rows whose logits come back */

@@ -113,7 +113,7 @@
       "post": {
         "tags": ["Inference"],
         "summary": "Create a response (stateless)",
-        "description": "OpenAI's Responses request answered through the chat path. Nothing is stored: `previous_response_id`, `conversation`, `background` and `stream: true` are rejected by name.",
+        "description": "OpenAI's Responses request answered through the chat path. Nothing is stored: `previous_response_id`, `conversation` and `background` are rejected by name. With `stream: true` the answer is the Responses event stream, ending on `response.completed` or `response.incomplete`.",
         "operationId": "createResponse",
         "security": [{ "apiKeyAuth": [] }, { "bearerAuth": [] }],
         "requestBody": {
@@ -127,6 +127,7 @@
                   "model": { "type": "string" },
                   "input": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "object" } }] },
                   "instructions": { "type": "string" },
+                  "stream": { "type": "boolean" },
                   "max_output_tokens": { "type": "integer" },
                   "temperature": { "type": "number" },
                   "top_p": { "type": "number" },

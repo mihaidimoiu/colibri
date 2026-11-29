@@ -10,9 +10,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **`POST /v1/responses`, stateless.** OpenAI's Responses request answered through the chat
   path: `input` as a string or items (messages, `function_call`, `function_call_output`),
   `instructions`, function tools, `text.format`, `reasoning.effort`; a response object back
-  with `output`, `output_text`, `status` and `usage`. Nothing is stored:
-  `previous_response_id` and `stream: true` are refused by name
+  with `output`, `output_text`, `status` and `usage`, or with `stream: true` the Responses
+  event stream. Nothing is stored: `previous_response_id` is refused by name
   ([api.md](docs/api.md#responses-v1responses)).
+- **`/v1/embeddings` under Qwen3.6's Metal graph.** The graph keeps every row's final residual
+  for an embedding's forward, so a Mac's default setup serves embeddings without
+  `COLI_METAL=0`. In exact mode the vectors are the CPU engine's within 2e-4.
 - **`colibri.instruction` on `/v1/embeddings`**: a task description written before each text
   input (`Instruct: <task>\nQuery: <input>`).
 - **`QWEN36_EXPERT_NOCACHE=1`** (Metal graph on macOS): experts read past the file cache.

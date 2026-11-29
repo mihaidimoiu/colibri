@@ -65,10 +65,16 @@ the same bytes every time. This is the chat model's own state, not a model train
 embed: good for ranking texts against each other, not for absolute similarity scores.
 
 It runs on the CPU engine and beside the Vulkan and CUDA chains, which hand back every
-row when asked. The Metal graph returns the last row's logits and keeps no hidden
-states, so under it the engine does not announce `embed` in its `CAPS` line and the
-gateway answers `unsupported_endpoint`; `COLI_METAL=0` runs the CPU engine, which does.
-A request restarts the conversation its slot held, as a Clef decision does.
+row when asked, and under the Metal graph: for an embedding's forward the graph runs its
+last layer whole for every row and keeps each row's final residual (`keep_all`,
+`qg_keep`), with the MTP head put aside, and the final norm of each goes to the pooling.
+In exact mode (`QWEN36_METAL_EXACT=1`) its vector is the CPU engine's within the 2e-4
+the graph's tests hold its logits to; the default fast mode is float arithmetic and
+differs a little more (on the 35B model the same three sentences gave cosines of 0.9275
+and 0.6942 under the graph against 0.9329 and 0.6996 on the CPU). A request starts its
+slot's sequence again; the CPU engine parks a long conversation for it (`q36_park`), the
+graph reads the conversation again at its next turn and drops its copy of an earlier
+prompt's state, whose KV rows the embedding writes over.
 `make -C c qwen36-embed-serve-check` runs the engine's checks on a fixture the test
 writes; `c/tests/test_embeddings_api.py` runs the gateway's.
 

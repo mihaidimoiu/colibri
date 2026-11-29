@@ -3,8 +3,9 @@
 EMBED <id> <slot> <bytes> <pool> <ids> answers with one EMBEDDING frame (the
 little-endian float32 of the pooled, L2-normalised final hidden state) and DONE
 (docs/serve_protocol.md). The engine says it answers with `embed=<hidden>` in its
-CAPS line; under the Metal graph, which keeps no hidden states, it does not say
-so and refuses the frame by name.
+CAPS line, with its Metal graph too: the graph keeps every row's final residual
+for an embedding's forward, and in exact mode its vector is the CPU engine's to
+the tolerance the graph's own tests hold its logits to.
 
 The fixture is random but fixed and written with the standard library only, so
 this needs the engine and nothing else:
@@ -278,23 +279,66 @@ class Qwen36EmbedServeTest(unittest.TestCase):
         self.assertEqual(kind, "error")
         self.assertIn("invalid cache slot", line)
 
-    def test_the_metal_graph_does_not_announce_it_and_refuses(self):
-        engine = Engine(self.snap)          # no COLI_METAL=0
+    def graph(self, **env):
+        """The engine with its Metal graph, or a skip where the build has none."""
+        engine = Engine(self.snap, **env)          # no COLI_METAL=0
         self.addCleanup(engine.close)
-        log_now = engine.log()
-        if "[qwen36-metal] graph ready" not in log_now:
+        if "[qwen36-metal] graph ready" not in engine.log():
             self.assertEqual(engine.caps.get("embed"), str(HIDDEN))
             self.skipTest("the Metal graph does not run here: the CPU engine answers")
-        self.assertNotIn("embed", engine.caps)
-        kind, line = engine.embed("g1", "Hello")
-        self.assertEqual(kind, "error")
-        self.assertTrue(line.startswith("ERROR g1 EMBED_UNSUPPORTED"), line)
-        self.assertIn("COLI_METAL=0", line)
-        # the session is whole after the refusal: a turn answers, and the same way twice
+        return engine
+
+    def test_the_metal_graph_embeds(self):
+        engine = self.graph()
+        self.assertEqual(engine.caps.get("embed"), str(HIDDEN))
+        kind, dim, raw, done = engine.embed("g1", "Hello")
+        self.assertEqual((kind, dim, len(raw)), ("embedding", HIDDEN, 4 * HIDDEN))
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in floats(raw))), 1.0, places=5)
+        self.assertEqual(done[7:9], ["5", "0"])
+        self.assertEqual(engine.vector("g2", "Hello"), raw)
+        self.assertNotEqual(engine.vector("g3", "World"), raw)
+        self.assertEqual(engine.vector("g4", "Hello"), raw)
+        self.assertNotEqual(engine.vector("g5", "Hello", pool=1), raw)
+        self.assertEqual(self.graph().vector("g1", "Hello"), raw)      # a second process
+
+    def assert_close(self, a, b, tolerance=2e-4):
+        """Two unit vectors within the tolerance test_qwen36_graph holds the exact graph
+        and the CPU engine to (its logits: 2e-4)."""
+        worst = max(abs(x - y) for x, y in zip(floats(a), floats(b)))
+        self.assertLess(worst, tolerance)
+        self.assertEqual(len(a), len(b))
+
+    def test_the_metal_graph_in_exact_mode_gives_the_cpu_engines_vector(self):
+        # exact mode sums as the CPU engine does (docs/qwen36-metal.md), in the arithmetic
+        # test_qwen36_graph's CPU reference runs with
+        cpu = self.engine(**graph_fixture.CPU)
+        graph = self.graph(QWEN36_METAL_EXACT="1")
+        for text, pool in (("Hello", 0), ("Hello", 1), ("H", 0), ("Hello World " * 3, 0)):
+            with self.subTest(text=text, pool=pool):
+                payload = text.replace(" ", "")
+                self.assert_close(graph.vector("g", payload, pool=pool), cpu.vector("c", payload, pool=pool))
+
+    def test_the_metal_graph_over_several_batches(self):
+        # an input longer than a prompt batch: every batch's rows are in the mean
+        text = "HelloWorld" * 5
+        whole = self.graph(QWEN36_METAL_EXACT="1").vector("g", text)
+        pieces = self.graph(QWEN36_METAL_EXACT="1", QWEN36_PROMPT_ROWS="16").vector("g", text)
+        self.assertEqual(pieces, whole)
+        self.assert_close(whole, self.engine(**graph_fixture.CPU).vector("c", text))
+
+    def test_the_metal_graph_keeps_a_conversation_right_after_an_embedding(self):
+        # the graph's copy of an earlier prompt counts on KV rows the embedding writes over:
+        # the turn after it must read the conversation again and answer the same
         prompt = graph_fixture.chat(("user", "Hello"))
+        engine = self.graph()
         reply = engine.chat("c1", prompt)
-        self.assertTrue(reply)
+        vector = engine.vector("e1", "World")
         self.assertEqual(engine.chat("c2", prompt), reply)
+        self.assertEqual(engine.vector("e2", "World"), vector)
+        self.assertEqual(engine.chat("c3", prompt), reply)
+        fresh = self.graph()
+        self.assertEqual(fresh.vector("e1", "World"), vector)
+        self.assertEqual(fresh.chat("c1", prompt), reply)
 
 
 if __name__ == "__main__":

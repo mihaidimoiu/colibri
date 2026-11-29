@@ -8560,7 +8560,8 @@ GENERATING_ENDPOINTS = ("/v1/chat/completions", "/v1/completions", "/v1/messages
 # as a chat completion (responses_to_chat), runs as one, and its reply is rewritten as a
 # response object (chat_to_response). Stateless: nothing is stored, so
 # `previous_response_id` is refused and the client sends the conversation in `input`, as
-# the SDKs do with `store: false`. One JSON answer; `stream: true` is refused by name.
+# the SDKs do with `store: false`. With `stream: true` the chat path's stream is rewritten
+# event by event (ResponsesStream).
 RESPONSES_UNSUPPORTED = ("previous_response_id", "conversation", "background", "prompt")
 RESPONSES_PASSED = ("temperature", "top_p", "cache_slot", "user", "parallel_tool_calls",
                     "enable_thinking", "seed")
@@ -8595,9 +8596,9 @@ def responses_to_chat(body):
         if body.get(key) not in (None, False):
             raise APIError(400, f"`{key}` is not supported: this server keeps no responses, "
                                 "send the conversation in `input`.", key, "unsupported_parameter")
-    if body.get("stream") not in (None, False):
-        raise APIError(400, "`stream: true` is not supported on /v1/responses yet; "
-                            "/v1/chat/completions streams.", "stream", "unsupported_parameter")
+    stream = body.get("stream")
+    if stream is not None and not isinstance(stream, bool):
+        raise APIError(400, "`stream` must be a boolean.", "stream")
     source = body.get("input")
     messages = []
     instructions = body.get("instructions")
@@ -8650,6 +8651,9 @@ def responses_to_chat(body):
     else:
         raise APIError(400, "`input` must be a string or a non-empty array of items.", "input")
     chat = {"model": body.get("model"), "messages": messages}
+    if stream:
+        chat["stream"] = True
+        chat["stream_options"] = {"include_usage": True}   # the last event carries the usage
     for key in RESPONSES_PASSED:
         if key in body:
             chat[key] = body[key]
@@ -8729,6 +8733,183 @@ def chat_to_response(reply, body):
     if "compaction" in reply:
         answer["compaction"] = reply["compaction"]
     return answer
+
+
+class ResponsesStream:
+    """The handler's output while a /v1/responses request streams: the chat path writes
+    its `data:` chunks here, and what goes to the client is the Responses event sequence.
+
+    response.created and response.in_progress at the first chunk; for each output item
+    (the reasoning, the message, each function call, in the order they start)
+    response.output_item.added, its deltas, its `done` events and
+    response.output_item.done; then response.completed, or response.incomplete for an
+    answer cut at the limit, with the whole response object, the same one the request
+    without `stream` returns. There is no `[DONE]` line. Anything that is not an event
+    stream (the response's headers, a JSON error before the stream starts, a keepalive
+    comment) passes through as written."""
+
+    def __init__(self, raw, body):
+        self.raw, self.body = raw, body
+        self.sequence = 0
+        self.stem = self.created = self.model = None
+        self.items = []            # the output items in the order they started
+        self.open = None           # the reasoning or message item whose deltas are arriving
+        self.calls = {}            # a tool call's index in the chat stream -> its item
+        self.finish = None
+        self.usage = None
+        self.compaction = None
+        self.ended = False
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+    def write(self, data):
+        if not data.startswith((b"data: ", b": ")):
+            return self.raw.write(data)
+        for block in data.decode("utf-8").split("\n\n"):
+            if block.startswith(":"):
+                self.raw.write((block + "\n\n").encode())
+            elif block == "data: [DONE]":
+                self._end()
+            elif block.startswith("data: "):
+                self._chunk(json.loads(block[6:]))
+        return len(data)
+
+    def _emit(self, kind, **fields):
+        payload = dict({"type": kind, "sequence_number": self.sequence}, **fields)
+        self.sequence += 1
+        self.raw.write(f"event: {kind}\ndata: "
+                       f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+
+    def _response(self, status):
+        """The response object as it stands: chat_to_response of what has streamed."""
+        message = {"role": "assistant", "content": None}
+        for item in self.items:
+            if item["type"] == "reasoning":
+                message["reasoning_content"] = item["text"]
+            elif item["type"] == "message":
+                message["content"] = item["text"]
+            else:
+                message.setdefault("tool_calls", []).append(
+                    {"id": item["call_id"], "type": "function",
+                     "function": {"name": item["name"], "arguments": item["text"]}})
+        reply = {"id": self.stem, "created": self.created, "model": self.model,
+                 "choices": [{"finish_reason": self.finish, "message": message}],
+                 "usage": self.usage or {}}
+        if self.compaction is not None:
+            reply["compaction"] = self.compaction
+        answer = chat_to_response(reply, self.body)
+        if status is not None:
+            answer["status"] = status
+        return answer
+
+    def _item(self, item):
+        """What an output item is in an event: its public fields as they stand."""
+        if item["type"] == "reasoning":
+            return {"type": "reasoning", "id": item["id"],
+                    "summary": [{"type": "summary_text", "text": item["text"]}] if item["done"] else []}
+        status = "completed" if item["done"] else "in_progress"
+        if item["type"] == "message":
+            content = ([{"type": "output_text", "text": item["text"], "annotations": []}]
+                       if item["done"] else [])
+            return {"type": "message", "id": item["id"], "status": status, "role": "assistant",
+                    "content": content}
+        return {"type": "function_call", "id": item["id"], "status": status,
+                "call_id": item["call_id"], "name": item["name"], "arguments": item["text"]}
+
+    def _start(self, kind, **extra):
+        self._close()
+        stem = str(self.stem).replace("chatcmpl-", "")
+        ident = {"reasoning": f"rs_{stem}", "message": f"msg_{stem}"}.get(kind) or \
+            f"fc_{stem}_{len(self.calls)}"
+        item = dict({"type": kind, "id": ident, "text": "", "done": False,
+                     "index": len(self.items)}, **extra)
+        self.items.append(item)
+        self._emit("response.output_item.added", output_index=item["index"], item=self._item(item))
+        where = {"item_id": ident, "output_index": item["index"]}
+        if kind == "reasoning":
+            self._emit("response.reasoning_summary_part.added", summary_index=0,
+                       part={"type": "summary_text", "text": ""}, **where)
+        elif kind == "message":
+            self._emit("response.content_part.added", content_index=0,
+                       part={"type": "output_text", "text": "", "annotations": []}, **where)
+        return item
+
+    def _finish_item(self, item):
+        if item["done"]:
+            return
+        item["done"] = True
+        where = {"item_id": item["id"], "output_index": item["index"]}
+        if item["type"] == "reasoning":
+            self._emit("response.reasoning_summary_text.done", summary_index=0, text=item["text"], **where)
+            self._emit("response.reasoning_summary_part.done", summary_index=0,
+                       part={"type": "summary_text", "text": item["text"]}, **where)
+        elif item["type"] == "message":
+            self._emit("response.output_text.done", content_index=0, text=item["text"], **where)
+            self._emit("response.content_part.done", content_index=0,
+                       part={"type": "output_text", "text": item["text"], "annotations": []}, **where)
+        else:
+            self._emit("response.function_call_arguments.done", arguments=item["text"], **where)
+        self._emit("response.output_item.done", output_index=item["index"], item=self._item(item))
+
+    def _close(self):
+        if self.open is not None:
+            self._finish_item(self.open)
+            self.open = None
+
+    def _delta(self, kind, text):
+        if self.open is None or self.open["type"] != kind:
+            self.open = self._start(kind)
+        item = self.open
+        item["text"] += text
+        where = {"item_id": item["id"], "output_index": item["index"]}
+        if kind == "reasoning":
+            self._emit("response.reasoning_summary_text.delta", summary_index=0, delta=text, **where)
+        else:
+            self._emit("response.output_text.delta", content_index=0, delta=text, **where)
+
+    def _chunk(self, chunk):
+        if self.stem is None:
+            self.stem, self.created, self.model = chunk.get("id"), chunk.get("created"), chunk.get("model")
+            for kind in ("response.created", "response.in_progress"):
+                self._emit(kind, response=self._response("in_progress"))
+        if chunk.get("usage"):
+            self.usage = chunk["usage"]
+        if "compaction" in chunk:
+            self.compaction = chunk["compaction"]
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if delta.get("reasoning_content"):
+                self._delta("reasoning", delta["reasoning_content"])
+            if delta.get("content"):
+                self._delta("message", delta["content"])
+            for call in delta.get("tool_calls") or []:
+                index = call.get("index", 0)
+                function = call.get("function") or {}
+                item = self.calls.get(index)
+                if item is None:
+                    item = self._start("function_call", call_id=call.get("id"),
+                                       name=function.get("name"))
+                    self.calls[index] = item
+                arguments = function.get("arguments")
+                if arguments:
+                    item["text"] += arguments
+                    self._emit("response.function_call_arguments.delta", item_id=item["id"],
+                               output_index=item["index"], delta=arguments)
+            if choice.get("finish_reason"):
+                self.finish = choice["finish_reason"]
+
+    def _end(self):
+        if self.ended or self.stem is None:
+            return
+        self.ended = True
+        self._close()
+        for item in self.items:
+            self._finish_item(item)
+        cut = self.finish == "length"
+        self._emit("response.incomplete" if cut else "response.completed",
+                   response=self._response(None))
+        self.raw.flush()
 IMAGE_OPTION_KEYS = ("default_width", "default_height", "default_steps", "min_side",
                      "max_side", "multiple")
 
@@ -10092,6 +10273,14 @@ class APIHandler(BaseHTTPRequestHandler):
     def create_response(self, body, request_id):
         """POST /v1/responses, stateless: one chat completion in the Responses shape."""
         chat = responses_to_chat(body)
+        if chat.get("stream"):
+            plain = self.wfile
+            self.wfile = ResponsesStream(plain, body)
+            try:
+                self.chat_completion(chat, request_id)
+            finally:
+                self.wfile = plain
+            return
         self._reshape_reply = lambda reply: chat_to_response(reply, body)
         try:
             self.chat_completion(chat, request_id)
@@ -10110,11 +10299,10 @@ class APIHandler(BaseHTTPRequestHandler):
             if family_embeds:
                 # the family's engine has the path and this one did not announce it
                 raise APIError(400, f"`{self.server.model_id}` returns no embeddings as it is "
-                                    "running: its engine did not announce them. A Metal build "
-                                    "of Qwen3.6 runs its graph, which keeps no hidden states "
-                                    "(start the server with COLI_METAL=0 for the CPU engine, "
-                                    "which does); an engine built before embeddings needs a "
-                                    "rebuild.",
+                                    "running: its engine did not announce them. An engine "
+                                    "built before embeddings needs a rebuild (`coli build`); "
+                                    "an older Metal build of Qwen3.6 answers them with "
+                                    "COLI_METAL=0.",
                                "model", "unsupported_endpoint")
             raise APIError(400, f"`{self.server.model_id}` returns no embeddings: its engine has "
                                 "no embedding path.", "model", "unsupported_endpoint")

@@ -395,7 +395,17 @@ object, through the chat path: the request is rewritten as a chat completion, ru
 one, and the reply is rewritten. It is stateless. Nothing is stored, so
 `previous_response_id`, `conversation`, `background` and `prompt` are a 400 that names
 the field, and a client sends the whole conversation in `input`, as the SDKs do with
-`store: false`. `stream: true` is a 400 for now; `/v1/chat/completions` streams.
+`store: false`.
+
+With `stream: true` the answer is the Responses event stream, each event named and
+numbered (`sequence_number`): `response.created` and `response.in_progress`; for each
+output item `response.output_item.added`, its deltas
+(`response.reasoning_summary_text.delta`, `response.output_text.delta`,
+`response.function_call_arguments.delta`), their `done` events and
+`response.output_item.done`; then `response.completed`, or `response.incomplete` for
+an answer cut at the limit, carrying the same response object the request without
+`stream` returns. There is no `[DONE]` line. An error before the first event is the
+usual JSON error.
 
 ```bash
 curl http://127.0.0.1:8000/v1/responses \
@@ -470,11 +480,12 @@ keeps embedding requests off a conversation's slot.
 Errors are 400 with the usual body: `input` for a malformed or empty input, an id
 outside the vocabulary (`input[<i>]` names the item) and an item longer than the
 context (`context_length_exceeded`); `unsupported_endpoint` on an engine without
-embeddings. Qwen3.6's Metal graph keeps no hidden states, so a Metal build of
-`qwen36` (what `coli setup` builds on a Mac with Apple silicon) answers
-`unsupported_endpoint` until the server is started with `COLI_METAL=0`, which runs
-the CPU engine; `coli setup --backend cpu` records that for the Metal build it
-keeps. An engine that ends under a request is answered by the one started in its
+embeddings. Qwen3.6's Metal graph (what `coli setup` builds on a Mac with Apple
+silicon) answers them too: an embedding's forward keeps every token's final state.
+Its vectors are the CPU engine's to about four decimal places in exact mode
+(`QWEN36_METAL_EXACT=1`) and a little further in the default fast mode, where the
+arithmetic is float; one input still gives the same bytes every time on one build and
+mode. Under the graph the turn after an embedding reads its conversation again. An engine that ends under a request is answered by the one started in its
 place, as for chat; a failure of the engine itself is a 500 `engine_error`, and a
 client that leaves cancels the input being read.
 

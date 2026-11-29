@@ -505,12 +505,16 @@ class Qwen36EndToEnd(Gateway):
         self.assertEqual(len(self.post("/v1/embeddings", {"input": "Hello"})[0]["data"]), 1)
 
     def test_under_the_metal_graph(self):
+        # the engine as it starts with nothing set: a Metal build runs its graph, which
+        # announces embeddings too and answers the route
         engine = self.start()
-        if engine.embed_dim:
-            self.skipTest("the Metal graph does not run here: the CPU engine answers")
-        status, error = self.post_error("/v1/embeddings", {"input": "Hello"})
-        self.assertEqual((status, error["code"]), (400, "unsupported_endpoint"))
-        self.assertIn("COLI_METAL=0", error["message"])
+        self.assertEqual(engine.embed_dim, self.hidden)
+        reply, _ = self.post("/v1/embeddings", {"input": ["Hello", "World"]})
+        again, _ = self.post("/v1/embeddings", {"input": ["Hello", "World"]})
+        self.assertEqual([item["embedding"] for item in reply["data"]],
+                         [item["embedding"] for item in again["data"]])
+        self.assertEqual(len(reply["data"][0]["embedding"]), self.hidden)
+        self.assertEqual(self.get("/v1/models")["data"][0]["embedding_dimensions"], self.hidden)
 
 
 if __name__ == "__main__":

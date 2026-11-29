@@ -8524,10 +8524,17 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
     if (m->graph) {
         /* a verify (q36_spec_step): every row's logits, the state after each of its first rows copied */
         int verify = nlogits == S && S > 1 && S <= Q36_SPEC_ROWS && m->snap_rows == S - 1;
-        if ((nlogits != 1 && !verify) || g_hidden_sink) {
+        if (nlogits != 1 && !verify) {
             fprintf(stderr, "[qwen36-metal] the Metal graph returns the last row, or every row of a verify\n");
             exit(1);
         }
+        /* An embedding (g_hidden_sink): the forward keeps every row's final residual
+         * (keep_all) and the final norm of each goes to the sink, as the CPU path below
+         * writes it. The MTP head is put aside for it: its rows are a conversation's.
+         * The copy of an earlier prompt's state is dropped, since this sequence writes
+         * over the KV rows that copy counts on. */
+        const int keep = g_hidden_sink != NULL && !verify, head = m->mtp;
+        if (keep) { m->graph->keep_all = 1; m->graph->snap_at = 0; m->graph->snap_len = 0; m->mtp = 0; }
         for (int s = 0; s < S; s++)
             if (ids[s] < 0 || ids[s] >= c->vocab) {
                 fprintf(stderr, "token id %d out of range 0..%d -- refusing\n", ids[s], c->vocab - 1);
@@ -8537,6 +8544,13 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
         m->graph->verify = verify ? S : 0;
         int ok = qg_forward(m, ids, S, pos_base, logit, lf);
         m->graph->verify = 0;
+        if (keep) {
+            m->graph->keep_all = 0; m->mtp = head;
+            ok = ok && m->graph->h_rows && m->graph->h_cap >= (size_t)S * D;
+            for (int s = 0; ok && s < S; s++)
+                rmsnorm_row(g_hidden_sink + (int64_t)s * D, m->graph->h_rows + (size_t)s * D, m->final_norm, D, c->eps);
+            if (m->graph->h_cap > (size_t)Q36_SPEC_ROWS * D) { free(m->graph->h_rows); m->graph->h_rows = NULL; m->graph->h_cap = 0; }
+        }
         if (!ok) { fprintf(stderr, "[qwen36-metal] forward failed\n"); exit(1); }
         if (lf) fclose(lf);
         kv_prefix_record(&m->kvp, ids, pos_base, S);
@@ -12100,7 +12114,7 @@ static void serve_loop(Model *m){
     /* Clef answers DECIDE too, and still chats: decide=1 without chat=0. Its
      * records come in the raw form (decide_record=raw, decide_serve.h). */
     /* embed=<hidden>: EMBED is answered, with vectors of that size (q36_embed_serve_one) */
-    g_q36_embed = !QWEN_GRAPH(m);
+    g_q36_embed = 1;   /* the CPU engine's hidden states, or the Metal graph's (keep_all) */
     { char embed[32] = ""; if(g_q36_embed) snprintf(embed, sizeof embed, " embed=%d", m->c.hidden);
       printf("CAPS vision=%d%s%s\n",m->vis_ready?1:0,g_clef?" decide=1 decide_record=raw":"",embed); }
     printf("STAT 0 0.00 0.0 %.2f\n",rss_gb());

@@ -55,8 +55,8 @@ asks for the record in its raw form, the caller's own values (docs/systemone.md,
 `embed=<dim>`: the engine takes `EMBED` (below) and answers with vectors of `<dim>`
 values, the size of the model's hidden state; the gateway then serves
 `POST /v1/embeddings` and never sends `EMBED` to an engine that did not say so.
-qwen36 says it everywhere but under its Metal graph, which returns the last row's
-logits and keeps no hidden states (`COLI_METAL=0` runs the CPU engine, which says it).
+qwen36 says it on the CPU engine, beside the Vulkan and CUDA chains and under its Metal
+graph, which keeps every row's final residual for an embedding's forward.
 
 An engine that cannot load its model says why on this channel, instead of
 `READY`, and exits:
@@ -143,7 +143,8 @@ EMBED <id> <slot> <bytes> <pool> <ids>\n<payload>\n
   position 0 of `<slot>` with one prefill and no decode. qwen36 parks a conversation
   that slot held and its next turn brings it back, as for any short request between
   two turns: one of `COLI_PARK_MIN` tokens (1024) or more, with one slot; a shorter
-  one, or one of several slots, is read again at its next turn. A `CANCEL` or `STOP`
+  one, one of several slots, or any under the Metal graph (whose state is on the GPU)
+  is read again at its next turn. A `CANCEL` or `STOP`
   for the id ends the read with `ERROR <id> CANCELLED` and no vector; with several
   slots the other conversations wait while an input is read. It answers with one `EMBEDDING` frame and
   `DONE`, or with `ERROR <id> EMBED_INVALID <reason>` for an input it refuses (no

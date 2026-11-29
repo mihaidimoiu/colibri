@@ -1,0 +1,225 @@
+--- 02-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/compare/qwen36-35b-mtp/tokenizer.json
+[enc] prompt tokens: 476 | generating 1024 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen36-mtp] the MTP head drafts (speculative decoding; QWEN36_MTP=0 turns it off)
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.6s | RSS after load: 5.69 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (1024 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+TTFT: 5.101 s (time to first token)
+[qwen36 mtp] run: 1.44 tokens/forward (712 forwards per 1023 tokens) | acceptance 84.1% (311/370 drafts) | gate off: T(1) 33.0 ms, rows 2:1.25, rho 0.20, acceptance by position 0.88 0.60 0.50 0.50 0.50
+[qwen36 mtp] run: 341 drafts below the confidence 0.60 left out, 1 steps without the head
+
+PEAK RSS: 6.79 GB
+Expert cache hit rate: 91.7% (hit=283145 miss=25701)
+Speed: 20.10 tok/s (51.0s for 1024 tokens)
+       54.95 real        15.70 user        39.96 sys
+          7288635392  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1626382  page reclaims
+                 951  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 756  voluntary context switches
+             1086082  involuntary context switches
+        227355596741  instructions retired
+        161054526192  cycles elapsed
+         12830910520  peak memory footprint
+exit=0
+--- 02-T.out sha256 f80c21bf3abb0cf27c8ffd3f2fa103915c995e6b1eed9f2fd1fb4988842ddd19
+--- 03-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/compare/qwen36-35b-mtp/tokenizer.json
+[enc] prompt tokens: 476 | generating 1024 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen36-mtp] the MTP head drafts (speculative decoding; QWEN36_MTP=0 turns it off)
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.7s | RSS after load: 5.69 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (1024 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+TTFT: 4.221 s (time to first token)
+[qwen36 mtp] run: 1.44 tokens/forward (712 forwards per 1023 tokens) | acceptance 84.1% (311/370 drafts) | gate off: T(1) 32.3 ms, rows 2:1.21, rho 0.20, acceptance by position 0.88 0.60 0.50 0.50 0.50
+[qwen36 mtp] run: 341 drafts below the confidence 0.60 left out, 1 steps without the head
+
+PEAK RSS: 8.65 GB
+Expert cache hit rate: 91.7% (hit=283145 miss=25701)
+Speed: 22.97 tok/s (44.6s for 1024 tokens)
+       48.72 real        15.60 user        32.56 sys
+          9284993024  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1614734  page reclaims
+                1133  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 732  voluntary context switches
+             1013479  involuntary context switches
+        212626403221  instructions retired
+        139614147895  cycles elapsed
+         12819064888  peak memory footprint
+exit=0
+--- 03-T.out sha256 f80c21bf3abb0cf27c8ffd3f2fa103915c995e6b1eed9f2fd1fb4988842ddd19
+--- 06-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/compare/qwen36-35b-mtp/tokenizer.json
+[enc] prompt tokens: 476 | generating 1024 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen36-mtp] the MTP head drafts (speculative decoding; QWEN36_MTP=0 turns it off)
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.8s | RSS after load: 5.69 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (1024 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+TTFT: 5.273 s (time to first token)
+[qwen36 mtp] run: 1.44 tokens/forward (712 forwards per 1023 tokens) | acceptance 84.1% (311/370 drafts) | gate off: T(1) 32.1 ms, rows 2:1.21, rho 0.20, acceptance by position 0.88 0.60 0.50 0.50 0.50
+[qwen36 mtp] run: 341 drafts below the confidence 0.60 left out, 1 steps without the head
+
+PEAK RSS: 7.45 GB
+Expert cache hit rate: 91.7% (hit=283145 miss=25701)
+Speed: 25.98 tok/s (39.4s for 1024 tokens)
+       43.59 real        15.68 user        28.39 sys
+          7995359232  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1437042  page reclaims
+                 465  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 596  voluntary context switches
+              987970  involuntary context switches
+        199531314592  instructions retired
+        125239098257  cycles elapsed
+         12820883536  peak memory footprint
+exit=0
+--- 06-T.out sha256 f80c21bf3abb0cf27c8ffd3f2fa103915c995e6b1eed9f2fd1fb4988842ddd19
+--- 07-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/compare/qwen36-35b-mtp/tokenizer.json
+[enc] prompt tokens: 476 | generating 1024 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen36-mtp] the MTP head drafts (speculative decoding; QWEN36_MTP=0 turns it off)
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=half (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.6s | RSS after load: 5.69 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (1024 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+TTFT: 4.245 s (time to first token)
+[qwen36 mtp] run: 1.44 tokens/forward (712 forwards per 1023 tokens) | acceptance 84.1% (311/370 drafts) | gate off: T(1) 33.3 ms, rows 2:1.29, rho 0.28, acceptance by position 0.88 0.60 0.50 0.50 0.50
+[qwen36 mtp] run: 341 drafts below the confidence 0.60 left out, 1 steps without the head
+
+PEAK RSS: 8.87 GB
+Expert cache hit rate: 91.7% (hit=283145 miss=25701)
+Speed: 22.17 tok/s (46.2s for 1024 tokens)
+       50.25 real        15.85 user        34.75 sys
+          9522200576  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1614558  page reclaims
+                1150  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 735  voluntary context switches
+             1007633  involuntary context switches
+        216422044321  instructions retired
+        146288576671  cycles elapsed
+         12817672272  peak memory footprint
+exit=0
+--- 07-T.out sha256 f80c21bf3abb0cf27c8ffd3f2fa103915c995e6b1eed9f2fd1fb4988842ddd19
+--- exact-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248044 pieces (max id 248069) from $HOME/colibri-models/compare/qwen36-35b-mtp/tokenizer.json
+[enc] prompt tokens: 476 | generating 128 new tokens
+[meta] loaded: q_heads=16 kv_heads=2 head_dim=256 q_head_dim=512 k_head_dim=256 v_head_dim=256 o_in=4096 rotary_dim=64 n_experts=256 topk=8 inter=512 shared_inter=512 n_group=1 topk_group=1 attn_output_gate=1 n_active=10
+[meta] DeltaNet: vheads=32 kheads=16 kdim=128 vdim=128 convk=4 conv_dim=8192
+[qwen36] embedding: rows read in place from the checkpoint, COLI_EMBED_MMAP=0 builds the f32 table
+[dense-i8] 291 matrices quantized during load, 7.2 GB f32 freed
+[qwen36-mtp] the MTP head drafts (speculative decoding; QWEN36_MTP=0 turns it off)
+[qwen-cache] global_bytes=8589017088 slots=4854 slot_bytes=1769472 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=copied kv=float (0 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36] group-scaled experts: gs=64
+resident weights loaded in 3.7s | RSS after load: 5.72 GB
+[qwen36] expert format on disk: int4 packed (tier fmt=4)
+Generated (128 new tokens):
+Text : [qwen36] int4 packed weights detected — kept int4, repacked planar for expert_ffn.h
+
+TTFT: 7.090 s (time to first token)
+[qwen36 mtp] run: 1.31 tokens/forward (97 forwards per 127 tokens) | acceptance 88.2% (30/34 drafts) | gate off: T(1) 44.6 ms, rows 2:1.58, rho 0.22, acceptance by position 0.83 0.60 0.50 0.50 0.50
+[qwen36 mtp] run: 62 drafts below the confidence 0.60 left out, 0 steps without the head
+
+PEAK RSS: 6.32 GB
+Expert cache hit rate: 79.5% (hit=35373 miss=9101)
+Speed: 7.75 tok/s (16.5s for 128 tokens)
+       20.60 real         8.53 user        12.04 sys
+          6787416064  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1235852  page reclaims
+                  20  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 443  voluntary context switches
+              288507  involuntary context switches
+        116943441265  instructions retired
+         61124744295  cycles elapsed
+         12892153984  peak memory footprint
+exit=0
+--- exact-T.out sha256 9470cb7ab8c06a43a6e9f8f991d03615166f014a47fe5c3c3420137283276cae
