@@ -5156,6 +5156,10 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
             if (sysctlbyname("hw.memsize", &ram, &len, NULL, 0) || !ram) ram = (uint64_t)8 << 30;
             m->global_cache_budget = (size_t)(ram / (ram >= ((uint64_t)32 << 30) ? 4 : 16));
         }
+        {   /* an expert read into a slot does not stay in the file cache too (st.h) */
+            const char *nc = getenv("QWEN36_EXPERT_NOCACHE");
+            g_st_drop_direct = nc && atoi(nc) != 0;
+        }
         qwen_expert_file_open(m, snap);
         qwen36_graph_mtp_load(m);
         if (!qwen_global_cache_init(m) || !qg_create(m)) exit(1);

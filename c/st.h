@@ -1308,10 +1308,22 @@ static int64_t st_read_scale_f32(shards *S, const char *name, float *out, int64_
  *     so identifying the format and validating it are the same act;
  *   - olmoe.c compares against a config-derived want_w and refuses by name.
  * A new caller with none of those wants st_read_raw_cap below. */
+/* macOS has no way to drop a range from the file cache (compat.h: DONTNEED is a no-op
+ * there), so a read asked to drop its pages left them: an expert copied into a cache slot
+ * stayed in memory a second time until the system took the pages back. With this set
+ * (QWEN36_EXPERT_NOCACHE=1) such a read goes through the shard's F_NOCACHE twin, which
+ * does not add its pages to the file cache. Only on macOS: F_NOCACHE takes any offset
+ * and buffer, O_DIRECT does not. */
+static int g_st_drop_direct;
+
 static void st_read_raw(shards *S, const char *name, void *out, int drop) {
     st_tensor *t = st_find(S, name);
     if (!t) st_die_missing(S, name);   /* #1317: la riga nuda esisteva gia' spiegata */
-    st_pread_full(t->fd, out, t->nbytes, t->off, "pread raw");
+    int fd = t->fd;
+#ifdef __APPLE__
+    if (drop && g_st_drop_direct) { int d = st_direct_fd(S, t->fd); if (d >= 0) fd = d; }
+#endif
+    st_pread_full(fd, out, t->nbytes, t->off, "pread raw");
     if (drop) posix_fadvise(t->fd, t->off, t->nbytes, POSIX_FADV_DONTNEED);
 }
 
