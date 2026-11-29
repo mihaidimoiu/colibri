@@ -791,6 +791,41 @@ class MetalBackendChoice(unittest.TestCase):
                     self.assertRaisesRegex(setup_flow.SetupError, "Apple silicon"):
                 self.choose(requested="metal", platform=platform, machine=machine)
 
+    def test_another_gpu_backend_by_name_is_not_answered_with_metal(self):
+        # --backend vulkan on a Mac built Qwen3.6 with Metal; the other engines stopped
+        with self.assertRaisesRegex(setup_flow.SetupError, "--backend vulkan"):
+            self.choose(requested="vulkan")
+        with self.assertRaisesRegex(setup_flow.SetupError, "--backend vulkan"):
+            self.choose("glm", requested="vulkan")
+        try:
+            decision = self.choose(requested="cuda")
+        except setup_flow.SetupError:
+            return
+        self.assertNotEqual(decision["backend"], "metal")
+
+    def test_a_release_metal_engine_needs_no_compiler(self):
+        no_compiler = dict(TC_MAC, can_build=False, can_build_metal=False)
+        self.assertEqual(self.choose("glm", "metal", tc=no_compiler)["backend"], "metal")
+        with self.assertRaisesRegex(setup_flow.SetupError, "nothing here can build"):
+            self.choose("glm53", "metal", tc=no_compiler)      # not in the release's Metal list
+        self.assertEqual(self.choose(tc=no_compiler)["backend"], "cpu")   # qwen36: the release's is CPU
+
+    def test_a_cpu_run_on_a_metal_build_turns_the_graph_off(self):
+        # Qwen3.6's Metal build runs its graph with nothing set: a run recorded as CPU
+        # on that binary (--backend cpu after a Metal setup) says COLI_METAL=0
+        with tempfile.TemporaryDirectory() as folder:
+            metal, plain = os.path.join(folder, "metal"), os.path.join(folder, "plain")
+            with open(metal, "wb") as f:
+                f.write(b"\0/System/Library/Frameworks/Metal.framework/Versions/A/Metal\0")
+            with open(plain, "wb") as f:
+                f.write(b"\0/usr/lib/libSystem.B.dylib\0")
+            hw, qwen = mac_report(), family_by_id("qwen36")
+            self.assertEqual(setup_flow.run_environment("cpu", metal, qwen, hw), {"COLI_METAL": "0"})
+            self.assertEqual(setup_flow.run_environment("cpu", plain, qwen, hw), {})
+            self.assertEqual(setup_flow.run_environment("metal", metal, qwen, hw), {})
+            # the engines that use Metal only when asked need nothing to stay on the CPU
+            self.assertEqual(setup_flow.run_environment("cpu", metal, family_by_id("glm"), hw), {})
+
     def test_cpu_by_name_and_after_a_failed_build(self):
         self.assertEqual(self.choose(requested="cpu")["backend"], "cpu")
         failed = self.choose(exclude=("metal",))

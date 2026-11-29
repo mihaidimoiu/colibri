@@ -529,6 +529,16 @@ METAL_RUN_ENV = {"glm": {"COLI_METAL": "1"}, "glm53": {"COLI_METAL": "1"},
                  "inkling": {"COLI_METAL": "1", "INK2_METAL": "1"},
                  "kimi": {"K3_METAL": "1"}}
 
+#: The engines whose Metal build uses the GPU with nothing set, and what turns that off.
+#: A CPU run on such a binary sets it (run_environment): the engine a `--backend cpu`
+#: setup keeps can be the Metal build of an earlier one, and without this the run
+#: recorded as CPU was the graph, with no images, prompt logprobs or embeddings.
+METAL_OFF_ENV = {"qwen36": {"COLI_METAL": "0"}}
+
+#: The engines the release's macos-arm64 archive builds with Metal (release.yml, the
+#: matrix's `metal`: colibri inkling kimi_k3).
+RELEASE_METAL = frozenset({"glm", "inkling", "kimi"})
+
 #: How a backend is named in a sentence: "the CUDA build", "using the CPU".
 BACKEND_NAME = {"cuda": "CUDA", "vulkan": "Vulkan", "metal": "Metal", "cpu": "CPU"}
 USING = {"cuda": "CUDA", "vulkan": "Vulkan", "metal": "Metal", "cpu": "the CPU"}
@@ -622,10 +632,13 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
     if requested == "metal" and family.id not in METAL_ENGINES:
         raise SetupError(f"--backend metal: {family.display_name} has no Metal path; "
                          "run with --backend auto to use the CPU")
-    if apple and family.id in METAL_ENGINES and "metal" not in exclude:
+    # Only when Metal can be the answer: --backend vulkan or cuda on a Mac stops below
+    # with its own reason, as on any machine without that device.
+    if (apple and requested in ("auto", "metal") and family.id in METAL_ENGINES
+            and "metal" not in exclude):
         chip = (hw.get("cpu") or {}).get("name") or "Apple silicon"
         if requested == "metal" or family.id in METAL_MEASURED:
-            if tc.get("can_build_metal") or prebuilt_runs(family, "metal"):
+            if tc.get("can_build_metal") or prebuilt_metal(family, tc):
                 reason = f"{chip}, the Apple GPU through Metal"
                 if family.id == "qwen36":
                     reason += ("; its Metal graph takes no images and returns no prompt "
@@ -845,6 +858,16 @@ def prebuilt_vulkan(family, tc):
     if os.path.isfile(engine_path(HERE, family)):
         return prebuilt_runs(family, "vulkan")
     return not tc.get("can_build") and release_asset_suffix() in RELEASE_VULKAN
+
+
+def prebuilt_metal(family, tc):
+    """A Metal engine with nothing to build, as prebuilt_vulkan: the one here when
+    there is one, else, where nothing here can build one, the macOS release's
+    (RELEASE_METAL) that resolve_engine downloads."""
+    if os.path.isfile(engine_path(HERE, family)):
+        return prebuilt_runs(family, "metal")
+    return (not tc.get("can_build") and release_asset_suffix() == "macos-arm64.tar.gz"
+            and family.id in RELEASE_METAL)
 
 
 def release_cuda(family, tc):
@@ -1358,6 +1381,9 @@ def run_environment(backend, engine, family, hw):
                 env["OMP_NUM_THREADS"] = str(cores)
     elif backend == "metal":
         env.update(METAL_RUN_ENV.get(family.id, {}))
+    elif (backend == "cpu" and family.id in METAL_OFF_ENV and os.path.isfile(engine)
+          and "metal" in binary_backends(engine)):
+        env.update(METAL_OFF_ENV[family.id])
     return env
 
 

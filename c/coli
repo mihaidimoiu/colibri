@@ -893,6 +893,19 @@ def engine_for_gpu_check(a):
     try: return engine_for(model)
     except (FamilyConfigError, UnknownFamilyError, OSError): return None
 
+def metal_run(a, e):
+    """Does this run use the Apple GPU? COLI_METAL (K3_METAL for Kimi K3) asks for it;
+    Qwen3.6's Metal build needs no asking and runs its graph unless COLI_METAL=0
+    (setup_flow.METAL_OFF_ENV), which the [PLAN] line called a CPU run."""
+    asked=lambda key: str(e.get(key,"")).strip() not in ("","0")
+    if asked("COLI_METAL") or asked("K3_METAL"): return True
+    try:
+        from setup_flow import binary_backends, METAL_OFF_ENV
+        return (resolve_model(a.model).descriptor.id in METAL_OFF_ENV
+                and str(e.get("COLI_METAL","")).strip()!="0"
+                and "metal" in binary_backends(engine_for(a.model)))
+    except Exception: return False
+
 def cuda_binary(engine=None):
     """Was `engine` (default: the GLM binary) built with the GPU backend?
     Callers that know the family pass its engine: checking colibri.exe for a
@@ -1202,7 +1215,7 @@ def env_for(a):
             gpu=f" · VRAM {format_bytes(vt['budget_bytes'])}"
         elif str(e.get("COLI_VULKAN","")).strip() not in ("","0") and plan.get("vulkan"):
             gpu=f" · Vulkan {plan['vulkan'].get('name') or 'device'}"
-        elif str(e.get("COLI_METAL","")).strip() not in ("","0"):
+        elif metal_run(a,e):
             gpu=" · Metal (unified memory)"
         else:
             gpu=" · CPU"
@@ -1502,8 +1515,17 @@ def cmd_build(a):
     args=[gnu_make() or "make","-C",HERE,target]
     # As the setup builds it (choose_backend): Metal on a Mac with Apple silicon for the
     # engines measured faster there. METAL=0 in the environment keeps the CPU build.
+    # The backend the setup recorded for this engine decides when there is one: --backend
+    # metal for an engine outside METAL_MEASURED was relinked as a CPU engine here, and a
+    # CPU setup of Qwen3.6 as a Metal one.
+    try:
+        from setup_flow import load_config
+        cfg=load_config() or {}
+    except Exception: cfg={}
+    recorded=cfg.get("backend") if cfg.get("family")==family.id else None
+    metal=recorded=="metal" if recorded else family.id in METAL_MEASURED
     if (host_os()=="darwin" and host_machine() in ("arm64","aarch64")
-            and family.id in METAL_MEASURED and os.environ.get("METAL")!="0"):
+            and metal and os.environ.get("METAL")!="0"):
         args.append("METAL=1")
     sys.exit(subprocess.call(args))
 
