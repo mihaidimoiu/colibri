@@ -34,6 +34,7 @@ typedef struct {
 } q36_state_args;
 typedef struct { uint32_t rows, H, E, K, G, T, shared_gate; } q36_router_args;
 typedef struct { uint32_t H, I, K, rows, first, n; uint64_t scales; } q36_expert_args;
+typedef struct { uint32_t H, I, K, rows, base, E; uint64_t scales; } q36_expert_tab_args;
 typedef struct { uint32_t rows, in, out, type, row_bytes; float scale; uint32_t lpr; } q36_gq_args;
 typedef struct {
     uint32_t H, I, K, rows, first, n;
@@ -64,7 +65,7 @@ enum {
     K_GQ_DEQUANT, K_DOT_GQ_EXACT, K_DOT_GQ_VEC, K_DOT_GQ_MM, K_DOT_F32, K_EXPERT_GATE_UP_GQ, K_EXPERT_DOWN_GQ,
     K_EXPERT_GATE_UP_GQ_VEC, K_EXPERT_DOWN_GQ_VEC, K_EXPERT_GATE_UP_GQ_MM, K_EXPERT_DOWN_GQ_MM, K_DOT_GQ_ROW32,
     K_EXPERT_GATE_UP_GQ_VEC32, K_EXPERT_DOWN_GQ_VEC16, K_EXPERT_DOWN_GQ_VEC32, K_EXPERT_GATE_UP_GQ_MM4,
-    K_EXPERT_DOWN_GQ_MM4, K_COUNT
+    K_EXPERT_DOWN_GQ_MM4, K_EXPERT_GATE_UP_TAB, K_EXPERT_DOWN_TAB, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -92,6 +93,7 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_expert_down_gq", "q36_expert_gate_up_gq_vec", "q36_expert_down_gq_vec", "q36_expert_gate_up_gq_mm",
     "q36_expert_down_gq_mm", "q36_dot_gq_row32", "q36_expert_gate_up_gq_vec32", "q36_expert_down_gq_vec16",
     "q36_expert_down_gq_vec32", "q36_expert_gate_up_gq_mm4", "q36_expert_down_gq_mm4",
+    "q36_expert_gate_up_tab", "q36_expert_down_tab",
 };
 
 static id<MTLDevice> g_device;
@@ -1454,6 +1456,107 @@ int q36_expert_sum(q36_tensor *out, q36_tensor *y, q36_tensor *weights, q36_tens
         q36_threads(e, cells);
     }
     return 1;
+}
+
+/* ---- the slots by address (a decode step submitted ahead) ------------------ */
+
+/* The kernels above are handed their eight slots when the batch is encoded, after the
+ * CPU has read the router's choices. q36_expert_*_tab find a slot themselves, in a table
+ * of GPU addresses (Metal 3), so a layer's experts can be encoded before its router has
+ * run. A slot must come from the pool's heaps (q36_tensor_new_pooled): the heaps are
+ * what is kept resident for the kernels, in a residency set on the queue (macOS 15),
+ * since nothing binds a slot's buffer. */
+static id g_slot_residency;                     /* MTLResidencySet */
+static NSUInteger g_slot_heaps;                 /* the pool's heaps it holds */
+
+int q36_slot_table_supported(void) {
+    if (!g_device || g_pool_on == 0) return 0;
+    if (@available(macOS 15.0, *)) return [g_device supportsFamily:MTLGPUFamilyMetal3];
+    return 0;
+}
+
+/* entry `key` of a table of 8-byte entries and of its presence bytes: the slot's address, or cleared */
+int q36_slot_table_set(q36_tensor *table, q36_tensor *present, size_t key, q36_tensor *slot) {
+    if (!table || !present || (key + 1) * 8 > table->bytes || key >= present->bytes) return 0;
+    uint64_t *t = (uint64_t *)q36_tensor_data(table);
+    uint8_t *p = (uint8_t *)q36_tensor_data(present);
+    if (!slot) { t[key] = 0; p[key] = 0; return 1; }
+    if (@available(macOS 13.0, *)) {
+        if (!slot->buffer.heap) return 0;       /* a buffer of its own: nothing keeps it resident for the kernels */
+        t[key] = slot->buffer.gpuAddress + slot->offset;
+        p[key] = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* After the table is filled: every heap of the pool resident for the queue's batches. */
+int q36_slot_table_commit(void) {
+    if (@available(macOS 15.0, *)) {
+        @autoreleasepool {
+            pthread_mutex_lock(&g_pool_lock);
+            NSUInteger n = g_pool.count;
+            int ok = 1;
+            if (!g_slot_residency) {
+                NSError *error = nil;
+                MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+                d.label = @"qwen36 expert slots";
+                d.initialCapacity = n;
+                g_slot_residency = [g_device newResidencySetWithDescriptor:d error:&error];
+                if (g_slot_residency) [g_queue addResidencySet:g_slot_residency];
+                else ok = 0;
+                g_slot_heaps = 0;
+            }
+            if (ok && n > g_slot_heaps) {
+                id<MTLResidencySet> set = g_slot_residency;
+                for (NSUInteger i = g_slot_heaps; i < n; i++) [set addAllocation:g_pool[i]];
+                [set commit];
+                [set requestResidency];
+                g_slot_heaps = n;
+            }
+            pthread_mutex_unlock(&g_pool_lock);
+            return ok;
+        }
+    }
+    return 0;
+}
+
+static int q36_experts_tab(int kernel, q36_tensor *out, uint64_t out_bytes, q36_tensor *in, uint64_t in_bytes,
+                           q36_tensor *ids, q36_tensor *table, q36_tensor *present, q36_tensor *status,
+                           int base, int experts, int rows, int hidden, int inter, int topk, size_t scales, int width) {
+    uint64_t choices = (uint64_t)rows * topk;
+    if (rows < 1 || topk < 1 || topk > 8 || hidden < 64 || inter < 64 || hidden % 64 || inter % 64 || scales % 4 ||
+        base < 0 || experts < 1 || !g_slot_residency || !q36_fits(out, out_bytes) || !q36_fits(in, in_bytes) ||
+        !q36_fits(ids, choices * 4) || !q36_fits(table, ((uint64_t)base + experts) * 8) ||
+        !q36_fits(present, (uint64_t)base + experts) || !q36_fits(status, 4)) return 0;
+    @autoreleasepool {
+        q36_expert_tab_args a = {(uint32_t)hidden, (uint32_t)inter, (uint32_t)topk, (uint32_t)rows,
+                                 (uint32_t)base, (uint32_t)experts, (uint64_t)scales};
+        id<MTLComputeCommandEncoder> e = q36_encoder(kernel);
+        q36_bind(e, in, 0); q36_bind(e, ids, 1); q36_bind(e, out, 2);
+        [e setBytes:&a length:sizeof(a) atIndex:3];
+        q36_bind(e, table, 4); q36_bind(e, present, 5); q36_bind(e, status, 6);
+        NSUInteger most = g_pipe[kernel].maxTotalThreadsPerThreadgroup;
+        [e dispatchThreads:MTLSizeMake((NSUInteger)width, (NSUInteger)choices, 1)
+            threadsPerThreadgroup:MTLSizeMake(most < 64 ? most : 64, 1, 1)];
+    }
+    return 1;
+}
+
+int q36_expert_gate_up_tab(q36_tensor *h, q36_tensor *x, q36_tensor *ids, q36_tensor *table, q36_tensor *present,
+                           q36_tensor *status, int base, int experts, int rows, int hidden, int inter, int topk,
+                           size_t scales) {
+    uint64_t choices = (uint64_t)rows * topk;
+    return q36_experts_tab(K_EXPERT_GATE_UP_TAB, h, choices * inter * F4, x, (uint64_t)rows * hidden * F4, ids, table,
+                           present, status, base, experts, rows, hidden, inter, topk, scales, inter);
+}
+
+int q36_expert_down_tab(q36_tensor *y, q36_tensor *h, q36_tensor *ids, q36_tensor *table, q36_tensor *present,
+                        q36_tensor *status, int base, int experts, int rows, int hidden, int inter, int topk,
+                        size_t scales) {
+    uint64_t choices = (uint64_t)rows * topk;
+    return q36_experts_tab(K_EXPERT_DOWN_TAB, y, choices * hidden * F4, h, choices * inter * F4, ids, table,
+                           present, status, base, experts, rows, hidden, inter, topk, scales, hidden);
 }
 
 /* ---- GGUF matrices --------------------------------------------------------- */

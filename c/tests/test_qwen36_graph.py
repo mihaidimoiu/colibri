@@ -792,6 +792,51 @@ class Qwen36GraphTest(GraphRuns):
         self.assert_ran(f, True)
         self.assert_close(x, f, 3e-4, "fast and exact graph, decode")
 
+    def test_a_decode_step_in_one_batch(self):
+        """QWEN36_DECODE_AHEAD=1 with every expert in the cache: a decode step is encoded whole,
+        its experts found by the kernels in a table of slot addresses, and waited for once. The
+        logits are the same bits as a step that waits at every layer, in both modes; with a
+        cache that does not hold every expert it says so and decodes as before."""
+        self.graph()
+        ahead = {"QWEN36_DECODE_AHEAD": "1"}
+        for mode in (EXACT, {}):
+            with self.subTest(mode=mode):
+                base = self.run_engine(PROMPT, 12, mode)
+                one = self.run_engine(PROMPT, 12, mode, ahead)
+                self.assert_ran(one, True)
+                if "QWEN36_DECODE_AHEAD: off, it needs Metal 3" in one["stderr"]:
+                    self.skipTest("no table of slot addresses on this system")
+                self.assertIn("QWEN36_DECODE_AHEAD: every expert in memory", one["stderr"])
+                self.assertNotIn("QWEN36_DECODE_AHEAD", base["stderr"])
+                for key in ("logits", "stdout"):
+                    self.assertEqual(one[key], base[key], key)
+                # the experts it read at the start are the cache's: none evicted, every choice a hit
+                self.assertRegex(one["stderr"], r"Expert cache hit rate: .*hit=\d+")
+        small = self.run_engine(PROMPT, 12, SMALL_CACHE, ahead)
+        self.assertIn("QWEN36_DECODE_AHEAD: off, the expert cache does not hold every expert", small["stderr"])
+        self.assertIn("QWEN_EXPERT_CACHE_BYTES=", small["stderr"])
+        self.assertEqual(small["logits"], self.run_engine(PROMPT, 12, SMALL_CACHE)["logits"])
+        for env, word in (({"COLI_TIMERS": "1"}, "COLI_TIMERS"), ({"QWEN36_FAST_EXPERTS": "2"}, "QWEN36_FAST_EXPERTS")):
+            run = self.run_engine(PROMPT, 4, ahead, env)
+            self.assertIn("QWEN36_DECODE_AHEAD: off", run["stderr"])
+            self.assertIn(word, run["stderr"])
+
+    def test_a_decode_step_in_one_batch_in_a_session(self):
+        """Turns of a serve session with QWEN36_DECODE_AHEAD=1 answer as without it."""
+        self.graph()
+        # without DUMP_LAYERS, which a chained step does not write
+        plain = Serve(self, {"DUMP_LAYERS": None})
+        one = Serve(self, {"DUMP_LAYERS": None, "QWEN36_DECODE_AHEAD": "1"})
+        try:
+            turns = (chat(("user", "Hello")), chat(("user", "Hello"), ("assistant", "Hi"), ("user", "World")),
+                     chat(("user", "Hello")))
+            for n, turn in enumerate(turns):
+                self.assertEqual(one.ask(f"t{n}", turn, 8)[1], plain.ask(f"t{n}", turn, 8)[1])
+            self.assertIn("QWEN36_DECODE_AHEAD: every expert in memory", one.log())
+        finally:
+            plain.close()
+            one.close()
+
     def test_fast_experts(self):
         """QWEN36_FAST_EXPERTS=J, a whole number from 1 to top-k - 1 (top-k is 4 here): fast-mode
         decode only, with a line, the same output in every run; other values and exact
@@ -1562,6 +1607,8 @@ class Serve:
                "SERVE": "1", "SERVE_BATCH": "1", "DUMP_LAYERS": self.dump}
         for e in envs:
             env.update(e)
+        env = {key: value for key, value in env.items() if value is not None}   # None takes a variable out
+        self.dumps = "DUMP_LAYERS" in env
         self.err = tempfile.TemporaryFile()
         self.emap = b""     # the last expert map (EMAP rows cols hex), sent after READY and every turn
         self.p = subprocess.Popen([ENGINE, "8", "4"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1596,7 +1643,7 @@ class Serve:
                 raise AssertionError(line.decode(errors="replace"))
             elif parts and parts[0] == b"DONE":
                 break
-        return floats_of(self.dump), text
+        return (floats_of(self.dump) if self.dumps else None), text
 
     def ask_ended(self, rid, prompt, max_tokens, control):
         """SUBMIT with its STOP or CANCEL in the same write; the frame that ended the request."""

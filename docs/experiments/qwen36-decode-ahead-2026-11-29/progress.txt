@@ -1,0 +1,25 @@
+00-warmup 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 swap_mb=10247.00->10183.00 Speed: 20.05 tok/s (51.1s for 1024 tokens) | TTFT: 3.639 s (time to first token) | footprint=18745244144 | resident weights loaded in 3.6s | exit=0
+[wait-stats] 1023 plain decode steps: 45.99 ms a step | GPU busy 18.97 | CPU blocked on the GPU 43.06 in 42.0 waits | CPU not blocked 2.93 | GPU idle 27.01 | kernel 17.75 | 83.3 batches a step
+01-B 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 swap_mb=10175.00->10079.00 Speed: 18.62 tok/s (55.0s for 1024 tokens) | TTFT: 2.784 s (time to first token) | footprint=18745719184 | resident weights loaded in 3.4s | exit=0
+[wait-stats] 1023 plain decode steps: 50.65 ms a step | GPU busy 18.93 | CPU blocked on the GPU 47.59 in 42.0 waits | CPU not blocked 3.06 | GPU idle 31.72 | kernel 22.38 | 83.3 batches a step
+02-T 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 swap_mb=10055.00->11678.56 Speed: 43.40 tok/s (23.6s for 1024 tokens) | TTFT: 2.184 s (time to first token) | footprint=22432039688 | resident weights loaded in 11.2s | exit=0
+[wait-stats] 1023 plain decode steps: 20.55 ms a step | GPU busy 19.29 | CPU blocked on the GPU 20.02 in 2.0 waits | CPU not blocked 0.52 | GPU idle 1.25 | kernel 0.32 | 2.0 batches a step
+03-T 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 swap_mb=11447.94->11684.50 Speed: 43.61 tok/s (23.5s for 1024 tokens) | TTFT: 2.225 s (time to first token) | footprint=22428484240 | resident weights loaded in 10.8s | exit=0
+[wait-stats] 1023 plain decode steps: 20.40 ms a step | GPU busy 19.20 | CPU blocked on the GPU 19.88 in 2.0 waits | CPU not blocked 0.52 | GPU idle 1.20 | kernel 0.26 | 2.0 batches a step
+04-B 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 swap_mb=11452.50->11172.50 Speed: 28.43 tok/s (36.0s for 1024 tokens) | TTFT: 2.449 s (time to first token) | footprint=18744326592 | resident weights loaded in 3.4s | exit=0
+[wait-stats] 1023 plain decode steps: 32.44 ms a step | GPU busy 18.94 | CPU blocked on the GPU 29.68 in 42.0 waits | CPU not blocked 2.76 | GPU idle 13.51 | kernel 4.12 | 83.3 batches a step
+05-B 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 swap_mb=10980.44->10900.44 Speed: 27.85 tok/s (36.8s for 1024 tokens) | TTFT: 2.663 s (time to first token) | footprint=18744195520 | resident weights loaded in 3.2s | exit=0
+[wait-stats] 1023 plain decode steps: 32.96 ms a step | GPU busy 18.95 | CPU blocked on the GPU 30.40 in 42.0 waits | CPU not blocked 2.56 | GPU idle 14.01 | kernel 4.58 | 83.3 batches a step
+06-T 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 swap_mb=10876.44->11313.19 Speed: 42.86 tok/s (23.9s for 1024 tokens) | TTFT: 2.106 s (time to first token) | footprint=22424388408 | resident weights loaded in 13.2s | exit=0
+[wait-stats] 1023 plain decode steps: 20.93 ms a step | GPU busy 19.73 | CPU blocked on the GPU 20.45 in 2.0 waits | CPU not blocked 0.48 | GPU idle 1.20 | kernel 0.27 | 2.0 batches a step
+07-T 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 swap_mb=10623.62->11677.56 Speed: 43.29 tok/s (23.7s for 1024 tokens) | TTFT: 2.082 s (time to first token) | footprint=22434759480 | resident weights loaded in 11.7s | exit=0
+[wait-stats] 1023 plain decode steps: 20.72 ms a step | GPU busy 19.54 | CPU blocked on the GPU 20.24 in 2.0 waits | CPU not blocked 0.48 | GPU idle 1.18 | kernel 0.26 | 2.0 batches a step
+08-B 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 swap_mb=10661.56->10226.88 Speed: 25.62 tok/s (40.0s for 1024 tokens) | TTFT: 3.929 s (time to first token) | footprint=18735593824 | resident weights loaded in 3.5s | exit=0
+[wait-stats] 1023 plain decode steps: 34.83 ms a step | GPU busy 18.94 | CPU blocked on the GPU 31.70 in 42.0 waits | CPU not blocked 3.14 | GPU idle 15.90 | kernel 6.36 | 83.3 batches a step
+dump-B 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=10194.88->10186.88 Speed: 16.14 tok/s (15.9s for 256 tokens) | TTFT: 2.670 s (time to first token) | footprint=17650005552 | resident weights loaded in 3.5s | exit=0
+[wait-stats] 255 plain decode steps: 51.17 ms a step | GPU busy 18.91 | CPU blocked on the GPU 47.17 in 42.0 waits | CPU not blocked 4.00 | GPU idle 32.25 | kernel 22.25 | 85.0 batches a step
+dump-B logits sha256 2d88a282c1fbf18807a61cdc9793b09ee8cc0a93133edfe46d9f459f504c522b bytes 254279680
+dump-T 9cbd43f4b136dba7fd5c4d7c5466d9d35fc9e2922bdb07ef69fbcaeccac7528b swap_mb=10170.88->11893.88 Speed: 33.83 tok/s (7.6s for 256 tokens) | TTFT: 2.179 s (time to first token) | footprint=22405284664 | resident weights loaded in 11.1s | exit=0
+[wait-stats] 255 plain decode steps: 20.60 ms a step | GPU busy 19.21 | CPU blocked on the GPU 19.96 in 2.0 waits | CPU not blocked 0.64 | GPU idle 1.39 | kernel 0.32 | 2.0 batches a step
+dump-T logits sha256 2d88a282c1fbf18807a61cdc9793b09ee8cc0a93133edfe46d9f459f504c522b bytes 254279680
+DONE

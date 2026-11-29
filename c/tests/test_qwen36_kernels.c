@@ -1080,6 +1080,81 @@ static void test_experts(int H, int I, int K, int E, int rows) {
     q36_tensor_free(h); q36_tensor_free(y); q36_tensor_free(out); q36_tensor_free(pairs);
 }
 
+/* The experts found by the kernel in a table of slot addresses (q36_expert_*_tab) against
+ * the kernels that are handed their slots: the same bits, for experts of several keys
+ * with a base, and a status that says when a choice has no slot. */
+static void test_experts_tab(int H, int I, int K, int E, int rows, int base) {
+    if (!q36_slot_table_supported()) { printf("skip  expert table (needs Metal 3 and macOS 15)\n"); return; }
+    size_t scales = 0;
+    int choices = rows * K, keys = base + E;
+    q36_tensor **slot = calloc((size_t)E, sizeof(*slot));
+    q36_tensor *table = q36_tensor_new((size_t)keys * 8), *present = q36_tensor_new((size_t)keys);
+    q36_tensor *status = q36_tensor_new(4);
+    memset(q36_tensor_data(table), 0, (size_t)keys * 8);
+    memset(q36_tensor_data(present), 0, (size_t)keys);
+    int ok = 1;
+    for (int e = 0; e < E; e++) {
+        q36_tensor *plain = rand_slot(H, I, &scales);
+        slot[e] = q36_tensor_new_pooled(q36_tensor_bytes(plain));
+        memcpy(q36_tensor_data(slot[e]), q36_tensor_data(plain), q36_tensor_bytes(plain));
+        q36_tensor_free(plain);
+        if (e != E - 1) ok = q36_slot_table_set(table, present, (size_t)(base + e), slot[e]) && ok;   /* the last: absent */
+    }
+    ok = q36_slot_table_commit() && ok;
+    if (!ok) { printf("FAIL  expert table: the slots could not be entered\n"); g_failures++; return; }
+    q36_tensor *x = rand_tensor((size_t)rows * H, 1.0f), *idt = q36_tensor_new((size_t)choices * 4);
+    q36_tensor *pairs = q36_tensor_new((size_t)choices * 4);
+    q36_tensor *h = q36_tensor_new((size_t)choices * I * 4), *y = q36_tensor_new((size_t)choices * H * 4);
+    q36_tensor *h2 = q36_tensor_new((size_t)choices * I * 4), *y2 = q36_tensor_new((size_t)choices * H * 4);
+    int32_t *ids = q36_tensor_data(idt);
+    for (int r = 0; r < rows; r++)
+        for (int k = 0; k < K; k++) {
+            int e, taken;
+            do {
+                e = (int)((g_rng = g_rng * 1664525u + 1013904223u) >> 8) % (E - 1);   /* never the absent one */
+                taken = 0;
+                for (int j = 0; j < k; j++) taken |= ids[r * K + j] == e;
+            } while (taken);
+            ids[r * K + k] = e;
+        }
+    /* the reference: each choice alone through the kernels that take their slots */
+    uint32_t *pp = q36_tensor_data(pairs);
+    for (int p = 0; p < choices; p++) {
+        q36_tensor *s8[8] = {slot[ids[p]]};
+        pp[p] = (uint32_t)p;
+        q36_expert_gate_up(h, x, pairs, p, 1, s8, rows, H, I, K, scales);
+        q36_expert_down(y, h, pairs, p, 1, s8, rows, H, I, K, scales);
+    }
+    *(uint32_t *)q36_tensor_data(status) = 0;
+    ok = q36_expert_gate_up_tab(h2, x, idt, table, present, status, base, E, rows, H, I, K, scales) &&
+         q36_expert_down_tab(y2, h2, idt, table, present, status, base, E, rows, H, I, K, scales);
+    sync_or_die();
+    char name[96];
+    snprintf(name, sizeof name, "expert table H=%d I=%d K=%d E=%d rows=%d base=%d: the same bits", H, I, K, E, rows, base);
+    int same = ok && !memcmp(q36_tensor_data(h), q36_tensor_data(h2), (size_t)choices * I * 4) &&
+               !memcmp(q36_tensor_data(y), q36_tensor_data(y2), (size_t)choices * H * 4) &&
+               *(uint32_t *)q36_tensor_data(status) == 0;
+    printf("%s  %s\n", same ? "ok  " : "FAIL", name);
+    g_failures += !same;
+    /* a choice of the absent expert, and one out of range: the status says so */
+    for (int bad = 0; bad < 2; bad++) {
+        int keep = ids[0];
+        ids[0] = bad ? E + 3 : E - 1;
+        *(uint32_t *)q36_tensor_data(status) = 0;
+        ok = q36_expert_gate_up_tab(h2, x, idt, table, present, status, base, E, rows, H, I, K, scales);
+        sync_or_die();
+        int flagged = ok && *(uint32_t *)q36_tensor_data(status) == 1;
+        printf("%s  expert table: %s is reported\n", flagged ? "ok  " : "FAIL", bad ? "an id out of range" : "an absent expert");
+        g_failures += !flagged;
+        ids[0] = keep;
+    }
+    for (int e = 0; e < E; e++) q36_tensor_free(slot[e]);
+    free(slot);
+    q36_tensor_free(table); q36_tensor_free(present); q36_tensor_free(status); q36_tensor_free(x);
+    q36_tensor_free(idt); q36_tensor_free(pairs); q36_tensor_free(h); q36_tensor_free(y);
+    q36_tensor_free(h2); q36_tensor_free(y2);
+}
+
 #if QCM_ON
 /* The CPU's dense products (qwen36_cpu_mm.h): int8 rows times their scales converted to floats, all of
  * them (qcm_convert, two matrices stacked) or one part of each head (qcm_convert_rows), then BLAS into
@@ -1993,6 +2068,9 @@ int main(void) {
     test_router(3, 256, 8, 8, 4, 0);
     test_shared_gate(3, 2048);
     test_experts(2048, 512, 8, 40, 1);
+    test_experts_tab(2048, 512, 8, 40, 1, 0);
+    test_experts_tab(2048, 512, 8, 40, 1, 512);
+    test_experts_tab(64, 64, 4, 13, 3, 26);
     test_experts(2048, 512, 8, 40, 9);
 
     /* small shapes */

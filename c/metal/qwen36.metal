@@ -1764,6 +1764,54 @@ kernel void q36_expert_down(device const float *h [[buffer(0)]],
     y[ulong(choice) * p.H + at.x] = q36_dot4(w + n, sc + 2 * n / 64, h + ulong(choice) * p.I, p.I, at.x);
 }
 
+// The routed experts found by the kernel itself (a decode step submitted ahead of the
+// router's answer, qwen36_graph.h's chain): table[key].w is the GPU address of the slot
+// that holds expert key = base + id, present[key] says the entry is set. ids are the
+// router's choices in its order, so choice p is ids[p] and each is computed alone, as
+// q36_expert_gate_up and q36_expert_down compute it: the same bits. A choice whose id is
+// out of range or whose expert is not in the table writes 1 to status and nothing else.
+struct q36_slot_ref { device const uchar *w; };
+struct q36_expert_tab_args { uint H, I, K, rows, base, E; ulong scales; };
+
+kernel void q36_expert_gate_up_tab(device const float *x [[buffer(0)]],
+                                   device const int *ids [[buffer(1)]],
+                                   device float *h [[buffer(2)]],
+                                   constant q36_expert_tab_args &p [[buffer(3)]],
+                                   device const q36_slot_ref *table [[buffer(4)]],
+                                   device const uchar *present [[buffer(5)]],
+                                   device uint *status [[buffer(6)]],
+                                   uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= p.I || at.y >= p.rows * p.K) return;
+    int e = ids[at.y];
+    uint choice = at.y;
+    if (e < 0 || uint(e) >= p.E || !present[p.base + uint(e)]) { status[0] = 1u; return; }
+    device const uchar *w = table[p.base + uint(e)].w;
+    device const float *sc = (device const float *)(w + p.scales);
+    device const float *row = x + ulong(choice / p.K) * p.H;
+    ulong n = ulong(p.H) * p.I;
+    float g = q36_dot4(w, sc, row, p.H, at.x), u = q36_dot4(w + n / 2, sc + n / 64, row, p.H, at.x);
+    float z = g / (1.f + exp(-g));
+    h[ulong(choice) * p.I + at.x] = z * u;
+}
+
+kernel void q36_expert_down_tab(device const float *h [[buffer(0)]],
+                                device const int *ids [[buffer(1)]],
+                                device float *y [[buffer(2)]],
+                                constant q36_expert_tab_args &p [[buffer(3)]],
+                                device const q36_slot_ref *table [[buffer(4)]],
+                                device const uchar *present [[buffer(5)]],
+                                device uint *status [[buffer(6)]],
+                                uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= p.H || at.y >= p.rows * p.K) return;
+    int e = ids[at.y];
+    uint choice = at.y;
+    if (e < 0 || uint(e) >= p.E || !present[p.base + uint(e)]) { status[0] = 1u; return; }
+    device const uchar *w = table[p.base + uint(e)].w;
+    device const float *sc = (device const float *)(w + p.scales);
+    ulong n = ulong(p.H) * p.I;
+    y[ulong(choice) * p.H + at.x] = q36_dot4(w + n, sc + 2 * n / 64, h + ulong(choice) * p.I, p.I, at.x);
+}
+
 // out[row][i] = residual[row][i] + (sum_k weight[row][k] * y[row][k][i]) + shared[row][i],
 // in exactly that association and in the router's order of k, whatever order
 // the experts were computed in.

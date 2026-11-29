@@ -92,6 +92,11 @@ struct Qwen36Graph {
      * runs them through the head once the token after the last is known. */
     int verify, no_tail, tail_keep;             /* tail_keep: a prompt's last rows that run the last layer whole (qg_layer_tail) */
     int keep_all;                               /* an embedding's forward: every row's final residual in h_rows (qg_keep), no head */
+    /* QWEN36_DECODE_AHEAD (qg_chain_prepare): with every expert in the cache, a decode step is
+     * encoded whole, its experts found by the kernels in slot_table, and waited for once. */
+    int chain;                                  /* 1 ready, -1 not possible here, 0 not asked or not tried */
+    q36_tensor *slot_table, *slot_present, *chain_status, *chain_ids, **chain_layer_ids;
+    uint64_t chain_hits, chain_steps, chain_loads, chain_evictions;   /* the cache's counts when the table was written */
     int vadv_layer, vadv_n, vadv_ids[8 * Q36_SPEC_ROWS];    /* a verify's guesses for the next layer (qg_advise_ahead) */
     int guess_layer, guess_n, guess_ids[8 * Q36_SPEC_ROWS];  /* QWEN36_FAST_GUESSED, QWEN36_PREFETCH: the
                                                               * guesses for guess_layer */
@@ -421,6 +426,10 @@ static void qg_free(Model *m) {
     q36_gpu_sync();
     if (!qll_destroy(&g->stream_loader)) abort();
     qsl_destroy(&g->loader);
+    for (int i = 0; g->chain_layer_ids && i < m->c.n_layers; i++) q36_tensor_free(g->chain_layer_ids[i]);
+    free(g->chain_layer_ids);
+    q36_tensor_free(g->slot_table); q36_tensor_free(g->slot_present);
+    q36_tensor_free(g->chain_status); q36_tensor_free(g->chain_ids);
     for (int i = 0; g->L && i < m->c.n_layers + m->mtp; i++) {
         QgLayer *L = &g->L[i];
         q36_tensor *t[] = {L->in_ln, L->post_ln, L->qn, L->kn, L->kc, L->vc, L->a, L->b, L->conv,
@@ -1149,7 +1158,7 @@ static int qg_moe(Model *m, Qwen36Graph *g, int il, int rows, FILE *lf) {
     g->dump_x = g->x;
     g->dump_row = rows - 1;
     QgcStats cache = qgc_snapshot(m->global_cache);
-    m->hits = cache.hits;
+    m->hits = cache.hits + g->chain_hits;
     m->miss = cache.misses;
     return ok;
 }
@@ -1425,6 +1434,152 @@ static int qg_layer_legacy(Model *m, Qwen36Graph *g, int il, int rows, int pos, 
     return qg_moe(m, g, il, rows, lf);
 }
 
+/* ---- a decode step in one batch (QWEN36_DECODE_AHEAD=1) -------------------------------------
+ * A decode step waits for the GPU at every layer: the CPU reads which experts the router
+ * chose, finds their slots and hands them to the experts' kernels. The GPU works 19.6 ms of
+ * such a step's 36 and waits the rest (docs/experiments/qwen36-decode-wait-2026-11-29). When
+ * the cache holds every expert of the model there is nothing to look up or to read: the
+ * kernels find a slot by its address in a table (q36_expert_*_tab), so every layer of the
+ * step is encoded before the first has run, and the step waits once, at its end. Each choice
+ * is computed alone and summed in the router's order, as qg_moe has it: the same bits.
+ *
+ * It needs the whole of the experts in memory (QWEN_EXPERT_CACHE_BYTES at least their size),
+ * which is the memory the cache exists to save: a mode for a machine that has it. The experts
+ * not yet in the cache are read once, when it starts. Not with a GGUF (its experts have other
+ * kernels), the MTP head (a verify is not chained), QWEN36_FAST_EXPERTS or QWEN36_PREFETCH (the
+ * CPU chooses among the experts there), COLI_TIMERS, DUMP_LAYERS. */
+static int qg_chain_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("QWEN36_DECODE_AHEAD"); on = e && atoi(e) != 0; }
+    return on;
+}
+
+/* The table from the cache as it stands: every expert's slot by its address. The cache's
+ * counts of loads and evictions are kept beside it: a step checks them (qg_chain_current),
+ * since an expert loaded again may sit in another slot than the table says. */
+static int qg_chain_table(Model *m, Qwen36Graph *g) {
+    QwenGlobalCache *cache = m->global_cache;
+    const int keys = m->c.n_layers * m->c.n_experts;
+    QgcStats before = qgc_snapshot(cache);
+    for (int key = 0; key < keys; key++) {
+        Slot *slot = qgc_peek(cache, key);
+        if (!slot || !slot->gpu || !q36_slot_table_set(g->slot_table, g->slot_present, (size_t)key, slot->gpu)) return 0;
+    }
+    if (!q36_slot_table_commit()) return 0;
+    g->chain_loads = before.loads;
+    g->chain_evictions = before.evictions;
+    return 1;
+}
+
+/* Before a chained step, with the GPU idle: the table still says where every expert is. With
+ * room for all of them nothing is evicted, so this finds nothing; if the cache did load or
+ * evict since, the table is written again, and the step is not chained when an expert is gone. */
+static int qg_chain_current(Model *m, Qwen36Graph *g) {
+    QgcStats now = qgc_snapshot(m->global_cache);
+    if (now.loads == g->chain_loads && now.evictions == g->chain_evictions) return 1;
+    if (qg_chain_table(m, g)) return 1;
+    fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: off, the cache no longer holds every expert\n");
+    g->chain = -1;
+    return 0;
+}
+
+static int qg_chain_prepare(Model *m, Qwen36Graph *g) {
+    if (g->chain) return g->chain > 0;
+    Cfg *c = &m->c;
+    const int E = c->n_experts, K = c->topk, keys = c->n_layers * E;
+    QwenGlobalCache *cache = m->global_cache;
+    const char *pf = getenv("QWEN36_PREFETCH"), *why = NULL;
+    if (g_gguf) why = "a GGUF's experts are read by other kernels";
+    else if (m->mtp) why = "the MTP head's verifies are not chained (QWEN36_MTP=0 runs without it)";
+    else if (!q36_slot_table_supported()) why = "it needs Metal 3, macOS 15 and the slots cut from heaps";
+    else if (qg_fast_experts(K) || (pf && atoi(pf))) why = "QWEN36_FAST_EXPERTS and QWEN36_PREFETCH choose experts on the CPU";
+    else if (tm_on()) why = "COLI_TIMERS ends a batch at every phase";
+    else if (K > 8 || cache->retained < (size_t)keys) why = "the expert cache does not hold every expert";
+    g->chain = -1;
+    if (why) {
+        fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: off, %s", why);
+        if (!g_gguf && cache->retained < (size_t)keys)
+            fprintf(stderr, " (%zu slots for %d experts: QWEN_EXPERT_CACHE_BYTES=%zu holds them)", cache->retained, keys,
+                    ((size_t)keys + cache->group_cap) * cache->payload_bytes);
+        fprintf(stderr, "\n");
+        return 0;
+    }
+    g->slot_table = q36_tensor_new((size_t)keys * 8);
+    g->slot_present = q36_tensor_new((size_t)keys);
+    g->chain_status = q36_tensor_new(4);
+    g->chain_ids = q36_tensor_new((size_t)c->n_layers * K * 4);
+    g->chain_layer_ids = calloc((size_t)c->n_layers, sizeof(*g->chain_layer_ids));
+    int ok = g->slot_table && g->slot_present && g->chain_status && g->chain_ids && g->chain_layer_ids;
+    for (int i = 0; ok && i < c->n_layers; i++)
+        ok = (g->chain_layer_ids[i] = q36_tensor_view(g->chain_ids, (size_t)i * K * 4, (size_t)K * 4)) != NULL;
+    if (ok) {
+        memset(q36_tensor_data(g->slot_table), 0, (size_t)keys * 8);
+        memset(q36_tensor_data(g->slot_present), 0, (size_t)keys);
+    }
+    /* every expert the cache does not hold yet, a top-k group at a time */
+    const double started = now_s();
+    int loaded = 0;
+    for (int k0 = 0; ok && k0 < keys; k0 += K) {
+        int n = keys - k0 < K ? keys - k0 : K, ks[8], miss = 0;
+        unsigned char have[8];
+        void *slots[8] = {0};
+        qgc_present(cache, k0, n, have);
+        for (int j = 0; j < n; j++) { ks[j] = k0 + j; miss += !have[j]; }
+        if (!miss) continue;
+        ok = qsl_start(&g->loader, ks, (unsigned)n) && qsl_wait(&g->loader, NULL, NULL, slots);
+        qsl_finish(&g->loader, !ok);
+        loaded += miss;
+    }
+    ok = ok && qg_chain_table(m, g);
+    if (!ok) {
+        fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: off, the experts could not all be put in the table\n");
+        return 0;
+    }
+    g->chain = 1;
+    fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: every expert in memory (%d read in %.1f s), a decode step is one batch\n",
+            loaded, now_s() - started);
+    return 1;
+}
+
+/* One layer of a chained decode step: the trunk and the router as a step has them (the next
+ * layer's router beside it, as qg_layer_legacy's decode asks, so the kernels are the same),
+ * the shared expert, then the experts of the router's choices by the table. Nothing waits. */
+static int qg_layer_chain(Model *m, Qwen36Graph *g, int il, int pos) {
+    Cfg *c = &m->c;
+    QgLayer *L = &g->L[il];
+    const int H = c->hidden, K = c->topk, E = c->n_experts;
+    QgTrunk t;
+    if (!qg_trunk_bind(&t, g, c, c->is_attn[il], 0, 1, 0)) return 0;
+    t.ids = g->chain_layer_ids[il];             /* the layer's choices stay for the report after the step */
+    return qg_trunk(m, g, &t, il, 1, pos, g->snap_rows, 1) && qg_shared_gpu(m, g, L, 1) &&
+           q36_expert_gate_up_tab(g->eh, g->post, t.ids, g->slot_table, g->slot_present, g->chain_status, il * E, E, 1,
+                                  H, c->inter, K, g->slot_scales) &&
+           q36_expert_down_tab(g->ey, g->eh, t.ids, g->slot_table, g->slot_present, g->chain_status, il * E, E, 1, H,
+                               c->inter, K, g->slot_scales) &&
+           q36_expert_sum(g->x, g->ey, g->weights, g->shared, g->sum, 1, H, K);
+}
+
+/* After the step's one wait: a choice without a slot ends the run (it cannot happen with the
+ * table whole; a router that chose no valid expert, which qg_route_degrade mends on the CPU, is
+ * not mended here); the choices are counted as the cache's hits and marked for the dashboard. */
+static int qg_chain_settle(Model *m, Qwen36Graph *g) {
+    Cfg *c = &m->c;
+    if (*(const uint32_t *)q36_tensor_data(g->chain_status)) {
+        fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: a router chose an expert out of range (non-finite logits?); "
+                        "run without it\n");
+        return 0;
+    }
+    const int32_t *ids = q36_tensor_data(g->chain_ids);
+    for (int il = 0; il < c->n_layers; il++)
+        for (int k = 0; k < c->topk; k++) ehit_mark(m, il, ids[il * c->topk + k]);
+    g->chain_hits += (uint64_t)c->n_layers * c->topk;
+    g->chain_steps++;
+    QgcStats cache = qgc_snapshot(m->global_cache);
+    m->hits = cache.hits + g->chain_hits;
+    m->miss = cache.misses;
+    return 1;
+}
+
 #include "qwen36_prefill_stream.h"
 
 /* A fast prompt longer than one batch runs layer by layer: all its batches
@@ -1671,6 +1826,14 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
             L->snap_state = L->spec_state[0]; L->snap_ring = L->spec_ring[0];
             L->spec_state[0] = s; L->spec_ring[0] = r;
         }
+    /* a plain decode step with every expert in memory: one batch, one wait (qg_chain_prepare) */
+    int chain = ok && S == 1 && !verify && !lf && !g->keep_all && g->chain > 0;
+    if (chain) {
+        ok = q36_gpu_sync();
+        qg_settle(m, g, ok);
+        chain = ok && qg_chain_current(m, g);
+        if (chain) *(uint32_t *)q36_tensor_data(g->chain_status) = 0;
+    }
     QgPrompt lp = {0};
     if (ok && S > g->rows && g->stream_enabled && !q36_gpu_is_exact())
         ok = qg_prompt_layers(m, ids, S, pos, lf, &lp, &rows);
@@ -1692,8 +1855,9 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
             if (S > 1) q36_gpu_keepalive(0.25);
             if (S > 64 && il == c->n_layers - 4 && s0 + rows == S) qg_prefetch_dense(g, S >= 1536);
             FILE *dump = s0 + rows == S ? lf : NULL;
-            ok = qg_is_tail(g, c, il, rows) ? qg_layer_tail(m, g, il, rows, pos + s0, s0 + rows == S, dump)
-                                            : qg_layer(m, g, il, rows, pos + s0, dump);
+            ok = chain ? qg_layer_chain(m, g, il, pos + s0)
+                 : qg_is_tail(g, c, il, rows) ? qg_layer_tail(m, g, il, rows, pos + s0, s0 + rows == S, dump)
+                                              : qg_layer(m, g, il, rows, pos + s0, dump);
         }
     }
     /* The final norm is the CPU engine's double sum of squares. The head
@@ -1701,6 +1865,7 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
      * fast mode. It costs one more wait for the GPU per forward. */
     ok = q36_gpu_sync() && ok;
     qg_settle(m, g, ok);
+    if (chain && ok) ok = qg_chain_settle(m, g);
     qas_clear(&g->ahead_advice);
     g->defer_decode_advice = 0;
     g->snap_rows = 0;

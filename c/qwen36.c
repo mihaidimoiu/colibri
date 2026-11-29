@@ -1415,6 +1415,8 @@ static int q36_ring_holds(const int *ring_pos, int R, int t0, int t1) {
 typedef struct Qwen36Graph Qwen36Graph;
 static int g_q36_mux_slots;   /* KV_SLOTS (serve_mux): main() sets it before the model loads */
 static int qg_create(Model *);
+static int qg_chain_wanted(void);
+static int qg_chain_prepare(Model *, struct Qwen36Graph *);
 static void qg_free(Model *);
 static int qg_reserve(Model *, int);
 static void qg_reset(Model *);
@@ -5164,6 +5166,7 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
         qwen36_graph_mtp_load(m);
         if (!qwen_global_cache_init(m) || !qg_create(m)) exit(1);
         qwen_prefetch_open(m);
+        if (qg_chain_wanted()) qg_chain_prepare(m, m->graph);
         m->dense_load_s += now_s() - built;
     }
 #endif

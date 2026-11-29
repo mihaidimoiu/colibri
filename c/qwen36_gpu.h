@@ -183,6 +183,25 @@ int q36_expert_down(q36_tensor *y, q36_tensor *h, q36_tensor *pairs, int first, 
 int q36_expert_sum(q36_tensor *out, q36_tensor *y, q36_tensor *weights, q36_tensor *shared,
                    q36_tensor *residual, int rows, int hidden, int topk);
 
+/* The routed experts found by the kernels in a table of slot addresses, so that a layer's
+ * experts can be encoded before its router has run (a decode step submitted ahead).
+ * `table` holds 8 bytes an expert key and `present` one byte: q36_slot_table_set writes
+ * a pooled slot's address there (NULL clears the entry; 0 for a slot that is not from the
+ * pool), q36_slot_table_commit keeps the pool's heaps resident for the queue, once the
+ * table is filled and again after the pool grew. ids are the router's choices, rows *
+ * topk ints; expert id e of this call is key base + e, with e < experts. A choice out of
+ * range or not present writes 1 to status[0] (a uint the caller cleared) and nothing to
+ * its output. The results are q36_expert_gate_up's and q36_expert_down's, bit for bit. */
+int q36_slot_table_supported(void);
+int q36_slot_table_set(q36_tensor *table, q36_tensor *present, size_t key, q36_tensor *slot);
+int q36_slot_table_commit(void);
+int q36_expert_gate_up_tab(q36_tensor *h, q36_tensor *x, q36_tensor *ids, q36_tensor *table, q36_tensor *present,
+                           q36_tensor *status, int base, int experts, int rows, int hidden, int inter, int topk,
+                           size_t scales);
+int q36_expert_down_tab(q36_tensor *y, q36_tensor *h, q36_tensor *ids, q36_tensor *table, q36_tensor *present,
+                        q36_tensor *status, int base, int experts, int rows, int hidden, int inter, int topk,
+                        size_t scales);
+
 /* GGUF matrices: the file's ggml blocks, read as they are (no second quantization). Rows of
  * Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL or IQ4_XS blocks (ggml_quants.h's type ids); the bytes of a row
  * of n weights, 0 for another type or a partial block. */
