@@ -173,7 +173,7 @@ class FakeEmbedEngine:
         self.refuse_at = refuse_at
         self.too_long = too_long
 
-    def embed(self, item, pooling="mean", cache_slot=0):
+    def embed(self, item, pooling="mean", cache_slot=0, cancelled=None):
         self.calls.append((item, pooling, cache_slot))
         tokens = len(item)
         if self.refuse_at is not None and len(self.calls) - 1 == self.refuse_at:
@@ -250,7 +250,7 @@ class EmbeddingsGateway(Gateway):
         class Dying(FakeEmbedEngine):
             alive = True
 
-            def embed(self, item, pooling="mean", cache_slot=0):
+            def embed(self, item, pooling="mean", cache_slot=0, cancelled=None):
                 self.calls.append((item, pooling, cache_slot))
                 self.alive = False
                 test.server.engine = fresh
@@ -267,7 +267,7 @@ class EmbeddingsGateway(Gateway):
         class Gone(FakeEmbedEngine):
             alive = False
 
-            def embed(self, item, pooling="mean", cache_slot=0):
+            def embed(self, item, pooling="mean", cache_slot=0, cancelled=None):
                 raise RuntimeError("colibri engine exited unexpectedly (-11)")
 
         self.serve(Gone())
@@ -277,7 +277,7 @@ class EmbeddingsGateway(Gateway):
 
     def test_a_value_that_is_not_a_number_is_not_sent_as_json(self):
         class Broken(FakeEmbedEngine):
-            def embed(self, item, pooling="mean", cache_slot=0):
+            def embed(self, item, pooling="mean", cache_slot=0, cancelled=None):
                 return packed([float("nan")] + [0.0] * (self.embed_dim - 1)), {"prompt_tokens": 1}
 
         self.serve(Broken())

@@ -218,6 +218,38 @@ class Qwen36EmbedServeTest(unittest.TestCase):
                 self.assertTrue(line.startswith(f"ERROR {rid} {word}"), line)
         self.assertEqual(engine.embed("ok", "Hello")[0], "embedding")
 
+    def test_a_cancel_ends_the_read_and_the_session_goes_on(self):
+        # COLI_PROMPT_BREAK_AFTER=1: stdin is read from the request's second check on, so the
+        # CANCEL written with the EMBED stops the read between two layers
+        engine = self.engine(COLI_PROMPT_BREAK_AFTER="1")
+        engine.send(b"EMBED x1 0 5 0 0\nHello\nCANCEL x1\n")
+        kind, line = engine.answer()
+        self.assertEqual((kind, line), ("error", "ERROR x1 CANCELLED"))
+        self.assertEqual(engine.vector("e1", "Hello"), self.engine().vector("e1", "Hello"))
+
+    def test_the_conversation_is_parked_and_comes_back(self):
+        # a conversation of COLI_PARK_MIN tokens or more is kept apart while the embedding
+        # runs, and its next turn continues it instead of reading it again
+        long_turn = graph_fixture.chat(("user", "Hello " * 12))
+        engine = self.engine(COLI_PARK_MIN="8", COLI_PREFIX_LOG="1")
+        first = engine.chat("c1", long_turn)
+        vector = engine.vector("e1", "Hi")
+        again = engine.chat("c2", long_turn)
+        log = engine.log()
+        self.assertIn("conversation is back", log)
+        self.assertEqual(again, first)
+        plain = self.engine(COLI_PARK="0")
+        self.assertEqual(plain.chat("c1", long_turn), first)
+        self.assertEqual(plain.vector("e1", "Hi"), vector)
+        self.assertEqual(plain.chat("c2", long_turn), first)
+
+    def test_one_conversation_has_one_slot(self):
+        engine = self.engine()
+        kind, line = engine.embed("x1", "Hello", slot=3)
+        self.assertEqual(kind, "error")
+        self.assertIn("invalid cache slot", line)
+        self.assertEqual(engine.embed("ok", "Hello")[0], "embedding")
+
     def test_an_input_longer_than_the_context(self):
         engine = self.engine(Q36_MAXT="16")
         kind, line = engine.embed("x1", "a" * 17)

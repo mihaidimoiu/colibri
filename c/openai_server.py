@@ -8117,15 +8117,16 @@ class Engine:
             else:
                 raise value
 
-    def embed(self, item, pooling="mean", cache_slot=0):
+    def embed(self, item, pooling="mean", cache_slot=0, cancelled=None):
         """One EMBED round trip: a text or a list of token ids out, its vector back.
 
         Returns (vector, stats): the EMBEDDING payload, `embed_dim` little-endian
         float32 as the engine wrote them, and the DONE line's statistics (the
         input's token count in `prompt_tokens`). An input the engine refuses raises
-        the APIError its ERROR names; anything else it reports is a RuntimeError. As
-        for a decision no CANCEL is sent: an embedding is one forward pass, and the
-        admission is held until the engine's terminal frame either way."""
+        the APIError its ERROR names; anything else it reports is a RuntimeError.
+        `cancelled()` turning true (the client left) sends one CANCEL: the engine drops
+        the input where it stands and the call raises ClientCancelled at its terminal
+        frame, until which the admission is held either way."""
         if not self.embed_dim:
             raise APIError(400, "This engine returns no embeddings.", "model", "unsupported_endpoint")
         if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
@@ -8162,8 +8163,20 @@ class Engine:
                 self.pending.pop(request_id, None)
             raise
         vector = None
+        cancel_sent = False
         while True:
-            kind, value = pending.events.get()
+            try:
+                kind, value = pending.events.get(timeout=0.25 if cancelled and not cancel_sent else None)
+            except queue.Empty:
+                if cancelled():
+                    cancel_sent = True
+                    sys.stderr.write(f"[api] {request_id}: the client left while the engine was "
+                                     "reading an embedding's input; cancelling\n")
+                    self._write_frame(request_id, f"CANCEL {request_id}\n".encode(), "CANCEL")
+                continue
+            if cancel_sent and (kind == "done" or (isinstance(value, RuntimeError)
+                                                   and str(value) == "CANCELLED")):
+                raise ClientCancelled()
             if kind == "embedding":
                 vector = value
             elif kind == "done":
@@ -9951,7 +9964,8 @@ class APIHandler(BaseHTTPRequestHandler):
                         raise ClientCancelled()
                     try:
                         try:
-                            raw, stats = engine.embed(item, pooling, cache_slot)
+                            raw, stats = engine.embed(item, pooling, cache_slot,
+                                                      cancelled=self.client_disconnected)
                         except RuntimeError as error:
                             # The engine went under this input, or was replaced while the
                             # request waited for its turn: keep_engine starts it again and the
@@ -9965,7 +9979,8 @@ class APIHandler(BaseHTTPRequestHandler):
                             print(f"[gateway] the embedding runs on the engine started again "
                                   f"({error})", file=sys.stderr)
                             engine = fresh
-                            raw, stats = engine.embed(item, pooling, cache_slot)
+                            raw, stats = engine.embed(item, pooling, cache_slot,
+                                                      cancelled=self.client_disconnected)
                     except APIError as error:
                         if error.code == "context_length_exceeded":
                             used, limit = getattr(error, "context", None) or ("?", "the context")

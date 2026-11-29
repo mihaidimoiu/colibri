@@ -11507,9 +11507,14 @@ static void clef_serve_one(Model *m, ServeReq *q){
  * pooled over the input and L2-normalised: the mean of every position, or the last one.
  * This is a chat model's hidden state, not a model trained to embed. One prefill and no
  * decode, as a Clef decision reads its record (q36_clef_decide): from position 0, with no
- * picture and no reuse, so the conversation the slot held starts again at its next turn
- * (step() records the rows in kvp, and that turn checks them as usual). The pooling runs
- * in double and in the rows' order, so one input gives one vector, bit for bit. */
+ * picture and no reuse. A conversation the slot held is parked first, as for any short
+ * request between two of its turns (q36_park: one of COLI_PARK_MIN tokens or more, on one
+ * slot), and its next turn brings it back; a shorter one, or one of several slots, is read
+ * again at that turn (step() records the rows in kvp, and the turn checks them as usual).
+ * The prompt is read under the request's control like a SUBMIT's: a CANCEL or STOP ends it
+ * with ERROR <id> CANCELLED and no vector. The experts it routes to are not the next turn's
+ * (HITS). The pooling runs in double and in the rows' order, so one input gives one
+ * vector, bit for bit. */
 static void q36_embed_serve_one(Model *m, ServeReq *q){
     Cfg *c = &m->c;
     const int D = c->hidden;
@@ -11540,6 +11545,7 @@ static void q36_embed_serve_one(Model *m, ServeReq *q){
         free(hidden); free(out); free(acc); free(ids); return;
     }
     q36_vision_detach(m);
+    q36_park(m, np, 0);   /* before the cache grows: the conversation's rows in the layout they have */
     m->max_t = np;
     ensure_kv(m);
     reset_recurrent(m);
@@ -11547,10 +11553,19 @@ static void q36_embed_serve_one(Model *m, ServeReq *q){
     m->first_step = 1;
     if (m->seen) memset(m->seen, 0, (size_t)c->n_layers * c->n_experts);
     if (m->momentum_logits) memset(m->momentum_logits, 0, (size_t)c->n_layers * c->n_experts * sizeof(float));
+    Q36StepControl control = {serve_prefill_poll, q->id, Q36_CONTROL_NONE};
+    g_q36_prompt_checks = 0;
     g_hidden_sink = hidden;
-    float *lo = step(m, ids, np, 0);
+    float *lo = step_ex_control(m, ids, np, 0, 1, &control);
     g_hidden_sink = NULL;
     free(lo);
+    if (m->ehit)   /* the rows HITS reports are a chat turn's */
+        for (int i = 0; i < c->n_layers; i++) if (m->ehit[i]) memset(m->ehit[i], 0, (size_t)c->n_experts);
+    if (control.result) {   /* the prompt was dropped where it stood (q36_prefill_abort) */
+        coli_serve_write_error(stdout, q->id, "CANCELLED");
+        fprintf(stderr, "[qwen36] EMBED %s: cancelled while reading its %d tokens\n", q->id, np);
+        free(hidden); free(out); free(acc); free(ids); return;
+    }
     for (int s = q->pool ? np - 1 : 0; s < np; s++) {
         const float *row = hidden + (size_t)s * D;
         for (int i = 0; i < D; i++) acc[i] += (double)row[i];
@@ -11563,8 +11578,11 @@ static void q36_embed_serve_one(Model *m, ServeReq *q){
         for (int i = 0; i < D; i++) out[i] = (float)(acc[i] / norm);
         const double elapsed = now_s() - started;
         ColiServeDone done = {0, elapsed > 0 ? np / elapsed : 0.0, 0.0, rss_gb(), np, 0};
-        coli_serve_write_embedding(stdout, q->id, out, D);
-        coli_serve_write_done(stdout, q->id, &done);
+        /* a vector cut short leaves the stream out of step with its header: nothing more can be said on it */
+        if (!coli_serve_write_embedding(stdout, q->id, out, D) || !coli_serve_write_done(stdout, q->id, &done)) {
+            fprintf(stderr, "[qwen36] EMBED %s: the answer could not be written\n", q->id);
+            exit(1);
+        }
     }
     fprintf(stderr, "[qwen36] EMBED %s: %d tokens, %s, %.1f ms\n", q->id, np, q->pool ? "last token" : "mean",
             (now_s() - started) * 1e3);
@@ -12102,7 +12120,12 @@ vkc_restart_if_lost("qwen36");   /* a device lost for real: a fresh engine (the 
          * already do this. */
         if(r==2){ serve_one(m,&q); q36_vision_detach(m); free(q.payload); emap_emit(m); }
         if(r==3){ clef_serve_one(m,&q); free(q.payload); }
-        if(r==Q36_REQ_EMBED){ q36_embed_serve_one(m,&q); free(q.payload); }
+        if(r==Q36_REQ_EMBED){
+            /* one conversation: slot 0 is the only one, as serve_mux says for several */
+            if(q.slot!=0) coli_serve_write_error(stdout,q.id,"invalid cache slot");
+            else q36_embed_serve_one(m,&q);
+            free(q.payload);
+        }
     }
 }
 
