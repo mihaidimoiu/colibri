@@ -529,8 +529,8 @@ running `coli serve`, or starts one with `--model`. See [docs/tui.md](docs/tui.m
 
 `coli serve` (which the setup starts for you) is one server with several APIs:
 
-- **OpenAI-compatible**: `/v1/chat/completions`, `/v1/completions` and
-  `/v1/models`, with streaming, JSON replies, stop sequences and logprobs;
+- **OpenAI-compatible**: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`
+  (stateless) and `/v1/models`, with streaming, JSON replies, stop sequences and logprobs;
 - **Anthropic-compatible**: `/v1/messages`, so Claude Code and the Anthropic
   SDKs work against it;
 - **embeddings**: `/v1/embeddings` on Qwen3.6, the chat model's own pooled hidden

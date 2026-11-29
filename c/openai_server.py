@@ -8540,7 +8540,8 @@ def engine_alive(engine):
 # The endpoints that only make sense for a chat model, refused with a pointer
 # when the model draws images instead.
 TEXT_ENDPOINTS = ("/v1/chat/completions", "/v1/completions", "/v1/messages",
-                  "/v1/messages/count_tokens", "/v1/systemone", "/v1/embeddings")
+                  "/v1/messages/count_tokens", "/v1/systemone", "/v1/embeddings",
+                  "/v1/responses")
 ANTHROPIC_ENDPOINTS = ("/v1/messages", "/v1/messages/count_tokens")
 # Anthropic's error `type` follows the HTTP status; any other 5xx is api_error.
 ANTHROPIC_ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error",
@@ -8550,7 +8551,184 @@ ANTHROPIC_ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_erro
 # The endpoints that generate or score text with a language model, refused with a
 # pointer to /v1/systemone when the model is a decision engine (chat=0).
 GENERATING_ENDPOINTS = ("/v1/chat/completions", "/v1/completions", "/v1/messages",
-                        "/v1/messages/count_tokens", "/v1/embeddings")
+                        "/v1/messages/count_tokens", "/v1/embeddings", "/v1/responses")
+
+
+# ------------------------------------------------------------- /v1/responses
+#
+# OpenAI's Responses request, answered through the chat path: the request is rewritten
+# as a chat completion (responses_to_chat), runs as one, and its reply is rewritten as a
+# response object (chat_to_response). Stateless: nothing is stored, so
+# `previous_response_id` is refused and the client sends the conversation in `input`, as
+# the SDKs do with `store: false`. One JSON answer; `stream: true` is refused by name.
+RESPONSES_UNSUPPORTED = ("previous_response_id", "conversation", "background", "prompt")
+RESPONSES_PASSED = ("temperature", "top_p", "cache_slot", "user", "parallel_tool_calls",
+                    "enable_thinking", "seed")
+
+
+def _responses_text(content, where):
+    """A message item's content as chat content: a string, or text and image parts."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise APIError(400, f"`{where}.content` must be a string or an array of parts.", where)
+    parts, plain = [], True
+    for index, part in enumerate(content):
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind in ("input_text", "output_text", "text") and isinstance(part.get("text"), str):
+            parts.append({"type": "text", "text": part["text"]})
+        elif kind == "input_image" and isinstance(part.get("image_url"), str):
+            parts.append({"type": "image_url", "image_url": {"url": part["image_url"]}})
+            plain = False
+        elif kind == "refusal" and isinstance(part.get("refusal"), str):
+            parts.append({"type": "text", "text": part["refusal"]})
+        else:
+            raise APIError(400, f"`{where}.content[{index}]`: the part types are input_text, "
+                                "output_text and input_image (with `image_url`).",
+                           where, "unsupported_value")
+    return "".join(part["text"] for part in parts) if plain else parts
+
+
+def responses_to_chat(body):
+    """The chat completion request that answers this Responses request."""
+    for key in RESPONSES_UNSUPPORTED:
+        if body.get(key) not in (None, False):
+            raise APIError(400, f"`{key}` is not supported: this server keeps no responses, "
+                                "send the conversation in `input`.", key, "unsupported_parameter")
+    if body.get("stream") not in (None, False):
+        raise APIError(400, "`stream: true` is not supported on /v1/responses yet; "
+                            "/v1/chat/completions streams.", "stream", "unsupported_parameter")
+    source = body.get("input")
+    messages = []
+    instructions = body.get("instructions")
+    if instructions is not None:
+        if not isinstance(instructions, str):
+            raise APIError(400, "`instructions` must be a string.", "instructions")
+        messages.append({"role": "system", "content": instructions})
+    if isinstance(source, str):
+        messages.append({"role": "user", "content": source})
+    elif isinstance(source, list) and source:
+        for index, item in enumerate(source):
+            where = f"input[{index}]"
+            if not isinstance(item, dict):
+                raise APIError(400, f"`{where}` must be an object.", "input")
+            kind = item.get("type", "message")
+            if kind == "message":
+                role = item.get("role")
+                if role not in ("user", "assistant", "system", "developer"):
+                    raise APIError(400, f"`{where}.role` must be user, assistant, system or "
+                                        "developer.", "input")
+                messages.append({"role": "system" if role == "developer" else role,
+                                 "content": _responses_text(item.get("content"), where)})
+            elif kind == "function_call":
+                name, arguments, call_id = item.get("name"), item.get("arguments"), item.get("call_id")
+                if not all(isinstance(v, str) and v for v in (name, call_id)) or not isinstance(arguments, str):
+                    raise APIError(400, f"`{where}`: a function_call has `call_id`, `name` and "
+                                        "`arguments` strings.", "input")
+                call = {"id": call_id, "type": "function",
+                        "function": {"name": name, "arguments": arguments}}
+                if messages and messages[-1]["role"] == "assistant" and "tool_calls" in messages[-1]:
+                    messages[-1]["tool_calls"].append(call)
+                elif (messages and messages[-1]["role"] == "assistant"
+                      and isinstance(messages[-1].get("content"), str)):
+                    messages[-1]["tool_calls"] = [call]
+                else:
+                    messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+            elif kind == "function_call_output":
+                output, call_id = item.get("output"), item.get("call_id")
+                if not isinstance(call_id, str) or not call_id:
+                    raise APIError(400, f"`{where}.call_id` must be a string.", "input")
+                if not isinstance(output, str):
+                    output = json.dumps(output, ensure_ascii=False)
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
+            elif kind == "reasoning":
+                continue   # an earlier answer's reasoning item: not part of the prompt
+            else:
+                raise APIError(400, f"`{where}.type` `{kind}` is not supported: message, "
+                                    "function_call, function_call_output.", "input",
+                               "unsupported_value")
+    else:
+        raise APIError(400, "`input` must be a string or a non-empty array of items.", "input")
+    chat = {"model": body.get("model"), "messages": messages}
+    for key in RESPONSES_PASSED:
+        if key in body:
+            chat[key] = body[key]
+    if body.get("max_output_tokens") is not None:
+        chat["max_tokens"] = body["max_output_tokens"]
+    reasoning = body.get("reasoning")
+    if isinstance(reasoning, dict) and reasoning.get("effort") is not None:
+        chat["reasoning_effort"] = reasoning["effort"]
+    elif reasoning is not None and not isinstance(reasoning, dict):
+        raise APIError(400, "`reasoning` must be an object.", "reasoning")
+    tools = body.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list):
+            raise APIError(400, "`tools` must be an array.", "tools")
+        chat["tools"] = []
+        for index, tool in enumerate(tools):
+            if not isinstance(tool, dict) or tool.get("type") != "function" or not isinstance(tool.get("name"), str):
+                raise APIError(400, f"`tools[{index}]`: only function tools are supported "
+                                    "(`type: function` with a `name`).", "tools", "unsupported_value")
+            function = {key: tool[key] for key in ("name", "description", "parameters", "strict")
+                        if key in tool}
+            chat["tools"].append({"type": "function", "function": function})
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") == "function" and "name" in choice:
+        choice = {"type": "function", "function": {"name": choice["name"]}}
+    if choice is not None:
+        chat["tool_choice"] = choice
+    text = body.get("text")
+    if text is not None:
+        fmt = text.get("format") if isinstance(text, dict) else None
+        if not isinstance(text, dict) or (fmt is not None and not isinstance(fmt, dict)):
+            raise APIError(400, "`text` must be an object, and `text.format` one too.", "text")
+        if fmt and fmt.get("type") == "json_schema":
+            chat["response_format"] = {"type": "json_schema", "json_schema": {
+                key: fmt[key] for key in ("name", "schema", "strict", "description") if key in fmt}}
+        elif fmt and fmt.get("type") == "json_object":
+            chat["response_format"] = {"type": "json_object"}
+        elif fmt and fmt.get("type") not in (None, "text"):
+            raise APIError(400, "`text.format.type` must be text, json_object or json_schema.",
+                           "text.format", "unsupported_value")
+    return chat
+
+
+def chat_to_response(reply, body):
+    """The response object for a chat completion's reply to responses_to_chat(body)."""
+    choice = reply["choices"][0]
+    message = choice["message"]
+    stem = str(reply.get("id") or uuid.uuid4().hex).replace("chatcmpl-", "")
+    output = []
+    if message.get("reasoning_content"):
+        output.append({"type": "reasoning", "id": f"rs_{stem}",
+                       "summary": [{"type": "summary_text", "text": message["reasoning_content"]}]})
+    content = message.get("content")
+    if content:
+        output.append({"type": "message", "id": f"msg_{stem}", "status": "completed",
+                       "role": "assistant",
+                       "content": [{"type": "output_text", "text": content, "annotations": []}]})
+    for index, call in enumerate(message.get("tool_calls") or []):
+        output.append({"type": "function_call", "id": f"fc_{stem}_{index}", "status": "completed",
+                       "call_id": call["id"], "name": call["function"]["name"],
+                       "arguments": call["function"]["arguments"]})
+    cut = choice.get("finish_reason") == "length"
+    usage = reply.get("usage") or {}
+    answer = {"id": f"resp_{stem}", "object": "response", "created_at": reply.get("created"),
+              "status": "incomplete" if cut else "completed",
+              "incomplete_details": {"reason": "max_output_tokens"} if cut else None,
+              "error": None, "model": reply.get("model"), "output": output,
+              "output_text": content or "",
+              "instructions": body.get("instructions"),
+              "max_output_tokens": body.get("max_output_tokens"),
+              "previous_response_id": None, "store": False,
+              "tools": body.get("tools") or [], "tool_choice": body.get("tool_choice", "auto"),
+              "temperature": body.get("temperature"), "top_p": body.get("top_p"),
+              "usage": {"input_tokens": usage.get("prompt_tokens", 0),
+                        "output_tokens": usage.get("completion_tokens", 0),
+                        "total_tokens": usage.get("total_tokens", 0)}}
+    if "compaction" in reply:
+        answer["compaction"] = reply["compaction"]
+    return answer
 IMAGE_OPTION_KEYS = ("default_width", "default_height", "default_steps", "min_side",
                      "max_side", "multiple")
 
@@ -9071,6 +9249,9 @@ class APIHandler(BaseHTTPRequestHandler):
             pass   # the client went first, or the bound ran out: the close follows either way
 
     def send_json(self, status, body, request_id=None, headers=None):
+        reshape = getattr(self, "_reshape_reply", None)
+        if reshape is not None and status == 200:   # /v1/responses: the chat reply as a response
+            body = reshape(body)
         data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -9390,6 +9571,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.systemone(body, request_id)
             elif path == "/v1/embeddings":
                 self.embeddings(body, request_id)
+            elif path == "/v1/responses":
+                self.create_response(body, request_id)
             elif path == "/v1/messages":
                 self.anthropic_messages(body, request_id)
             elif path == "/v1/messages/count_tokens":
@@ -9906,6 +10089,15 @@ class APIHandler(BaseHTTPRequestHandler):
                                     "characters.", "input", "invalid_value")
         return items
 
+    def create_response(self, body, request_id):
+        """POST /v1/responses, stateless: one chat completion in the Responses shape."""
+        chat = responses_to_chat(body)
+        self._reshape_reply = lambda reply: chat_to_response(reply, body)
+        try:
+            self.chat_completion(chat, request_id)
+        finally:
+            self._reshape_reply = None
+
     def embeddings(self, body, request_id):
         import base64
         import struct
@@ -9945,6 +10137,19 @@ class APIHandler(BaseHTTPRequestHandler):
         if pooling not in EMBEDDING_POOLINGS:
             raise APIError(400, "`colibri.pooling` must be \"mean\" or \"last\".",
                            "colibri.pooling", "invalid_value")
+        # colibri.instruction: the task a query is embedded for, written before each text
+        # input as the instruction-following embedders have it ("Instruct: <task>\nQuery: ").
+        # A retrieval client sends it with its queries and not with its documents. Token
+        # arrays are the caller's own text, already whole.
+        instruction = (options or {}).get("instruction")
+        if instruction is not None:
+            if not isinstance(instruction, str) or not instruction.strip() or "\0" in instruction:
+                raise APIError(400, "`colibri.instruction` must be a non-empty string.",
+                               "colibri.instruction", "invalid_value")
+            if any(not isinstance(item, str) for item in items):
+                raise APIError(400, "`colibri.instruction` goes with text inputs: token arrays "
+                                    "are sent as they are.", "colibri.instruction", "invalid_value")
+            items = [f"Instruct: {instruction.strip()}\nQuery: {item}" for item in items]
         cache_slot = body.get("cache_slot")
         if cache_slot is not None and (type(cache_slot) is not int
                                        or not 0 <= cache_slot < self.server.kv_slots):
@@ -10007,6 +10212,8 @@ class APIHandler(BaseHTTPRequestHandler):
                  "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
                  "colibri": {"pooling": pooling, "normalized": True, "dimensions": dim,
                              "source": "final hidden state of the chat model"}}
+        if instruction is not None:
+            reply["colibri"]["instruction"] = instruction.strip()
         self.send_json(200, reply, request_id,
                        {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000)),
                         "x-colibri-elapsed-ms": str(round((time.time() - started) * 1000))})

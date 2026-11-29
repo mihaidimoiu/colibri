@@ -109,6 +109,47 @@
         }
       }
     },
+    "/v1/responses": {
+      "post": {
+        "tags": ["Inference"],
+        "summary": "Create a response (stateless)",
+        "description": "OpenAI's Responses request answered through the chat path. Nothing is stored: `previous_response_id`, `conversation`, `background` and `stream: true` are rejected by name.",
+        "operationId": "createResponse",
+        "security": [{ "apiKeyAuth": [] }, { "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["model", "input"],
+                "properties": {
+                  "model": { "type": "string" },
+                  "input": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "object" } }] },
+                  "instructions": { "type": "string" },
+                  "max_output_tokens": { "type": "integer" },
+                  "temperature": { "type": "number" },
+                  "top_p": { "type": "number" },
+                  "tools": { "type": "array", "items": { "type": "object" } },
+                  "tool_choice": {},
+                  "text": { "type": "object" },
+                  "reasoning": { "type": "object" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A response object: `output` items, `output_text`, `status`, `usage`.",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/QueueFull" }
+        }
+      }
+    },
     "/v1/messages": {
       "post": {
         "tags": ["Inference"],

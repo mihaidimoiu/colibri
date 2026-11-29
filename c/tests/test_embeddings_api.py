@@ -275,6 +275,21 @@ class EmbeddingsGateway(Gateway):
             status, error = self.post_error("/v1/embeddings", {"input": "ab"})
         self.assertEqual(status, 500)
 
+    def test_an_instruction_is_written_before_each_text(self):
+        self.serve(FakeEmbedEngine())
+        reply, _ = self.post("/v1/embeddings", {"input": ["cats", "dogs"],
+                                                "colibri": {"instruction": " Find pets "}})
+        self.assertEqual([call[0] for call in self.engine.calls],
+                         ["Instruct: Find pets\nQuery: cats", "Instruct: Find pets\nQuery: dogs"])
+        self.assertEqual(reply["colibri"]["instruction"], "Find pets")
+        for options in ({"instruction": ""}, {"instruction": 3}, {"instruction": "  "}):
+            with self.subTest(options=options):
+                status, error = self.post_error("/v1/embeddings", {"input": "a", "colibri": options})
+                self.assertEqual((status, error["param"]), (400, "colibri.instruction"))
+        status, error = self.post_error("/v1/embeddings",
+                                        {"input": [1, 2], "colibri": {"instruction": "x"}})
+        self.assertEqual((status, error["param"]), (400, "colibri.instruction"))
+
     def test_a_value_that_is_not_a_number_is_not_sent_as_json(self):
         class Broken(FakeEmbedEngine):
             def embed(self, item, pooling="mean", cache_slot=0, cancelled=None):

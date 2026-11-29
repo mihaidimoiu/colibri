@@ -23,6 +23,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 Implemented endpoints are `GET /v1/models`, `GET /v1/models/{model}`,
 `POST /v1/chat/completions`, legacy `POST /v1/completions`,
+`POST /v1/responses` without stored state ([below](#responses-v1responses)),
 `POST /v1/embeddings` on the engines that return them
 ([below](#embeddings-v1embeddings)) and
 `POST /v1/systemone`, colibri's one decision API ([systemone.md](systemone.md)):
@@ -387,6 +388,37 @@ restarts in `engine_restarts`, and the log names the cause:
 
 `coli chat` waits for a restarting server instead of starting a second one.
 
+## Responses (`/v1/responses`)
+
+`POST /v1/responses` takes OpenAI's Responses request and answers with a response
+object, through the chat path: the request is rewritten as a chat completion, runs as
+one, and the reply is rewritten. It is stateless. Nothing is stored, so
+`previous_response_id`, `conversation`, `background` and `prompt` are a 400 that names
+the field, and a client sends the whole conversation in `input`, as the SDKs do with
+`store: false`. `stream: true` is a 400 for now; `/v1/chat/completions` streams.
+
+```bash
+curl http://127.0.0.1:8000/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "qwen36-35b", "instructions": "Be brief.", "input": "Hello"}'
+```
+
+| Field | Value |
+|---|---|
+| `input` | A string, or a list of items: messages (`role` user, assistant, system or developer; `content` a string or `input_text`, `output_text` and `input_image` parts), `function_call` and `function_call_output`. An earlier answer's `reasoning` items are skipped. |
+| `instructions` | The system message. |
+| `max_output_tokens`, `temperature`, `top_p` | As `max_tokens`, `temperature` and `top_p` on the chat route. |
+| `tools`, `tool_choice` | Function tools in the Responses form (`{"type": "function", "name": ...}`); other tool types are a 400. |
+| `text.format` | `text`, `json_object` or `json_schema`, as the chat route's `response_format`. |
+| `reasoning.effort` | As the chat route's `reasoning_effort`. |
+
+The reply has `output` (a `reasoning` item when the model thought, a `message` with
+one `output_text` part, one `function_call` an item for each tool call), `output_text`,
+`status` (`incomplete` with `incomplete_details.reason: max_output_tokens` when the
+answer was cut), and `usage` with `input_tokens` and `output_tokens`. A field the chat
+route refuses is refused here with the chat route's message, which names the chat
+field (`messages`, `max_tokens`).
+
 ## Embeddings (`/v1/embeddings`)
 
 `POST /v1/embeddings` answers in the OpenAI shape on an engine that returns embeddings.
@@ -425,13 +457,15 @@ curl http://127.0.0.1:8000/v1/embeddings \
 | `encoding_format` | `"float"` (default) or `"base64"`: the little-endian float32 bytes the engine wrote. |
 | `dimensions` | Accepted only when it equals the model's hidden size. A shorter vector is meaningful only from a model trained for it, so any other value is a 400. |
 | `colibri.pooling` | `"mean"` (default): the mean of every token's state. `"last"`: the last token's. |
+| `colibri.instruction` | A task description written before each text input as `Instruct: <task>\nQuery: <input>`, the form instruction-following embedders use. Send it with queries and not with the documents they are matched against. Refused with token arrays. |
 | `cache_slot` | The slot the request runs on, as on the other routes. |
 
 One input gives the same vector every time, bit for bit, on one build and thread
 count. The whole request runs under one admission on one slot, one forward pass per
-input and no decoding. The engine reads each input from position 0 of that slot, so a
-conversation the slot held is read again at its next turn; with `--kv-slots` above 1,
-`cache_slot` keeps embedding requests off a conversation's slot.
+input and no decoding. The engine reads each input from position 0 of that slot. With one
+slot, a conversation of 1,024 tokens or more that it held is kept apart and comes back
+at its next turn; a shorter one is read again. With `--kv-slots` above 1, `cache_slot`
+keeps embedding requests off a conversation's slot.
 
 Errors are 400 with the usual body: `input` for a malformed or empty input, an id
 outside the vocabulary (`input[<i>]` names the item) and an item longer than the
