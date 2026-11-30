@@ -1089,7 +1089,8 @@ static void test_experts_tab(int H, int I, int K, int E, int rows, int base) {
     int choices = rows * K, keys = base + E;
     q36_tensor **slot = calloc((size_t)E, sizeof(*slot));
     q36_tensor *table = q36_tensor_new((size_t)keys * 8), *present = q36_tensor_new((size_t)keys);
-    q36_tensor *status = q36_tensor_new(4);
+    q36_tensor *status = q36_tensor_new(8);
+    memset(q36_tensor_data(status), 0, 8);
     memset(q36_tensor_data(table), 0, (size_t)keys * 8);
     memset(q36_tensor_data(present), 0, (size_t)keys);
     int ok = 1;
@@ -1140,10 +1141,11 @@ static void test_experts_tab(int H, int I, int K, int E, int rows, int base) {
     for (int bad = 0; bad < 2; bad++) {
         int keep = ids[0];
         ids[0] = bad ? E + 3 : E - 1;
-        *(uint32_t *)q36_tensor_data(status) = 0;
+        memset(q36_tensor_data(status), 0, 8);
         ok = q36_expert_gate_up_tab(h2, x, idt, table, present, status, base, E, rows, H, I, K, scales);
         sync_or_die();
-        int flagged = ok && *(uint32_t *)q36_tensor_data(status) == 1;
+        const uint32_t *st = q36_tensor_data(status);
+        int flagged = ok && st[0] == 1 && st[1] == (uint32_t)(base / E);
         printf("%s  expert table: %s is reported\n", flagged ? "ok  " : "FAIL", bad ? "an id out of range" : "an absent expert");
         g_failures += !flagged;
         ids[0] = keep;

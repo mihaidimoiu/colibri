@@ -615,6 +615,7 @@ class GraphRuns(unittest.TestCase):
                "DUMP": os.path.join(out, "logits.f32")}
         for e in envs:
             env.update(e)
+        env = {key: value for key, value in env.items() if value is not None}   # None takes a variable out
         p = subprocess.run([ENGINE, "8", "4", path], env=env, capture_output=True, timeout=600)
         # the tokens the run samples, a DUMP row each (assert_ran): N_NEW on a text, and on a ref.json the
         # tokens of the full ids after the prompt's, whatever N_NEW says
@@ -798,28 +799,65 @@ class Qwen36GraphTest(GraphRuns):
         logits are the same bits as a step that waits at every layer, in both modes; with a
         cache that does not hold every expert it says so and decodes as before."""
         self.graph()
-        ahead = {"QWEN36_DECODE_AHEAD": "1"}
+        # without DUMP_LAYERS, which a chained step does not write: a request with it waits a layer
+        ahead, plain = {"QWEN36_DECODE_AHEAD": "1", "DUMP_LAYERS": None}, {"DUMP_LAYERS": None}
         for mode in (EXACT, {}):
             with self.subTest(mode=mode):
-                base = self.run_engine(PROMPT, 12, mode)
+                base = self.run_engine(PROMPT, 12, mode, plain)
                 one = self.run_engine(PROMPT, 12, mode, ahead)
-                self.assert_ran(one, True)
+                self.assertEqual((base["code"], one["code"]), (0, 0), one["stderr"][-3000:])
                 if "QWEN36_DECODE_AHEAD: off, it needs Metal 3" in one["stderr"]:
                     self.skipTest("no table of slot addresses on this system")
                 self.assertIn("QWEN36_DECODE_AHEAD: every expert in memory", one["stderr"])
+                self.assertIn("QWEN36_DECODE_AHEAD: 11 decode steps in one batch", one["stderr"])   # 12 tokens, the first the prompt's
                 self.assertNotIn("QWEN36_DECODE_AHEAD", base["stderr"])
+                self.assertEqual(len(one["logits"]), VOCAB * 12)
                 for key in ("logits", "stdout"):
                     self.assertEqual(one[key], base[key], key)
+                with_layers = self.run_engine(PROMPT, 12, mode, {"QWEN36_DECODE_AHEAD": "1"})
+                self.assertNotIn("decode steps in one batch", with_layers["stderr"])
+                self.assertEqual(with_layers["logits"], base["logits"])
                 # the experts it read at the start are the cache's: none evicted, every choice a hit
                 self.assertRegex(one["stderr"], r"Expert cache hit rate: .*hit=\d+")
-        small = self.run_engine(PROMPT, 12, SMALL_CACHE, ahead)
-        self.assertIn("QWEN36_DECODE_AHEAD: off, the expert cache does not hold every expert", small["stderr"])
-        self.assertIn("QWEN_EXPERT_CACHE_BYTES=", small["stderr"])
-        self.assertEqual(small["logits"], self.run_engine(PROMPT, 12, SMALL_CACHE)["logits"])
         for env, word in (({"COLI_TIMERS": "1"}, "COLI_TIMERS"), ({"QWEN36_FAST_EXPERTS": "2"}, "QWEN36_FAST_EXPERTS")):
-            run = self.run_engine(PROMPT, 4, ahead, env)
+            run = self.run_engine(PROMPT, 4, {"QWEN36_DECODE_AHEAD": "1"}, env)
             self.assertIn("QWEN36_DECODE_AHEAD: off", run["stderr"])
             self.assertIn(word, run["stderr"])
+
+    def test_a_decode_step_ahead_with_a_small_cache(self):
+        """QWEN36_DECODE_AHEAD with a cache that does not hold every expert (24 slots for 512):
+        the layers go out a window at a time, an expert that is not cached stops what was
+        encoded after it, and the CPU takes that layer's experts as a step that waits does. The
+        logits are the same bits as without it, for every window, in both modes; some steps
+        are stopped and some layers do go out together."""
+        self.graph()
+        plain = {"DUMP_LAYERS": None}
+        for mode in (EXACT, {}):
+            for cache in (SMALL_CACHE, STREAM_CACHE):
+                base = self.run_engine(PROMPT, 24, mode, cache, plain)
+                self.assertEqual(base["code"], 0, base["stderr"][-3000:])
+                for window in ("1", "2", "3", "8"):
+                    with self.subTest(mode=mode, cache=cache, window=window):
+                        run = self.run_engine(PROMPT, 24, mode, cache, plain, {"QWEN36_DECODE_AHEAD": window})
+                        self.assertEqual(run["code"], 0, run["stderr"][-3000:])
+                        if "QWEN36_DECODE_AHEAD: off, it needs Metal 3" in run["stderr"]:
+                            self.skipTest("no table of slot addresses on this system")
+                        layers = "up to 8" if window == "1" else str(min(int(window), LAYERS))
+                        self.assertIn(f"a decode step goes out {layers} layers at a time", run["stderr"])
+                        self.assertNotIn("QWEN36_DECODE_AHEAD: off", run["stderr"])
+                        report = re.search(r"QWEN36_DECODE_AHEAD: 23 decode steps in ([0-9.]+) batches each, "
+                                           r"([0-9.]+) stopped", run["stderr"])
+                        self.assertTrue(report, run["stderr"][-2000:])
+                        self.assertEqual(len(run["logits"]), VOCAB * 24)
+                        for key in ("logits", "stdout"):
+                            self.assertEqual(run[key], base[key], key)
+                        self.assertEqual(re.search(r"hit=(\d+) miss=(\d+)", run["stderr"]).groups(),
+                                         re.search(r"hit=(\d+) miss=(\d+)", base["stderr"]).groups())
+        # the small cache misses often: steps are stopped; the larger one lets layers go out together
+        small = self.run_engine(PROMPT, 24, SMALL_CACHE, plain, {"QWEN36_DECODE_AHEAD": "4"})
+        self.assertGreater(float(re.search(r"([0-9.]+) stopped", small["stderr"]).group(1)), 0.0)
+        large = self.run_engine(PROMPT, 24, STREAM_CACHE, plain, {"QWEN36_DECODE_AHEAD": "4"})
+        self.assertLess(float(re.search(r"in ([0-9.]+) batches each", large["stderr"]).group(1)), LAYERS)
 
     def test_a_decode_step_in_one_batch_in_a_session(self):
         """Turns of a serve session with QWEN36_DECODE_AHEAD=1 answer as without it."""

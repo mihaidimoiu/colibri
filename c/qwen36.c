@@ -13268,6 +13268,7 @@ int main(int argc, char **argv) {
     q36_spec_free(&g_q36_run_spec);
     tm_report();
 #ifdef QWEN36_METAL_GRAPH
+    qg_chain_report(m.graph);
     qg_wait_report();
 #endif
     qt_stats();

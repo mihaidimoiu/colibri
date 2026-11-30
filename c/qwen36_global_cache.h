@@ -391,6 +391,33 @@ static void qgc_present(QwenGlobalCache *c,int first,int n,unsigned char *out) {
     }
     pthread_mutex_unlock(&c->mutex);
 }
+/* qgc_peek for keys [first, first + n) under one lock: out[k] the payload, NULL when not ready. */
+static void qgc_peek_range(QwenGlobalCache *c,int first,int n,void **out) {
+    pthread_mutex_lock(&c->mutex);
+    for(int k=0;k<n;k++){
+        int key=first+k,i=key>=0 && (size_t)key<c->key_count?c->index[key]:-1;
+        out[k]=i>=0 && c->entries[i].state==QGC_READY?c->entries[i].payload:NULL;
+    }
+    pthread_mutex_unlock(&c->mutex);
+}
+/* A group that was used without a lease, by a caller that knows where its payloads are and
+ * that nothing loads meanwhile (the Metal graph's chained decode step, whose kernels find
+ * the slots themselves): the bookkeeping of an acquire that found every key, for the
+ * policies, the recency and the counts. 0 when one of them is not ready. */
+static int qgc_note_hits(QwenGlobalCache *c,const int *keys,unsigned n) {
+    if(!c || !c->initialized || !keys || n>c->group_cap)return 0;
+    for(unsigned i=0;i<n;i++)if(keys[i]<0 || (size_t)keys[i]>=c->key_count)return 0;
+    pthread_mutex_lock(&c->mutex);int all=1;
+    qep_begin(c->expected,keys,n);
+    for(unsigned i=0;i<n;i++) {
+        qcp_touch(&c->policy,(size_t)keys[i],1);
+        int slot=c->index[keys[i]];
+        if(slot>=0 && c->entries[slot].state==QGC_READY){c->entries[slot].used=++c->clock;c->stats.hits++;}
+        else all=0;
+    }
+    qep_end(c->expected,1);
+    pthread_mutex_unlock(&c->mutex);return all;
+}
 /* Presence/debug metadata only. The stable descriptor is NOT a read lease. */
 static void *qgc_peek(QwenGlobalCache *c,int key) {
     if(key<0 || (size_t)key>=c->key_count)return NULL;

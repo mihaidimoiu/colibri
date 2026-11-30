@@ -439,12 +439,52 @@ void q36_map_free(q36_map *m) {
  * encoded before it, so no explicit barriers are needed. */
 static int g_concurrent;                        /* q36_gpu_concurrent */
 
+/* The gate: two uints every encoder binds at buffer 30. The kernels a decode step uses
+ * (q36_gated) return at once while the first is not zero. A decode step encoded ahead of
+ * its routers' answers (qwen36_graph.h's chain) sets it from a kernel, q36_expert_*_tab on
+ * a choice whose expert is not in the table, with the layer in the second: everything the
+ * step encoded after that does nothing, so the state is as the layer that missed left it
+ * and the CPU takes the step up from there. Zero at all other times.
+ *
+ * In a gate scope (q36_gpu_gate_scope) a kernel without the check must not be encoded: it
+ * would run after a miss. q36_gpu_gate_violation names the first one that was. */
+static q36_tensor *g_gate;
+static int g_gate_scope, g_gate_violation;
+static unsigned char g_gated[K_COUNT];
+static const char *const q36_gated[] = {
+    "q36_add", "q36_attn_gqa_pv", "q36_attn_gqa_pv_half", "q36_attn_gqa_qk", "q36_attn_gqa_qk_half",
+    "q36_attn_gqa_reduce", "q36_attn_gqa_softmax", "q36_attn_kv", "q36_attn_kv_half", "q36_attn_rope",
+    "q36_attn_split", "q36_attn_scores", "q36_attn_values", "q36_attn_weights", "q36_dn_aux", "q36_dn_conv",
+    "q36_dn_l2", "q36_dn_scan", "q36_dn_delta_row", "q36_dot_i8_vec4", "q36_dot_i8_r4", "q36_expert_down_tab",
+    "q36_expert_gate_up_tab", "q36_expert_sum", "q36_gate", "q36_rmsnorm_fast", "q36_rmsnorm_wide", "q36_rmsnorm",
+    "q36_rmsnorm_row", "q36_router_select_row", "q36_router_softmax_fast", "q36_router_softmax_row",
+    "q36_router_dot", "q36_router_dot2", "q36_scale_rows", "q36_shared_gate_row", "q36_silu_mul",
+};
+
+q36_tensor *q36_gpu_gate(void) {
+    if (!g_gate && g_device) {
+        g_gate = q36_tensor_new(8);
+        if (g_gate) memset(q36_tensor_data(g_gate), 0, 8);
+        for (size_t i = 0; i < sizeof q36_gated / sizeof *q36_gated; i++)
+            for (int k = 0; k < K_COUNT; k++)
+                if (!strcmp(q36_gated[i], q36_kernel_names[k])) g_gated[k] = 1;
+    }
+    return g_gate;
+}
+void q36_gpu_gate_scope(int on) { g_gate_scope = on; }
+const char *q36_gpu_gate_violation(void) {
+    return g_gate_violation ? q36_kernel_names[g_gate_violation - 1] : NULL;
+}
+
 static id<MTLComputeCommandEncoder> q36_encoder(int kernel) {
     if (!g_encoder) {
         if (!g_batch) g_batch = [g_queue commandBuffer];
         g_encoder = [g_batch computeCommandEncoderWithDispatchType:g_concurrent ? MTLDispatchTypeConcurrent
                                                                                 : MTLDispatchTypeSerial];
+        q36_tensor *gate = q36_gpu_gate();
+        if (gate) [g_encoder setBuffer:gate->buffer offset:gate->offset atIndex:30];
     }
+    if (g_gate_scope && !g_gated[kernel] && !g_gate_violation) g_gate_violation = kernel + 1;
     [g_encoder setComputePipelineState:g_pipe[kernel]];
     return g_encoder;
 }
@@ -1490,6 +1530,13 @@ int q36_slot_table_set(q36_tensor *table, q36_tensor *present, size_t key, q36_t
     return 0;
 }
 
+/* A pooled slot's address for the table, 0 for a slot that is not from the pool. */
+uint64_t q36_slot_address(q36_tensor *slot) {
+    if (@available(macOS 13.0, *))
+        if (slot && slot->buffer.heap) return slot->buffer.gpuAddress + slot->offset;
+    return 0;
+}
+
 /* After the table is filled: every heap of the pool resident for the queue's batches. */
 int q36_slot_table_commit(void) {
     if (@available(macOS 15.0, *)) {
@@ -1528,7 +1575,7 @@ static int q36_experts_tab(int kernel, q36_tensor *out, uint64_t out_bytes, q36_
     if (rows < 1 || topk < 1 || topk > 8 || hidden < 64 || inter < 64 || hidden % 64 || inter % 64 || scales % 4 ||
         base < 0 || experts < 1 || !g_slot_residency || !q36_fits(out, out_bytes) || !q36_fits(in, in_bytes) ||
         !q36_fits(ids, choices * 4) || !q36_fits(table, ((uint64_t)base + experts) * 8) ||
-        !q36_fits(present, (uint64_t)base + experts) || !q36_fits(status, 4)) return 0;
+        !q36_fits(present, (uint64_t)base + experts) || !q36_fits(status, 8)) return 0;
     @autoreleasepool {
         q36_expert_tab_args a = {(uint32_t)hidden, (uint32_t)inter, (uint32_t)topk, (uint32_t)rows,
                                  (uint32_t)base, (uint32_t)experts, (uint64_t)scales};

@@ -71,11 +71,13 @@ inline float4 q36_load4(device const float *p) { return float4(*(device const pa
 // One thread per row. mode 0: Qwen zero-centered gamma (1+w); mode 1: plain w.
 // Safe in place (y == x): each element is read before it is written. Loads
 // and stores go four at a time; the fma chain keeps its order.
-kernel void q36_rmsnorm(device const float *x [[buffer(0)]],
+kernel void q36_rmsnorm(device const uint *q36_gate [[buffer(30)]],
+                        device const float *x [[buffer(0)]],
                         device const float *w [[buffer(1)]],
                         device float *y [[buffer(2)]],
                         constant q36_dense_args &p [[buffer(3)]],
                         uint row [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (row >= p.rows) return;
     device const float *xr = x + ulong(row) * p.in;
     device float *yr = y + ulong(row) * p.in;
@@ -101,12 +103,14 @@ kernel void q36_rmsnorm(device const float *x [[buffer(0)]],
 // strided elements in FP32; the SIMD reduction changes the serial sum order.
 // No dimension alignment or scratch bound is required. y == x is supported:
 // all reads for the norm finish before any lane overwrites an input element.
-kernel void q36_rmsnorm_fast(device const float *x [[buffer(0)]],
+kernel void q36_rmsnorm_fast(device const uint *q36_gate [[buffer(30)]],
+                             device const float *x [[buffer(0)]],
                              device const float *w [[buffer(1)]],
                              device float *y [[buffer(2)]],
                              constant q36_dense_args &p [[buffer(3)]],
                              uint row [[threadgroup_position_in_grid]],
                              ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (row >= p.rows) return;                 // uniform for the whole group
     device const float *xr = x + ulong(row) * p.in;
     device float *yr = y + ulong(row) * p.in;
@@ -128,7 +132,8 @@ kernel void q36_rmsnorm_fast(device const float *x [[buffer(0)]],
 // at a time, the sum of squares added by all of them (SIMD sums, then the 8 SIMD groups'
 // sums). One SIMD group took 50 us for a row of 2048 waiting on its loads. Needs dim % 4 == 0
 // and 16-byte aligned rows.
-kernel void q36_rmsnorm_wide(device const float *x [[buffer(0)]],
+kernel void q36_rmsnorm_wide(device const uint *q36_gate [[buffer(30)]],
+                             device const float *x [[buffer(0)]],
                              device const float *w [[buffer(1)]],
                              device float *y [[buffer(2)]],
                              constant q36_dense_args &p [[buffer(3)]],
@@ -136,6 +141,7 @@ kernel void q36_rmsnorm_wide(device const float *x [[buffer(0)]],
                              ushort tid [[thread_index_in_threadgroup]],
                              ushort sg [[simdgroup_index_in_threadgroup]],
                              ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     threadgroup float part[8];
     device const float4 *xr = (device const float4 *)(x + ulong(row) * p.in);
     device const float4 *w4 = (device const float4 *)w;
@@ -180,13 +186,15 @@ kernel void q36_dot_i8(device const char *q [[buffer(0)]],
 // share each input load and keep four rows of weights in flight. At the 35B model's decode shapes 15-28% less
 // GPU time than one output per SIMD group (2048 x 4096: 0.212 -> 0.152 ms; the head 10.6 -> 9.8 ms); eight
 // outputs were no faster.
-kernel void q36_dot_i8_r4(device const char *q [[buffer(0)]],
+kernel void q36_dot_i8_r4(device const uint *q36_gate [[buffer(30)]],
+                          device const char *q [[buffer(0)]],
                           device const float *sc [[buffer(1)]],
                           device const float *x [[buffer(2)]],
                           device float *y [[buffer(3)]],
                           constant q36_dense_args &p [[buffer(4)]],
                           uint z [[threadgroup_position_in_grid]],
                           ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     uint base = z * 4;
     if (base >= p.rows * p.out) return;
     uint row = base / p.out, o = base % p.out;
@@ -342,13 +350,15 @@ Q36_DOT_ROWS(q36_dot_i8_r8_rows, q36_dot_i8_r8_rows_n, 4)
 // Fast GEMV: four consecutive inputs per lane, with independent FMA chains.
 // Packed loads avoid imposing any alignment beyond that of the scalar input.
 // The reduction order differs from q36_dot_i8; the exact path keeps that kernel.
-kernel void q36_dot_i8_vec4(device const char *q [[buffer(0)]],
+kernel void q36_dot_i8_vec4(device const uint *q36_gate [[buffer(30)]],
+                            device const char *q [[buffer(0)]],
                             device const float *sc [[buffer(1)]],
                             device const float *x [[buffer(2)]],
                             device float *y [[buffer(3)]],
                             constant q36_dense_args &p [[buffer(4)]],
                             uint z [[threadgroup_position_in_grid]],
                             ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (z >= p.rows * p.out) return;
     uint row = z / p.out, o = z % p.out;
     device const char *qr = q + ulong(o) * p.in;
@@ -364,21 +374,25 @@ kernel void q36_dot_i8_vec4(device const char *q [[buffer(0)]],
 
 // mode 0: y = x * sigmoid(z) (attention output gate).
 // mode 1: y = x * silu(z)    (DeltaNet gated norm).
-kernel void q36_gate(device const float *x [[buffer(0)]],
+kernel void q36_gate(device const uint *q36_gate [[buffer(30)]],
+                     device const float *x [[buffer(0)]],
                      device const float *z [[buffer(1)]],
                      device float *y [[buffer(2)]],
                      constant q36_dense_args &p [[buffer(3)]],
                      uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (i >= p.n) return;
     float a = z[i];
     y[i] = x[i] * q36_sigmoid(a) * (p.mode ? a : 1.0f);
 }
 
-kernel void q36_add(device const float *x [[buffer(0)]],
+kernel void q36_add(device const uint *q36_gate [[buffer(30)]],
+                    device const float *x [[buffer(0)]],
                     device const float *r [[buffer(1)]],
                     device float *y [[buffer(2)]],
                     constant q36_dense_args &p [[buffer(3)]],
                     uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (i >= p.n) return;
     y[i] = x[i] + r[i];
 }
@@ -389,7 +403,8 @@ kernel void q36_add(device const float *x [[buffer(0)]],
 
 // Per (row, value head): the a/b projections, then decay = exp(-exp(A_log) *
 // softplus(a + dt_bias)) and beta = sigmoid(b).
-kernel void q36_dn_aux(device const float *x [[buffer(0)]],
+kernel void q36_dn_aux(device const uint *q36_gate [[buffer(30)]],
+                       device const float *x [[buffer(0)]],
                        device const float *a [[buffer(1)]],
                        device const float *b [[buffer(2)]],
                        device const float *alog [[buffer(3)]],
@@ -399,6 +414,7 @@ kernel void q36_dn_aux(device const float *x [[buffer(0)]],
                        constant q36_state_args &p [[buffer(7)]],
                        uint z [[threadgroup_position_in_grid]],
                        ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (z >= p.rows * p.vh) return;
     uint row = z / p.vh, h = z % p.vh;
     float av = 0, bv = 0;
@@ -457,13 +473,15 @@ kernel void q36_dn_aux4(device const float *x [[buffer(0)]],
 
 // Causal depthwise conv over the qkv projection, then SiLU. One thread per
 // channel walks the rows in order, so the history ring stays in step.
-kernel void q36_dn_conv(device const float *x [[buffer(0)]],
+kernel void q36_dn_conv(device const uint *q36_gate [[buffer(30)]],
+                        device const float *x [[buffer(0)]],
                         device const float *w [[buffer(1)]],
                         device float *ring [[buffer(2)]],
                         device float *y [[buffer(3)]],
                         constant q36_state_args &p [[buffer(4)]],
                         device float *snap [[buffer(5)]],
                         uint c [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (c >= p.convd) return;
     device float *hist = ring + ulong(c) * (p.convk - 1);
     device const float *wc = w + ulong(c) * p.convk;
@@ -506,11 +524,13 @@ kernel void q36_dn_conv(device const float *x [[buffer(0)]],
 
 // L2-normalize the q and k heads (q also takes the 1/sqrt(kdim) scale) and
 // copy v through, so the delta kernel reads one buffer.
-kernel void q36_dn_l2(device const float *x [[buffer(0)]],
+kernel void q36_dn_l2(device const uint *q36_gate [[buffer(30)]],
+                      device const float *x [[buffer(0)]],
                       device float *y [[buffer(1)]],
                       constant q36_state_args &p [[buffer(2)]],
                       uint z [[threadgroup_position_in_grid]],
                       ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (z >= p.rows * 2 * p.kh) return;
     uint row = z / (2 * p.kh), head = z % (2 * p.kh);
     ulong base = ulong(row) * p.convd + head * p.kd;
@@ -609,7 +629,8 @@ kernel void q36_dn_delta(device const float *qk [[buffer(0)]],
 // the same arithmetic, without the two 128-element private arrays and their
 // register pressure. The first pass never changes state, so the repeated
 // decay has identical operands. Each lane still owns one value column.
-kernel void q36_dn_delta_row(device const float *qk [[buffer(0)]],
+kernel void q36_dn_delta_row(device const uint *q36_gate [[buffer(30)]],
+                             device const float *qk [[buffer(0)]],
                              device const float *conv [[buffer(1)]],
                              device const float *g [[buffer(2)]],
                              device const float *beta [[buffer(3)]],
@@ -619,6 +640,7 @@ kernel void q36_dn_delta_row(device const float *qk [[buffer(0)]],
                              device float *snap [[buffer(7)]],
                              uint3 group [[threadgroup_position_in_grid]],
                              ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     uint v = group.x * 32 + lane, h = group.y;
     if (h >= p.vh || v >= p.vd) return;
     uint kh = q36_dn_kh(h, p.vh, p.kh, p.tiled);
@@ -651,7 +673,8 @@ kernel void q36_dn_delta_row(device const float *qk [[buffer(0)]],
 // two sums of each token are SIMD sums in plain float, not the exact kernel's
 // compensated serial sums. The state goes back as the high plane with a zero
 // low plane, which the exact kernel reads as the same values.
-kernel void q36_dn_scan(device const float *qk [[buffer(0)]],
+kernel void q36_dn_scan(device const uint *q36_gate [[buffer(30)]],
+                        device const float *qk [[buffer(0)]],
                         device const float *conv [[buffer(1)]],
                         device const float *g [[buffer(2)]],
                         device const float *beta [[buffer(3)]],
@@ -662,6 +685,7 @@ kernel void q36_dn_scan(device const float *qk [[buffer(0)]],
                         uint3 group [[threadgroup_position_in_grid]],
                         ushort sg [[simdgroup_index_in_threadgroup]],
                         ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     uint v0 = (group.x * 4 + sg) * 4, h = group.y;
     if (h >= p.vh || v0 >= p.vd) return;
     uint n = p.kd / 32, k0 = lane * n, kh = q36_dn_kh(h, p.vh, p.kh, p.tiled);
@@ -1013,13 +1037,15 @@ kernel void q36_dn_chunk_step(device const float *qk [[buffer(0)]],
 
 // The q projection interleaves query and gate per head (qd = 2*hd when the
 // output gate is on). Split them and copy k beside.
-kernel void q36_attn_split(device const float *q [[buffer(0)]],
+kernel void q36_attn_split(device const uint *q36_gate [[buffer(30)]],
+                           device const float *q [[buffer(0)]],
                            device float *query [[buffer(1)]],
                            device float *gate [[buffer(2)]],
                            device const float *k [[buffer(3)]],
                            device float *key [[buffer(4)]],
                            constant q36_state_args &p [[buffer(5)]],
                            uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (i >= p.rows * p.qh * p.hd) return;
     uint d = i % p.hd, h = (i / p.hd) % p.qh, row = i / (p.hd * p.qh);
     ulong off = (ulong(row) * p.qh + h) * p.qd + d;
@@ -1030,10 +1056,12 @@ kernel void q36_attn_split(device const float *q [[buffer(0)]],
 
 // Rotate the first `rotary` dims of each head in place, using a cos/sin table
 // the host computes in double precision (float angles drift at long positions).
-kernel void q36_attn_rope(device float *x [[buffer(0)]],
+kernel void q36_attn_rope(device const uint *q36_gate [[buffer(30)]],
+                          device float *x [[buffer(0)]],
                           device const float2 *rot [[buffer(1)]],
                           constant q36_state_args &p [[buffer(2)]],
                           uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     uint half_dim = p.rotary / 2;
     if (i >= p.rows * p.heads * half_dim) return;
     uint d = i % half_dim, h = (i / half_dim) % p.heads, row = i / (half_dim * p.heads);
@@ -1048,21 +1076,23 @@ kernel void q36_attn_rope(device float *x [[buffer(0)]],
 // KV is float, or half in fast mode (q36_kv_half): the fast attention kernels
 // read either; their sums stay in float.
 template <typename KV>
-kernel void q36_attn_kv(device const float *k [[buffer(0)]],
+kernel void q36_attn_kv(device const uint *q36_gate [[buffer(30)]],
+                        device const float *k [[buffer(0)]],
                         device const float *v [[buffer(1)]],
                         device KV *kc [[buffer(2)]],
                         device KV *vc [[buffer(3)]],
                         constant q36_state_args &p [[buffer(4)]],
                         uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (i >= p.rows * p.kv * p.hd) return;
     uint d = i % p.hd, h = (i / p.hd) % p.kv, row = i / (p.hd * p.kv);
     ulong dest = (ulong(h) * p.cap + p.pos + row) * p.hd + d;
     kc[dest] = KV(k[i]);
     vc[dest] = KV(v[i]);
 }
-template [[host_name("q36_attn_kv")]] kernel void q36_attn_kv<float>(device const float *, device const float *,
+template [[host_name("q36_attn_kv")]] kernel void q36_attn_kv<float>(device const uint *, device const float *, device const float *,
         device float *, device float *, constant q36_state_args &, uint);
-template [[host_name("q36_attn_kv_half")]] kernel void q36_attn_kv<half>(device const float *, device const float *,
+template [[host_name("q36_attn_kv_half")]] kernel void q36_attn_kv<half>(device const uint *, device const float *, device const float *,
         device half *, device half *, constant q36_state_args &, uint);
 
 // Kahan accumulation whose residual is rescaled with the running maximum.
@@ -1125,13 +1155,15 @@ kernel void q36_attn(device const float *q [[buffer(0)]],
 // group, each score exactly as q36_attn computes it (the lane's columns, fma
 // over j, simd_sum, scale). Grid: (positions / 32, KV heads) x (32 * heads
 // per KV head).
-kernel void q36_attn_scores(device const float *q [[buffer(0)]],
+kernel void q36_attn_scores(device const uint *q36_gate [[buffer(30)]],
+                            device const float *q [[buffer(0)]],
                             device const float *kc [[buffer(1)]],
                             device float *scores [[buffer(2)]],
                             constant q36_state_args &p [[buffer(3)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     uint kh = tg.y, group = p.qh / p.kv, h = kh * group + sg, n = p.pos + 1;
     if (kh >= p.kv || sg >= group) return;
     float qv[8];
@@ -1181,12 +1213,14 @@ kernel void q36_attn_scores(device const float *q [[buffer(0)]],
 // same bits as in q36_attn. One threadgroup per head, Q36_ATTN_THREADS threads.
 // Scratch: scores, then factors, then weights, each [heads][cap].
 #define Q36_ATTN_THREADS 256
-kernel void q36_attn_weights(device float *scores [[buffer(0)]],
+kernel void q36_attn_weights(device const uint *q36_gate [[buffer(30)]],
+                             device float *scores [[buffer(0)]],
                              constant q36_state_args &p [[buffer(1)]],
                              uint h [[threadgroup_position_in_grid]],
                              ushort tid [[thread_index_in_threadgroup]],
                              ushort sg [[simdgroup_index_in_threadgroup]],
                              ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     threadgroup float tops[Q36_ATTN_THREADS / 32];
     if (h >= p.qh) return;
     uint n = p.pos + 1, run = (n + Q36_ATTN_THREADS - 1) / Q36_ATTN_THREADS;
@@ -1223,13 +1257,15 @@ kernel void q36_attn_weights(device float *scores [[buffer(0)]],
 // 64 threads spread over the GPU's cores better: at 8192 positions on the M1
 // 1.70 -> 1.51 ms for scores, weights and values, the same bits.
 // Grid: (head_dim / 32, heads / 2) x 64.
-kernel void q36_attn_values(device const float *scores [[buffer(0)]],
+kernel void q36_attn_values(device const uint *q36_gate [[buffer(30)]],
+                            device const float *scores [[buffer(0)]],
                             device const float *vc [[buffer(1)]],
                             device float *out [[buffer(2)]],
                             constant q36_state_args &p [[buffer(3)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     uint h = tg.y * 2 + sg, kh = h / (p.qh / p.kv), d = tg.x * 32 + lane, n = p.pos + 1;
     if (h >= p.qh || d >= p.hd) return;
     ulong plane = ulong(p.qh) * p.cap;
@@ -1293,13 +1329,15 @@ inline float q36_router_row(device const char *qr, device const float *xr, uint 
     return acc;
 }
 
-kernel void q36_router_dot(device const char *q [[buffer(0)]],
+kernel void q36_router_dot(device const uint *q36_gate [[buffer(30)]],
+                           device const char *q [[buffer(0)]],
                            device const float *sc [[buffer(1)]],
                            device const float *x [[buffer(2)]],
                            device float *y [[buffer(3)]],
                            constant q36_dense_args &p [[buffer(4)]],
                            uint z [[thread_position_in_grid]]) {
 #pragma clang fp contract(off)
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (z >= p.rows * p.out) return;
     uint row = z / p.out, o = z % p.out;
     y[z] = q36_router_row(q + ulong(o) * p.in, x + ulong(row) * p.in, p.in) * sc[o];
@@ -1308,7 +1346,8 @@ kernel void q36_router_dot(device const char *q [[buffer(0)]],
 // Decode: the layer's router and the next layer's on its residual (the guess
 // of the experts to read ahead) in one dispatch. Each output waits only for
 // its loads and its chain of additions: side by side, not one after the other.
-kernel void q36_router_dot2(device const char *q [[buffer(0)]],
+kernel void q36_router_dot2(device const uint *q36_gate [[buffer(30)]],
+                            device const char *q [[buffer(0)]],
                             device const float *sc [[buffer(1)]],
                             device const float *x [[buffer(2)]],
                             device float *y [[buffer(3)]],
@@ -1319,6 +1358,7 @@ kernel void q36_router_dot2(device const char *q [[buffer(0)]],
                             device float *y2 [[buffer(8)]],
                             uint z [[thread_position_in_grid]]) {
 #pragma clang fp contract(off)
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (z >= 2 * p.out) return;
     if (z < p.out) y[z] = q36_router_row(q + ulong(z) * p.in, x, p.in) * sc[z];
     else y2[z - p.out] = q36_router_row(q2 + ulong(z - p.out) * p.in, x2, p.in) * sc2[z - p.out];
@@ -1439,13 +1479,15 @@ kernel void q36_router_select(device const float *prob [[buffer(0)]],
 
 // q36_rmsnorm, one threadgroup per row (in <= Q36_ROW_MAX).
 #define Q36_ROW_MAX 4096
-kernel void q36_rmsnorm_row(device const float *x [[buffer(0)]],
+kernel void q36_rmsnorm_row(device const uint *q36_gate [[buffer(30)]],
+                            device const float *x [[buffer(0)]],
                             device const float *w [[buffer(1)]],
                             device float *y [[buffer(2)]],
                             constant q36_dense_args &p [[buffer(3)]],
                             uint row [[threadgroup_position_in_grid]],
                             ushort tid [[thread_index_in_threadgroup]],
                             ushort nt [[threads_per_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     threadgroup float4 xs4[Q36_ROW_MAX / 4];
     threadgroup float scale;
     threadgroup float *xs = (threadgroup float *)xs4;
@@ -1477,7 +1519,8 @@ kernel void q36_rmsnorm_row(device const float *x [[buffer(0)]],
 // q36_router_softmax, one threadgroup per row (E <= Q36_ROW_MAX): the bias,
 // the maximum and the exponentials in parallel (a maximum does not depend on
 // the order), the sum on one thread in expert order.
-kernel void q36_router_softmax_row(device float *logits [[buffer(0)]],
+kernel void q36_router_softmax_row(device const uint *q36_gate [[buffer(30)]],
+                                   device float *logits [[buffer(0)]],
                                    device const float *bias [[buffer(1)]],
                                    device float *prob [[buffer(2)]],
                                    constant q36_router_args &p [[buffer(3)]],
@@ -1486,6 +1529,7 @@ kernel void q36_router_softmax_row(device float *logits [[buffer(0)]],
                                    ushort nt [[threads_per_threadgroup]],
                                    ushort sg [[simdgroup_index_in_threadgroup]],
                                    ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     threadgroup float vals[Q36_ROW_MAX];
     threadgroup float tops[32];
     threadgroup float total;
@@ -1517,7 +1561,8 @@ kernel void q36_router_softmax_row(device float *logits [[buffer(0)]],
 // q36_router_softmax_row in fast mode: the sum in parallel (SIMD sums, then the 8 SIMD groups'
 // in a fixed order) instead of on one thread in expert order, which took 20 us. Not the exact
 // order of additions.
-kernel void q36_router_softmax_fast(device float *logits [[buffer(0)]],
+kernel void q36_router_softmax_fast(device const uint *q36_gate [[buffer(30)]],
+                                    device float *logits [[buffer(0)]],
                                     device const float *bias [[buffer(1)]],
                                     device float *prob [[buffer(2)]],
                                     constant q36_router_args &p [[buffer(3)]],
@@ -1525,6 +1570,7 @@ kernel void q36_router_softmax_fast(device float *logits [[buffer(0)]],
                                     ushort tid [[thread_index_in_threadgroup]],
                                     ushort sg [[simdgroup_index_in_threadgroup]],
                                     ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     threadgroup float maxima[8], sums[8];
     if (row >= p.rows) return;
     device float *l = logits + ulong(row) * p.E, *pr = prob + ulong(row) * p.E;
@@ -1552,7 +1598,8 @@ kernel void q36_router_softmax_fast(device float *logits [[buffer(0)]],
 // probability, or the same one and a lower id), and that count is its place:
 // the experts and the order of the serial insertion. The sum and the weights
 // on one thread, in that order.
-kernel void q36_router_select_row(device const float *prob [[buffer(0)]],
+kernel void q36_router_select_row(device const uint *q36_gate [[buffer(30)]],
+                                  device const float *prob [[buffer(0)]],
                                   device int *ids [[buffer(1)]],
                                   device float *weights [[buffer(2)]],
                                   constant q36_router_args &p [[buffer(3)]],
@@ -1561,6 +1608,7 @@ kernel void q36_router_select_row(device const float *prob [[buffer(0)]],
                                   ushort nt [[threads_per_threadgroup]],
                                   ushort sg [[simdgroup_index_in_threadgroup]],
                                   ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     threadgroup float4 vals4[64];
     threadgroup float *vals = (threadgroup float *)vals4;
     threadgroup int chosen[8];
@@ -1621,7 +1669,8 @@ kernel void q36_router_select_row(device const float *prob [[buffer(0)]],
 
 // q36_shared_gate, one threadgroup per row (H <= Q36_ROW_MAX): the products
 // in parallel, rounded as in the serial loop, the ordered sum on one thread.
-kernel void q36_shared_gate_row(device const float *x [[buffer(0)]],
+kernel void q36_shared_gate_row(device const uint *q36_gate [[buffer(30)]],
+                                device const float *x [[buffer(0)]],
                                 device const float *w [[buffer(1)]],
                                 device float *gate [[buffer(2)]],
                                 constant q36_router_args &p [[buffer(3)]],
@@ -1629,6 +1678,7 @@ kernel void q36_shared_gate_row(device const float *x [[buffer(0)]],
                                 ushort tid [[thread_index_in_threadgroup]],
                                 ushort nt [[threads_per_threadgroup]]) {
 #pragma clang fp contract(off)
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     threadgroup float4 products4[Q36_ROW_MAX / 4];
     threadgroup float *products = (threadgroup float *)products4;
     if (row >= p.rows) return;
@@ -1654,11 +1704,13 @@ kernel void q36_shared_gate_row(device const float *x [[buffer(0)]],
 
 // h = silu(g) * u, in the historical division/multiplication order (it also
 // gives a finite zero when exp(-g) overflows).
-kernel void q36_silu_mul(device const float *u [[buffer(0)]],
+kernel void q36_silu_mul(device const uint *q36_gate [[buffer(30)]],
+                         device const float *u [[buffer(0)]],
                          device const float *g [[buffer(1)]],
                          device float *h [[buffer(2)]],
                          constant q36_dense_args &p [[buffer(3)]],
                          uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (i >= p.n) return;
     float v = g[i];
     h[i] = (v / (1.f + exp(-v))) * u[i];
@@ -1688,10 +1740,12 @@ kernel void q36_shared_gate(device const float *x [[buffer(0)]],
 }
 
 // x[row][i] *= s[row]
-kernel void q36_scale_rows(device float *x [[buffer(0)]],
+kernel void q36_scale_rows(device const uint *q36_gate [[buffer(30)]],
+                           device float *x [[buffer(0)]],
                            device const float *s [[buffer(1)]],
                            constant q36_router_args &p [[buffer(2)]],
                            uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (i >= p.rows * p.H) return;
     x[i] *= s[i / p.H];
 }
@@ -1769,11 +1823,14 @@ kernel void q36_expert_down(device const float *h [[buffer(0)]],
 // that holds expert key = base + id, present[key] says the entry is set. ids are the
 // router's choices in its order, so choice p is ids[p] and each is computed alone, as
 // q36_expert_gate_up and q36_expert_down compute it: the same bits. A choice whose id is
-// out of range or whose expert is not in the table writes 1 to status and nothing else.
+// out of range or whose expert is not in the table writes 1 to status[0], its layer
+// (base / E) to status[1], and nothing else. With the gate as status (q36_gpu_gate), every
+// kernel of the step encoded after it then does nothing.
 struct q36_slot_ref { device const uchar *w; };
 struct q36_expert_tab_args { uint H, I, K, rows, base, E; ulong scales; };
 
-kernel void q36_expert_gate_up_tab(device const float *x [[buffer(0)]],
+kernel void q36_expert_gate_up_tab(device const uint *q36_gate [[buffer(30)]],
+                                   device const float *x [[buffer(0)]],
                                    device const int *ids [[buffer(1)]],
                                    device float *h [[buffer(2)]],
                                    constant q36_expert_tab_args &p [[buffer(3)]],
@@ -1781,10 +1838,11 @@ kernel void q36_expert_gate_up_tab(device const float *x [[buffer(0)]],
                                    device const uchar *present [[buffer(5)]],
                                    device uint *status [[buffer(6)]],
                                    uint2 at [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (at.x >= p.I || at.y >= p.rows * p.K) return;
     int e = ids[at.y];
     uint choice = at.y;
-    if (e < 0 || uint(e) >= p.E || !present[p.base + uint(e)]) { status[0] = 1u; return; }
+    if (e < 0 || uint(e) >= p.E || !present[p.base + uint(e)]) { status[1] = p.base / p.E; status[0] = 1u; return; }
     device const uchar *w = table[p.base + uint(e)].w;
     device const float *sc = (device const float *)(w + p.scales);
     device const float *row = x + ulong(choice / p.K) * p.H;
@@ -1794,7 +1852,8 @@ kernel void q36_expert_gate_up_tab(device const float *x [[buffer(0)]],
     h[ulong(choice) * p.I + at.x] = z * u;
 }
 
-kernel void q36_expert_down_tab(device const float *h [[buffer(0)]],
+kernel void q36_expert_down_tab(device const uint *q36_gate [[buffer(30)]],
+                                device const float *h [[buffer(0)]],
                                 device const int *ids [[buffer(1)]],
                                 device float *y [[buffer(2)]],
                                 constant q36_expert_tab_args &p [[buffer(3)]],
@@ -1802,10 +1861,11 @@ kernel void q36_expert_down_tab(device const float *h [[buffer(0)]],
                                 device const uchar *present [[buffer(5)]],
                                 device uint *status [[buffer(6)]],
                                 uint2 at [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (at.x >= p.H || at.y >= p.rows * p.K) return;
     int e = ids[at.y];
     uint choice = at.y;
-    if (e < 0 || uint(e) >= p.E || !present[p.base + uint(e)]) { status[0] = 1u; return; }
+    if (e < 0 || uint(e) >= p.E || !present[p.base + uint(e)]) { status[1] = p.base / p.E; status[0] = 1u; return; }
     device const uchar *w = table[p.base + uint(e)].w;
     device const float *sc = (device const float *)(w + p.scales);
     ulong n = ulong(p.H) * p.I;
@@ -1815,13 +1875,15 @@ kernel void q36_expert_down_tab(device const float *h [[buffer(0)]],
 // out[row][i] = residual[row][i] + (sum_k weight[row][k] * y[row][k][i]) + shared[row][i],
 // in exactly that association and in the router's order of k, whatever order
 // the experts were computed in.
-kernel void q36_expert_sum(device const float *y [[buffer(0)]],
+kernel void q36_expert_sum(device const uint *q36_gate [[buffer(30)]],
+                           device const float *y [[buffer(0)]],
                            device const float *weights [[buffer(1)]],
                            device const float *shared [[buffer(2)]],
                            device const float *residual [[buffer(3)]],
                            device float *out [[buffer(4)]],
                            constant q36_expert_args &p [[buffer(5)]],
                            uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (i >= p.rows * p.H) return;
     uint row = i / p.H, o = i % p.H;
     float sum = 0;
@@ -2586,7 +2648,8 @@ kernel void q36_expert_down_mm4(device const float *hin [[buffer(0)]],
 // each. The 32-column input panels use the same blocked layout as prefill.
 // Grid (ceil(n/64), kv), 128 threads, (64+8)*32 floats of shared memory.
 template <typename KV>
-kernel void q36_attn_gqa_qk(device const float *q [[buffer(0)]],
+kernel void q36_attn_gqa_qk(device const uint *q36_gate [[buffer(30)]],
+                            device const float *q [[buffer(0)]],
                             device const KV *kc [[buffer(1)]],
                             device float *s [[buffer(2)]],
                             constant q36_state_args &p [[buffer(3)]],
@@ -2594,6 +2657,7 @@ kernel void q36_attn_gqa_qk(device const float *q [[buffer(0)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             ushort tid [[thread_index_in_threadgroup]],
                             ushort sg [[simdgroup_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     const uint kh = tg.y, t0 = tg.x * 64, n = p.pos + 1;
     if (kh >= p.kv || t0 >= n) return;
     threadgroup float *sk = shared, *sq = shared + 64 * 32;
@@ -2636,20 +2700,22 @@ kernel void q36_attn_gqa_qk(device const float *q [[buffer(0)]],
         if (t0 + t < n) s[ulong(kh * 8 + h) * p.cap + t0 + t] = shared[e] * scale;
     }
 }
-template [[host_name("q36_attn_gqa_qk")]] kernel void q36_attn_gqa_qk<float>(device const float *, device const float *,
+template [[host_name("q36_attn_gqa_qk")]] kernel void q36_attn_gqa_qk<float>(device const uint *, device const float *, device const float *,
         device float *, constant q36_state_args &, threadgroup float *, uint2, ushort, ushort);
-template [[host_name("q36_attn_gqa_qk_half")]] kernel void q36_attn_gqa_qk<half>(device const float *, device const half *,
+template [[host_name("q36_attn_gqa_qk_half")]] kernel void q36_attn_gqa_qk<half>(device const uint *, device const float *, device const half *,
         device float *, constant q36_state_args &, threadgroup float *, uint2, ushort, ushort);
 
 // One full threadgroup per head; the two reductions use distinct shared
 // arrays so a sum store cannot race another thread's read of the maxima.
 // Grid qh, 256 threads. Probabilities overwrite the scores in place.
-kernel void q36_attn_gqa_softmax(device float *s [[buffer(0)]],
+kernel void q36_attn_gqa_softmax(device const uint *q36_gate [[buffer(30)]],
+                                 device float *s [[buffer(0)]],
                                  constant q36_state_args &p [[buffer(1)]],
                                  uint h [[threadgroup_position_in_grid]],
                                  ushort tid [[thread_index_in_threadgroup]],
                                  ushort sg [[simdgroup_index_in_threadgroup]],
                                  ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     threadgroup float maxima[8], sums[8];
     if (h >= p.qh) return;
     const uint n = p.pos + 1;
@@ -2679,13 +2745,15 @@ kernel void q36_attn_gqa_softmax(device float *s [[buffer(0)]],
 // Each KV panel is loaded once into shared memory for all eight heads.
 // Grid (hd/64, ceil(n/256), kv), 128 threads, (64+8)*32 shared floats.
 template <typename KV>
-kernel void q36_attn_gqa_pv(device float *s [[buffer(0)]],
+kernel void q36_attn_gqa_pv(device const uint *q36_gate [[buffer(30)]],
+                            device float *s [[buffer(0)]],
                             device const KV *vc [[buffer(1)]],
                             constant q36_state_args &p [[buffer(2)]],
                             threadgroup float *shared [[threadgroup(0)]],
                             uint3 tg [[threadgroup_position_in_grid]],
                             ushort tid [[thread_index_in_threadgroup]],
                             ushort sg [[simdgroup_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     const uint kh = tg.z, d0 = tg.x * 64, t0 = tg.y * Q36_GQA_PART, n = p.pos + 1;
     if (kh >= p.kv || d0 >= p.hd || t0 >= n) return;
     threadgroup float *sv = shared, *sp = shared + 64 * 32;
@@ -2724,16 +2792,18 @@ kernel void q36_attn_gqa_pv(device float *s [[buffer(0)]],
     simdgroup_store(acc0, dst, p.hd);
     simdgroup_store(acc1, dst + 8, p.hd);
 }
-template [[host_name("q36_attn_gqa_pv")]] kernel void q36_attn_gqa_pv<float>(device float *, device const float *,
+template [[host_name("q36_attn_gqa_pv")]] kernel void q36_attn_gqa_pv<float>(device const uint *, device float *, device const float *,
         constant q36_state_args &, threadgroup float *, uint3, ushort, ushort);
-template [[host_name("q36_attn_gqa_pv_half")]] kernel void q36_attn_gqa_pv<half>(device float *, device const half *,
+template [[host_name("q36_attn_gqa_pv_half")]] kernel void q36_attn_gqa_pv<half>(device const uint *, device float *, device const half *,
         constant q36_state_args &, threadgroup float *, uint3, ushort, ushort);
 
 // All partials contain globally normalized probabilities; simply add them.
-kernel void q36_attn_gqa_reduce(device const float *s [[buffer(0)]],
+kernel void q36_attn_gqa_reduce(device const uint *q36_gate [[buffer(30)]],
+                                device const float *s [[buffer(0)]],
                                 device float *out [[buffer(1)]],
                                 constant q36_state_args &p [[buffer(2)]],
                                 uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     const uint width = p.qh * p.hd, parts = (p.pos + Q36_GQA_PART) / Q36_GQA_PART;
     if (i >= width) return;
     device const float *part = s + ulong(p.qh) * p.cap + i;
