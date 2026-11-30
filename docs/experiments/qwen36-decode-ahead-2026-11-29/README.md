@@ -6,7 +6,7 @@ so that the CPU can read the router's choices and hand the experts' slots to the
 `QWEN36_DECODE_AHEAD=1` removes those waits where it can be done without a miss to stop
 for: with every routed expert in the cache, the kernels find a slot by its GPU address in a
 table, the step is encoded whole and waits once
-([qwen36-metal.md](../../qwen36-metal.md#a-decode-step-in-one-batch-qwen36_decode_ahead1)).
+([qwen36-metal.md](../../qwen36-metal.md#a-decode-step-ahead-of-its-routers-qwen36_decode_ahead)).
 
 Result: **43.35 against 26.74 tok/s (+62%), the same tokens and the same logits, bit for
 bit.** A step takes 20.6 ms instead of 33.9. It holds 22.4 GB instead of 18.7 and starts 8 s

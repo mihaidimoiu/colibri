@@ -342,38 +342,50 @@ starts in 4 s instead of 100. The copy takes 129 MB (66 MB in fast mode), from
 the first request on. `COLI_KV_PREFIX=0` turns it off with the rest of the
 prompt reuse.
 
-## A decode step in one batch (`QWEN36_DECODE_AHEAD=1`)
+## A decode step ahead of its routers (`QWEN36_DECODE_AHEAD`)
 
 A decode step waits for the GPU at every layer: the CPU reads which experts the router
 chose, finds their slots in the cache and hands them to the experts' kernels. On a 32 GB
-M1 Max the GPU works 19.6 ms of such a step's 36 and waits the rest
+M1 Max the GPU works 19.6 ms of such a step's 36 and waits the rest, 42 times a step
 ([the measurement](experiments/qwen36-decode-wait-2026-11-29/README.md)).
 
-With every routed expert in the cache there is nothing to look up or to read, and
-`QWEN36_DECODE_AHEAD=1` encodes the step whole: the experts' kernels
-(`q36_expert_gate_up_tab`, `q36_expert_down_tab`) find a slot by its GPU address in a
-table of the model's experts, so every layer is encoded before the first has run and the
-step waits once, at its end. Each choice is computed alone and summed in the router's
-order, as in a step that waits: the logits are the same bits, in exact and in fast mode
-(`make test-qwen36-graph METAL=1` holds it to that).
+`QWEN36_DECODE_AHEAD=1` lets the experts' kernels (`q36_expert_gate_up_tab`,
+`q36_expert_down_tab`) find a slot themselves, by its GPU address in a table of the model's
+experts, so a layer's experts are encoded before its router has run. Each choice is
+computed alone and summed in the router's order, as in a step that waits: the logits are
+the same bits, in exact and in fast mode, and the cache counts the same hits and misses
+(`make test-qwen36-graph METAL=1` holds it to that). How far ahead depends on the cache:
 
-| Qwen3.6-35B-A3B, 32 GB M1 Max, every expert cached | a wait a layer | one batch |
-|---|---|---|
-| 1,024 tokens after a 476-token prompt, median of 4 | 26.7 tok/s | 43.3 tok/s |
-| a decode step | 32.4 to 50.7 ms | 20.4 to 20.9 ms |
-| peak memory footprint | 18.7 GB | 22.4 GB |
-| the start | 3.4 s | 11 to 13 s |
+- **Every expert in the cache: a step is one batch.** Nothing can be missing, so the
+  step is encoded whole and waits once. `QWEN_EXPERT_CACHE_BYTES` must hold them all
+  (18133549056 for the 35B model's container; the start line gives the number); those not
+  cached are read at the start, 18 GB in 8 to 13 s here, and all stay in memory.
+- **A smaller cache: a window of layers at a time.** The layers go out together until a
+  choice finds no slot. That kernel sets a gate (two words every batch binds) with its
+  layer, and every kernel of the step encoded after it returns at once, so the state is as
+  that layer's router left it. After the window's wait the CPU takes that layer's experts
+  as a step that waits does (the missing ones read from disk) and sends the next window.
+  The window ends at the first layer that has stopped a step more often than not lately,
+  at 8 layers at most; `QWEN36_DECODE_AHEAD=N` (N > 1) fixes it at N layers. Every kernel
+  a decode step uses checks the gate; one that does not, encoded in a window, turns the
+  mode off with a line naming it.
 
-([the record](experiments/qwen36-decode-ahead-2026-11-29/README.md)). It is a mode for a
-machine with the memory for the whole model, which is what the cache otherwise saves:
+| Qwen3.6-35B-A3B, 32 GB M1 Max, 1,024 tokens, median of 4 | a wait a layer | ahead | waits a step | footprint |
+|---|---|---|---|---|
+| default cache, 8 GiB | 25.7 tok/s | 26.6 tok/s (+3.4%) | 42 → 16 | 12.7 GB |
+| 12 GiB | 25.3 tok/s | 31.9 tok/s (+26%) | 42 → 7.7 | 16.9 GB |
+| every expert, 18 GiB | 26.7 tok/s | 43.3 tok/s (+62%) | 42 → 2 | 18.7 → 22.4 GB |
 
-- The cache must hold every expert: `QWEN_EXPERT_CACHE_BYTES` at least their size
-  (18133549056 for the 35B model's container; the line that turns the mode off gives the
-  number). Those not in the cache are read at the start, 18 GB in 8 to 13 s here, and all
-  of them stay in memory: on the 32 GB machine, with other programs open, a run pushed
-  0.2 to 1.6 GB of them into swap.
-- The slots must be cut from heaps (the default, `QWEN36_SLOT_HEAP`), which a residency
-  set keeps in memory for the kernels: Metal 3 and macOS 15.
+([every expert](experiments/qwen36-decode-ahead-2026-11-29/README.md),
+[a smaller cache](experiments/qwen36-decode-ahead-window-2026-11-30/README.md)). The
+larger the cache, the more it gains: a miss stops a window, and the layers encoded behind
+it still start their kernels only to return (about 3 ms a step on the GPU at 8 GiB, where
+a step misses almost ten times). Without the mode a larger cache gains nothing here.
+
+Where it does not run:
+
+- The table needs Metal 3, macOS 15 and the slots cut from heaps (the default,
+  `QWEN36_SLOT_HEAP`), which a residency set keeps in memory for the kernels.
 - Plain decode steps only. A prompt and an embedding run as before. It is off, with a line
   that says why, for a GGUF (its experts have kernels of their own), with the MTP head (a
   verify is not chained; `QWEN36_MTP=0` runs without the head), with `QWEN36_FAST_EXPERTS`
@@ -381,7 +393,7 @@ machine with the memory for the whole model, which is what the cache otherwise s
   request with `DUMP_LAYERS` decodes with a wait a layer.
 - A router that chose no valid expert (non-finite logits), which a step that waits mends
   on the CPU with a line, ends the run here with one.
-- The expert cache's hit rate counts the experts read at the start as misses.
+- With every expert cached, the hit rate counts the experts read at the start as misses.
 
 ## Speculative decoding
 
