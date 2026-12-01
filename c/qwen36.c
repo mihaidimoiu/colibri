@@ -5349,6 +5349,8 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
         qwen_expert_file_open(m, snap);
         qwen36_graph_mtp_load(m);
         if (!qwen_global_cache_init(m) || !qg_create(m)) exit(1);
+        if (q36_slot_residency())   /* the cache's heaps kept resident for the queue (QWEN36_SLOT_RESIDENCY) */
+            fprintf(stderr, "[qwen36-metal] expert cache: its heaps kept resident for the GPU queue\n");
         qwen_prefetch_open(m);
         if (qg_chain_wanted()) qg_chain_prepare(m, m->graph);
         m->dense_load_s += now_s() - built;

@@ -305,6 +305,7 @@ q36_tensor *q36_tensor_new(size_t bytes) {
 static NSMutableArray<id<MTLHeap>> *g_pool;
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_pool_on = -1;
+static id g_slot_residency;                     /* MTLResidencySet: q36_slot_table_commit */
 
 q36_tensor *q36_tensor_new_pooled(size_t bytes) {
     if (!g_device || !bytes) return NULL;
@@ -316,6 +317,7 @@ q36_tensor *q36_tensor_new_pooled(size_t bytes) {
     @autoreleasepool {
         const MTLResourceOptions options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> buffer = nil;
+        int grown = 0;
         pthread_mutex_lock(&g_pool_lock);
         if (!g_pool) g_pool = [NSMutableArray array];
         /* the newest heap first: the ones before it are full but for what was freed */
@@ -331,9 +333,11 @@ q36_tensor *q36_tensor_new_pooled(size_t bytes) {
             if (heap) {
                 [g_pool addObject:heap];
                 buffer = [heap newBufferWithLength:bytes options:options];
+                grown = 1;
             }
         }
         pthread_mutex_unlock(&g_pool_lock);
+        if (grown && g_slot_residency) q36_slot_table_commit();    /* the new heap resident with the others */
         if (!buffer) return q36_tensor_new(bytes);   /* no heap to be had: a buffer of its own */
         memset(buffer.contents, 0, bytes);
         return q36_tensor_make(buffer, 0, bytes);
@@ -1513,8 +1517,7 @@ int q36_expert_sum(q36_tensor *out, q36_tensor *y, q36_tensor *weights, q36_tens
  * run. A slot must come from the pool's heaps (q36_tensor_new_pooled): the heaps are
  * what is kept resident for the kernels, in a residency set on the queue (macOS 15),
  * since nothing binds a slot's buffer. */
-static id g_slot_residency;                     /* MTLResidencySet */
-static NSUInteger g_slot_heaps;                 /* the pool's heaps it holds */
+static NSUInteger g_slot_heaps;                 /* the pool's heaps g_slot_residency holds */
 
 int q36_slot_table_supported(void) {
     if (!g_device || g_pool_on == 0) return 0;
@@ -1546,6 +1549,7 @@ uint64_t q36_slot_address(q36_tensor *slot) {
 
 /* After the table is filled: every heap of the pool resident for the queue's batches. */
 int q36_slot_table_commit(void) {
+    if (!q36_slot_table_supported()) return 0;
     if (@available(macOS 15.0, *)) {
         @autoreleasepool {
             pthread_mutex_lock(&g_pool_lock);
@@ -1573,6 +1577,18 @@ int q36_slot_table_commit(void) {
         }
     }
     return 0;
+}
+
+/* The pool's heaps resident for the queue whether or not a table reads them
+ * (QWEN36_SLOT_RESIDENCY, on unless 0). A step that waits binds its slots batch by batch,
+ * and with nothing asking for them to stay, macOS made the heaps resident again for each
+ * batch: under memory pressure 4 to 239 ms a decode step on a GGUF, against 1 ms with the set
+ * (docs/experiments/qwen36-gguf-decode-ahead-2026-12-01). Returns 1 when the set holds
+ * them. */
+int q36_slot_residency(void) {
+    const char *e = getenv("QWEN36_SLOT_RESIDENCY");
+    if (e && *e == '0') return 0;
+    return q36_slot_table_commit();
 }
 
 static int q36_experts_tab(int kernel, q36_tensor *out, uint64_t out_bytes, q36_tensor *in, uint64_t in_bytes,

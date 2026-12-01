@@ -203,6 +203,8 @@ const char *q36_gpu_gate_violation(void);
 int q36_slot_table_supported(void);
 int q36_slot_table_set(q36_tensor *table, q36_tensor *present, size_t key, q36_tensor *slot);
 int q36_slot_table_commit(void);
+/* The pool's heaps resident for the queue without a table (QWEN36_SLOT_RESIDENCY, on unless 0). */
+int q36_slot_residency(void);
 uint64_t q36_slot_address(q36_tensor *slot);
 int q36_expert_gate_up_tab(q36_tensor *h, q36_tensor *x, q36_tensor *ids, q36_tensor *table, q36_tensor *present,
                            q36_tensor *status, int base, int experts, int rows, int hidden, int inter, int topk,

@@ -863,6 +863,21 @@ class Qwen36GraphTest(GraphRuns):
         large = self.run_engine(PROMPT, 24, STREAM_CACHE, plain, {"QWEN36_DECODE_AHEAD": "4"})
         self.assertLess(float(re.search(r"in ([0-9.]+) batches each", large["stderr"]).group(1)), LAYERS)
 
+    def test_slot_residency(self):
+        """QWEN36_SLOT_RESIDENCY (on unless 0): the expert cache's heaps kept resident for the queue, with a line;
+        a step that waits decodes the same logits with it and without it."""
+        self.graph()
+        base = {"QWEN36_DECODE_AHEAD": "0", "DUMP_LAYERS": None}
+        on = self.run_engine(PROMPT, 8, SMALL_CACHE, base)
+        off = self.run_engine(PROMPT, 8, SMALL_CACHE, base, {"QWEN36_SLOT_RESIDENCY": "0"})
+        self.assertEqual((on["code"], off["code"]), (0, 0), on["stderr"][-3000:])
+        line = "[qwen36-metal] expert cache: its heaps kept resident for the GPU queue"
+        self.assertNotIn(line, off["stderr"])
+        if line not in on["stderr"]:
+            self.skipTest("no residency set on this system")
+        for key in ("logits", "stdout"):
+            self.assertEqual(on[key], off[key], key)
+
     def test_a_decode_step_in_one_batch_in_a_session(self):
         """Turns of a serve session with QWEN36_DECODE_AHEAD (the default) answer as without it."""
         self.graph()
