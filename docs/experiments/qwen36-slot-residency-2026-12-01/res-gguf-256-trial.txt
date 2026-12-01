@@ -1,0 +1,176 @@
+--- res-gguf-256-02-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/compare/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf: 1 file(s), 733 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248320 pieces (max id 248319) from $HOME/colibri-models/compare/q36-gguf/tokenizer.json
+[enc] prompt tokens: 476 | generating 256 new tokens
+[gguf] qwen35moe: 40 layers (10 attention), hidden 2048, 256 experts top-8, inter 512, vocab 248320, DeltaNet v/k heads 32/16
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q5_K, 1.95 MB per expert at most
+[qwen-cache] global_bytes=12883427328 slots=6316 slot_bytes=2039808 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=mapped kv=half (1910087680 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36-metal] GGUF: the dense matrices read in place as the file's ggml blocks, and the routed experts as its blocks too (layer 0: gate Q4_K, up Q4_K, down Q5_K), with no second quantization
+[qwen36-metal] expert cache: its heaps kept resident for the GPU queue
+resident weights loaded in 0.1s | RSS after load: 0.37 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36-metal] GGUF: the dense matrices locked in memory (1914208256 bytes) from each prompt to the decode step after it
+
+TTFT: 2.419 s (time to first token)
+[wait-stats] 255 plain decode steps: 36.10 ms a step | GPU busy 22.57 | CPU blocked on the GPU 30.01 in 42.0 waits | CPU not blocked 6.09 | GPU idle 13.53 | kernel 2.55 | 87.3 batches a step
+
+PEAK RSS: 13.96 GB
+Expert cache hit rate: 90.1% (hit=79626 miss=8733)
+Speed: 21.74 tok/s (11.8s for 256 tokens)
+[qwen36-metal] GGUF: 85598 products with the file's dense matrices and 24832 with its routed experts ran on the GPU
+[qwen36-metal] GGUF: the dense matrices locked for 1 prompts, unlocked after 1 first decode steps and at the end of 0 requests; 0 still locked at exit
+       12.17 real         1.69 user         7.52 sys
+         14992965632  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              941870  page reclaims
+                 362  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 199  voluntary context switches
+              294985  involuntary context switches
+         41365417071  instructions retired
+         27504525055  cycles elapsed
+         13897087808  peak memory footprint
+exit=0
+--- res-gguf-256-03-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/compare/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf: 1 file(s), 733 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248320 pieces (max id 248319) from $HOME/colibri-models/compare/q36-gguf/tokenizer.json
+[enc] prompt tokens: 476 | generating 256 new tokens
+[gguf] qwen35moe: 40 layers (10 attention), hidden 2048, 256 experts top-8, inter 512, vocab 248320, DeltaNet v/k heads 32/16
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q5_K, 1.95 MB per expert at most
+[qwen-cache] global_bytes=12883427328 slots=6316 slot_bytes=2039808 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=mapped kv=half (1910087680 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36-metal] GGUF: the dense matrices read in place as the file's ggml blocks, and the routed experts as its blocks too (layer 0: gate Q4_K, up Q4_K, down Q5_K), with no second quantization
+[qwen36-metal] expert cache: its heaps kept resident for the GPU queue
+resident weights loaded in 0.1s | RSS after load: 0.37 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36-metal] GGUF: the dense matrices locked in memory (1914208256 bytes) from each prompt to the decode step after it
+
+TTFT: 2.364 s (time to first token)
+[wait-stats] 255 plain decode steps: 35.39 ms a step | GPU busy 22.00 | CPU blocked on the GPU 29.39 in 42.0 waits | CPU not blocked 6.00 | GPU idle 13.39 | kernel 2.47 | 87.3 batches a step
+
+PEAK RSS: 13.97 GB
+Expert cache hit rate: 90.1% (hit=79626 miss=8733)
+Speed: 22.19 tok/s (11.5s for 256 tokens)
+[qwen36-metal] GGUF: 85598 products with the file's dense matrices and 24832 with its routed experts ran on the GPU
+[qwen36-metal] GGUF: the dense matrices locked for 1 prompts, unlocked after 1 first decode steps and at the end of 0 requests; 0 still locked at exit
+       11.92 real         1.69 user         7.43 sys
+         14999404544  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              942404  page reclaims
+                 353  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 178  voluntary context switches
+              290867  involuntary context switches
+         41027941975  instructions retired
+         27281256109  cycles elapsed
+         13896219480  peak memory footprint
+exit=0
+--- res-gguf-256-06-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/compare/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf: 1 file(s), 733 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248320 pieces (max id 248319) from $HOME/colibri-models/compare/q36-gguf/tokenizer.json
+[enc] prompt tokens: 476 | generating 256 new tokens
+[gguf] qwen35moe: 40 layers (10 attention), hidden 2048, 256 experts top-8, inter 512, vocab 248320, DeltaNet v/k heads 32/16
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q5_K, 1.95 MB per expert at most
+[qwen-cache] global_bytes=12883427328 slots=6316 slot_bytes=2039808 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=mapped kv=half (1910087680 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36-metal] GGUF: the dense matrices read in place as the file's ggml blocks, and the routed experts as its blocks too (layer 0: gate Q4_K, up Q4_K, down Q5_K), with no second quantization
+[qwen36-metal] expert cache: its heaps kept resident for the GPU queue
+resident weights loaded in 0.1s | RSS after load: 0.37 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36-metal] GGUF: the dense matrices locked in memory (1914208256 bytes) from each prompt to the decode step after it
+
+TTFT: 2.414 s (time to first token)
+[wait-stats] 255 plain decode steps: 35.46 ms a step | GPU busy 22.03 | CPU blocked on the GPU 29.33 in 42.0 waits | CPU not blocked 6.13 | GPU idle 13.43 | kernel 2.48 | 87.3 batches a step
+
+PEAK RSS: 13.96 GB
+Expert cache hit rate: 90.1% (hit=79626 miss=8733)
+Speed: 22.05 tok/s (11.6s for 256 tokens)
+[qwen36-metal] GGUF: 85598 products with the file's dense matrices and 24832 with its routed experts ran on the GPU
+[qwen36-metal] GGUF: the dense matrices locked for 1 prompts, unlocked after 1 first decode steps and at the end of 0 requests; 0 still locked at exit
+       12.05 real         1.68 user         7.51 sys
+         14992703488  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              941566  page reclaims
+                 790  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 358  voluntary context switches
+              292300  involuntary context switches
+         41293699594  instructions retired
+         27520662191  cycles elapsed
+         13896383272  peak memory footprint
+exit=0
+--- res-gguf-256-07-T.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/compare/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf: 1 file(s), 733 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 248320 pieces (max id 248319) from $HOME/colibri-models/compare/q36-gguf/tokenizer.json
+[enc] prompt tokens: 476 | generating 256 new tokens
+[gguf] qwen35moe: 40 layers (10 attention), hidden 2048, 256 experts top-8, inter 512, vocab 248320, DeltaNet v/k heads 32/16
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q5_K, 1.95 MB per expert at most
+[qwen-cache] global_bytes=12883427328 slots=6316 slot_bytes=2039808 decode_policy=expected-reuse
+[qwen36-metal] graph ready on Apple M1 Max: rows<=1024 dense=mapped kv=half (1910087680 bytes mapped); the experts in the global cache, not in the per-layer one
+[qwen36-metal] GGUF: the dense matrices read in place as the file's ggml blocks, and the routed experts as its blocks too (layer 0: gate Q4_K, up Q4_K, down Q5_K), with no second quantization
+[qwen36-metal] expert cache: its heaps kept resident for the GPU queue
+resident weights loaded in 0.1s | RSS after load: 0.37 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36-metal] GGUF: the dense matrices locked in memory (1914208256 bytes) from each prompt to the decode step after it
+
+TTFT: 2.392 s (time to first token)
+[wait-stats] 255 plain decode steps: 35.76 ms a step | GPU busy 22.50 | CPU blocked on the GPU 29.78 in 42.0 waits | CPU not blocked 5.98 | GPU idle 13.25 | kernel 2.49 | 87.3 batches a step
+
+PEAK RSS: 13.98 GB
+Expert cache hit rate: 90.1% (hit=79626 miss=8733)
+Speed: 21.96 tok/s (11.7s for 256 tokens)
+[qwen36-metal] GGUF: 85598 products with the file's dense matrices and 24832 with its routed experts ran on the GPU
+[qwen36-metal] GGUF: the dense matrices locked for 1 prompts, unlocked after 1 first decode steps and at the end of 0 requests; 0 still locked at exit
+       12.06 real         1.69 user         7.48 sys
+         15008006144  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              941606  page reclaims
+                 349  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 172  voluntary context switches
+              293119  involuntary context switches
+         41213520157  instructions retired
+         27433676193  cycles elapsed
+         13896661752  peak memory footprint
+exit=0

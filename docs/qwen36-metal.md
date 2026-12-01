@@ -199,7 +199,13 @@ answers 36 chat requests 31% faster
 ([the record](experiments/qwen36-server-cache-2026-11-28/README.md)). When the
 system has less memory free than the cache takes, it finds the rest while the
 cache fills, and a short answer is then 6 to 11% slower than on the default; with
-the memory free it is not. With
+the memory free it is not. The heaps are kept resident for the GPU queue in a
+residency set (macOS 15, `QWEN36_SLOT_RESIDENCY=0` turns it off): without it macOS
+made them resident again for each batch, which a decode step that waits pays at
+every one of its 87 batches, 3.5 to 7.5 ms a step on the container and up to
+239 ms on a GGUF under memory pressure. With it, 28.7 against 25.3 tok/s on the
+container and 22.0 against 9.9 on the GGUF with 12 GiB and a step that waits, the
+same logits ([the record](experiments/qwen36-slot-residency-2026-12-01/README.md)). With
 `QWEN36_PREFETCH=1` eight more expert slots sit beside the cache (14.2 MB on
 the 35B model, see below).
 

@@ -35,6 +35,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `COLI_METAL=0`. In exact mode the vectors are the CPU engine's within 2e-4.
 - **`colibri.instruction` on `/v1/embeddings`**: a task description written before each text
   input (`Instruct: <task>\nQuery: <input>`).
+- **Qwen3.6's Metal graph keeps its expert cache resident for the GPU queue** (a residency set,
+  macOS 15; `QWEN36_SLOT_RESIDENCY=0` turns it off). A decode step that waits at every layer
+  (the MTP head, `QWEN36_DECODE_AHEAD=0`) paid macOS making the cache's heaps resident again at
+  each of its batches: with 12 GiB on a 32 GB M1 Max 28.7 against 25.3 tok/s on the container
+  and 22.0 against 9.9 on a GGUF, the same logits. A step ahead stays faster with the set in
+  both: 36.6 against 28.7 tok/s on the container, 30.0 against 26.6 on the GGUF
+  ([the record](docs/experiments/qwen36-slot-residency-2026-12-01/README.md)).
 - **`QWEN36_EXPERT_NOCACHE=1`** (Metal graph on macOS): experts read past the file cache.
   Measured with every expert cached on a 32 GB M1 Max: no change, so it is off
   ([the record](docs/experiments/qwen36-vs-llamacpp-2026-11-29/README.md), which also has

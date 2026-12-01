@@ -1,0 +1,83 @@
+{
+ "version": 1,
+ "hypothesis": "With a 12 GiB expert cache on a 32 GB M1 Max, sending a decode step of qwen36 Metal graph out a window of layers at a time (QWEN36_DECODE_AHEAD=1) instead of waiting at every layer, the residency set on in both, makes the 1,024 tokens after a 476-token prompt at least 3% faster on the GGUF, with the same tokens.",
+ "commit": "dd4be6bf5c996c8fd399b16c6c1ae20c087f4f1a",
+ "model": "unsloth's Qwen3.6-35B-A3B-UD-Q4_K_M.gguf (22,134,528,992 bytes) on the internal SSD, through a colibri-gguf-v1 folder of links (mode link)",
+ "command": "make -C c qwen36 METAL=1; every run: /usr/bin/time -l env -i PATH=/usr/bin:/bin HOME=$HOME SNAP=$SNAP N_NEW=1024 QWEN36_MTP=0 QWEN36_PROMPT_ROWS=1024 QWEN36_WAIT_STATS=1 QWEN_EXPERT_CACHE_BYTES=12884901888 <arm> ./qwen36 8 8 prompt.txt (driver.sh, series ahead-gguf-1024)",
+ "prompt_hash": "c2b33c72da8aa90eaee1f6b42bc4945362681845882d5f95d92331ef101d4f7e",
+ "hardware": {
+  "cpu": "Apple M1 Max, 8 performance + 2 efficiency cores (MacBook Pro, MacBookPro18,2)",
+  "ram": "32 GB unified memory",
+  "storage": "internal APPLE SSD AP1024R, 1 TB, APFS",
+  "os": "macOS 27.2.1 (26B131), Apple clang 21.0.0, Homebrew libomp 23.1.3"
+ },
+ "warmup_runs": 1,
+ "changed_variables": [
+  "QWEN36_DECODE_AHEAD"
+ ],
+ "baseline": {
+  "config": {
+   "SNAP": "unsloth's Qwen3.6-35B-A3B-UD-Q4_K_M.gguf (22,134,528,992 bytes) on the internal SSD, through a colibri-gguf-v1 folder of links (mode link)",
+   "BUILD": "make -C c qwen36 METAL=1 (Apple clang 21.0.0, Homebrew libomp 23.1.3) at commit dd4be6bf",
+   "ENGINE": "the Metal graph, default (fast) kernels, QWEN36_MTP=0, QWEN36_PROMPT_ROWS=1024, QWEN36_WAIT_STATS=1, arguments 8 8; the residency set on in both arms (QWEN36_SLOT_RESIDENCY unset)",
+   "QWEN_EXPERT_CACHE_BYTES": "12884901888",
+   "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt (476 tokens), from an empty state, then N_NEW=1024 greedy tokens",
+   "ORDER": "1 warm-up run (baseline, discarded), then baseline trial trial baseline baseline trial trial baseline, one process each; the five series one after the other (driver.sh)",
+   "REST": "20 s before every run (10 s before the warm-up)",
+   "FILE_CACHE": "as the runs before left it; no cold-cache claim",
+   "MACHINE_STATE": "other programs open; 11.6 to 11.7 GB of swap in use, no run adding more than 0.1 GB to it",
+   "MEASURED": "the engine's `Speed:` line: tokens per second over the 1,024 generated tokens",
+   "QWEN36_DECODE_AHEAD": "0: a decode step waits for the GPU at every layer"
+  },
+  "samples": {
+   "tok_s": [
+    26.53,
+    26.68,
+    26.57,
+    26.59
+   ]
+  },
+  "median_tok_s": 26.58,
+  "quality": {
+   "method": "SHA-256 of the 1,024 generated tokens' text, aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 in the warm-up and the 8 timed runs of both arms; the hit and miss counts the same in both arms; with and without the residency set the DUMP of 256 tokens' logits of the container (254,279,680 bytes) is 2d88a282c1fbf18807a61cdc9793b09ee8cc0a93133edfe46d9f459f504c522b (dump.txt), the same as in docs/experiments/qwen36-decode-ahead-window-2026-11-30; test-qwen36-kernels and test-qwen36-graph (test_slot_residency, test_a_decode_step_ahead) pass",
+   "passed": true
+  },
+  "evidence": {
+   "uri": "docs/experiments/qwen36-slot-residency-2026-12-01/ahead-gguf-1024-baseline.txt",
+   "sha256": "9203e21cdade9b013a4628309142234564272f801c2dade0768277ff467af9b4"
+  }
+ },
+ "trial": {
+  "config": {
+   "SNAP": "unsloth's Qwen3.6-35B-A3B-UD-Q4_K_M.gguf (22,134,528,992 bytes) on the internal SSD, through a colibri-gguf-v1 folder of links (mode link)",
+   "BUILD": "make -C c qwen36 METAL=1 (Apple clang 21.0.0, Homebrew libomp 23.1.3) at commit dd4be6bf",
+   "ENGINE": "the Metal graph, default (fast) kernels, QWEN36_MTP=0, QWEN36_PROMPT_ROWS=1024, QWEN36_WAIT_STATS=1, arguments 8 8; the residency set on in both arms (QWEN36_SLOT_RESIDENCY unset)",
+   "QWEN_EXPERT_CACHE_BYTES": "12884901888",
+   "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt (476 tokens), from an empty state, then N_NEW=1024 greedy tokens",
+   "ORDER": "1 warm-up run (baseline, discarded), then baseline trial trial baseline baseline trial trial baseline, one process each; the five series one after the other (driver.sh)",
+   "REST": "20 s before every run (10 s before the warm-up)",
+   "FILE_CACHE": "as the runs before left it; no cold-cache claim",
+   "MACHINE_STATE": "other programs open; 11.6 to 11.7 GB of swap in use, no run adding more than 0.1 GB to it",
+   "MEASURED": "the engine's `Speed:` line: tokens per second over the 1,024 generated tokens",
+   "QWEN36_DECODE_AHEAD": "1: the layers go out a window at a time until an expert is not cached, the GGUF's experts by their table kernels"
+  },
+  "samples": {
+   "tok_s": [
+    30.17,
+    29.89,
+    30.27,
+    29.8
+   ]
+  },
+  "median_tok_s": 30.03,
+  "quality": {
+   "method": "SHA-256 of the 1,024 generated tokens' text, aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 in the warm-up and the 8 timed runs of both arms; the hit and miss counts the same in both arms; with and without the residency set the DUMP of 256 tokens' logits of the container (254,279,680 bytes) is 2d88a282c1fbf18807a61cdc9793b09ee8cc0a93133edfe46d9f459f504c522b (dump.txt), the same as in docs/experiments/qwen36-decode-ahead-window-2026-11-30; test-qwen36-kernels and test-qwen36-graph (test_slot_residency, test_a_decode_step_ahead) pass",
+   "passed": true
+  },
+  "evidence": {
+   "uri": "docs/experiments/qwen36-slot-residency-2026-12-01/ahead-gguf-1024-trial.txt",
+   "sha256": "c1fd149c2eec5714ed394660cf4aa0629a200ca29a7786777fc8de1f41d9ac99"
+  }
+ },
+ "outcome": "improvement"
+}

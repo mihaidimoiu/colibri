@@ -1,0 +1,83 @@
+{
+ "version": 1,
+ "hypothesis": "With a 12 GiB expert cache on a 32 GB M1 Max, keeping the expert cache heaps resident for the GPU queue in a residency set (QWEN36_SLOT_RESIDENCY), for a decode step of qwen36 Metal graph that waits at every layer, makes the 1,024 tokens after a 476-token prompt at least 3% faster on the container, with the same tokens.",
+ "commit": "dd4be6bf5c996c8fd399b16c6c1ae20c087f4f1a",
+ "model": "Qwen3.6-35B-A3B converted to Colibri's qwen36 container (Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64): INT4 routed experts with gs=64 group scales, 22 GB of safetensors on the internal SSD, as coli setup leaves it: no canonical.qc, no experts.qc, no MTP head",
+ "command": "make -C c qwen36 METAL=1; every run: /usr/bin/time -l env -i PATH=/usr/bin:/bin HOME=$HOME SNAP=$SNAP N_NEW=1024 QWEN36_MTP=0 QWEN36_PROMPT_ROWS=1024 QWEN36_WAIT_STATS=1 QWEN_EXPERT_CACHE_BYTES=12884901888 <arm> ./qwen36 8 8 prompt.txt (driver.sh, series res-cont-1024)",
+ "prompt_hash": "c2b33c72da8aa90eaee1f6b42bc4945362681845882d5f95d92331ef101d4f7e",
+ "hardware": {
+  "cpu": "Apple M1 Max, 8 performance + 2 efficiency cores (MacBook Pro, MacBookPro18,2)",
+  "ram": "32 GB unified memory",
+  "storage": "internal APPLE SSD AP1024R, 1 TB, APFS",
+  "os": "macOS 27.2.1 (26B131), Apple clang 21.0.0, Homebrew libomp 23.1.3"
+ },
+ "warmup_runs": 1,
+ "changed_variables": [
+  "QWEN36_SLOT_RESIDENCY"
+ ],
+ "baseline": {
+  "config": {
+   "SNAP": "Qwen3.6-35B-A3B converted to Colibri's qwen36 container (Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64): INT4 routed experts with gs=64 group scales, 22 GB of safetensors on the internal SSD, as coli setup leaves it: no canonical.qc, no experts.qc, no MTP head",
+   "BUILD": "make -C c qwen36 METAL=1 (Apple clang 21.0.0, Homebrew libomp 23.1.3) at commit dd4be6bf",
+   "ENGINE": "the Metal graph, default (fast) kernels, QWEN36_MTP=0, QWEN36_PROMPT_ROWS=1024, QWEN36_WAIT_STATS=1, arguments 8 8; QWEN36_DECODE_AHEAD=0 in both arms",
+   "QWEN_EXPERT_CACHE_BYTES": "12884901888",
+   "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt (476 tokens), from an empty state, then N_NEW=1024 greedy tokens",
+   "ORDER": "1 warm-up run (baseline, discarded), then baseline trial trial baseline baseline trial trial baseline, one process each; the five series one after the other (driver.sh)",
+   "REST": "20 s before every run (10 s before the warm-up)",
+   "FILE_CACHE": "as the runs before left it; no cold-cache claim",
+   "MACHINE_STATE": "other programs open; 11.6 to 11.7 GB of swap in use, no run adding more than 0.1 GB to it",
+   "MEASURED": "the engine's `Speed:` line: tokens per second over the 1,024 generated tokens",
+   "QWEN36_SLOT_RESIDENCY": "0: a step that waits binds its slots batch by batch and nothing keeps the heaps resident"
+  },
+  "samples": {
+   "tok_s": [
+    25.27,
+    25.44,
+    25.08,
+    25.28
+   ]
+  },
+  "median_tok_s": 25.275,
+  "quality": {
+   "method": "SHA-256 of the 1,024 generated tokens' text, 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 in the warm-up and the 8 timed runs of both arms; the hit and miss counts the same in both arms; with and without the residency set the DUMP of 256 tokens' logits of the container (254,279,680 bytes) is 2d88a282c1fbf18807a61cdc9793b09ee8cc0a93133edfe46d9f459f504c522b (dump.txt), the same as in docs/experiments/qwen36-decode-ahead-window-2026-11-30; test-qwen36-kernels and test-qwen36-graph (test_slot_residency, test_a_decode_step_ahead) pass",
+   "passed": true
+  },
+  "evidence": {
+   "uri": "docs/experiments/qwen36-slot-residency-2026-12-01/res-cont-1024-baseline.txt",
+   "sha256": "54dd32109779610ee8482d24928b98b7ce414d2d44c42aca80a56bcaa2a532cb"
+  }
+ },
+ "trial": {
+  "config": {
+   "SNAP": "Qwen3.6-35B-A3B converted to Colibri's qwen36 container (Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64): INT4 routed experts with gs=64 group scales, 22 GB of safetensors on the internal SSD, as coli setup leaves it: no canonical.qc, no experts.qc, no MTP head",
+   "BUILD": "make -C c qwen36 METAL=1 (Apple clang 21.0.0, Homebrew libomp 23.1.3) at commit dd4be6bf",
+   "ENGINE": "the Metal graph, default (fast) kernels, QWEN36_MTP=0, QWEN36_PROMPT_ROWS=1024, QWEN36_WAIT_STATS=1, arguments 8 8; QWEN36_DECODE_AHEAD=0 in both arms",
+   "QWEN_EXPERT_CACHE_BYTES": "12884901888",
+   "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt (476 tokens), from an empty state, then N_NEW=1024 greedy tokens",
+   "ORDER": "1 warm-up run (baseline, discarded), then baseline trial trial baseline baseline trial trial baseline, one process each; the five series one after the other (driver.sh)",
+   "REST": "20 s before every run (10 s before the warm-up)",
+   "FILE_CACHE": "as the runs before left it; no cold-cache claim",
+   "MACHINE_STATE": "other programs open; 11.6 to 11.7 GB of swap in use, no run adding more than 0.1 GB to it",
+   "MEASURED": "the engine's `Speed:` line: tokens per second over the 1,024 generated tokens",
+   "QWEN36_SLOT_RESIDENCY": "unset (on): the expert cache's heaps in a residency set on the queue"
+  },
+  "samples": {
+   "tok_s": [
+    28.76,
+    28.89,
+    28.59,
+    28.62
+   ]
+  },
+  "median_tok_s": 28.69,
+  "quality": {
+   "method": "SHA-256 of the 1,024 generated tokens' text, 49373179ba3b4847a02675d734a1ce6afbe436775c5683c2a815926daae55339 in the warm-up and the 8 timed runs of both arms; the hit and miss counts the same in both arms; with and without the residency set the DUMP of 256 tokens' logits of the container (254,279,680 bytes) is 2d88a282c1fbf18807a61cdc9793b09ee8cc0a93133edfe46d9f459f504c522b (dump.txt), the same as in docs/experiments/qwen36-decode-ahead-window-2026-11-30; test-qwen36-kernels and test-qwen36-graph (test_slot_residency, test_a_decode_step_ahead) pass",
+   "passed": true
+  },
+  "evidence": {
+   "uri": "docs/experiments/qwen36-slot-residency-2026-12-01/res-cont-1024-trial.txt",
+   "sha256": "ba6627cf68ec27061ace7695744fc6d6b28fab2e154e7956ac128b12ff60a6b5"
+  }
+ },
+ "outcome": "improvement"
+}
