@@ -32,8 +32,7 @@ line that says why, where the graph cannot: with a qpack container
 `COLI_KEEP_F32` (the graph reads the INT8 dense weights), `COLI_VULKAN=1` in a
 `VK=1` build (the Vulkan dense chain), `CACHE_ROUTE=1` (cache-aware routing is
 the CPU engine's), routed experts that are not planar INT4 with groups of 64 or
-`QWEN_EXPERT_KERNEL=0`, a model without routed experts or without a shared
-expert, a model with sigmoid routing, attention sinks, a sliding window or dense
+`QWEN_EXPERT_KERNEL=0`, a model without routed experts, a model with sigmoid routing, attention sinks, a sliding window or dense
 layers (Flint, Muse Spark: the CPU engine runs them), a geometry outside its
 kernels (top-k up to 8, up to 256 experts, heads of up to 256, DeltaNet keys of
 up to 128, widths in multiples of 64), a Clef decision head ([clef.md](clef.md):
@@ -42,6 +41,16 @@ last one), no Metal device or one that cannot build the kernels, and the Apple
 Paravirtual device of virtual machines and CI runners. A serve of several
 conversations at once (`KV_SLOTS` above 1) keeps the CPU engine too: the graph
 holds one conversation's state on the GPU.
+
+Qwen3-Coder (`qwen3moe`, every layer attending, no DeltaNet, no shared expert,
+no attention output gate, the rotary over the whole head) runs on the graph too,
+as unsloth's GGUFs and as our int4 container: a layer without a shared expert
+adds nothing for it, and without the gate the attention goes to its output
+projection as it is. Its exact mode matches the CPU engine's with float keys and
+values (`Q36_KV=f32`) within 1.2e-6 to 3.4e-6 of the largest logit on the
+UD-Q4_K_XL file. On a 32 GB M1 Max that file decodes at 29.6 tok/s against the
+CPU engine's 5.1, and a decode step ahead of its routers is part of that (21.7
+without it) ([the record](experiments/qwen36-coder-graph-2026-12-02/README.md)).
 
 The graph takes no images: the vision tower is not loaded (a line at start says
 so), so a chat turn with an image is refused, and through the gateway the

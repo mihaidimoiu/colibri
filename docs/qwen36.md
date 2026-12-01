@@ -795,7 +795,8 @@ experts top-8 renormalized (`norm_topk_prob`). The converter recognises
 `model_type: qwen3_moe` and writes exactly that into `qwen36_meta.json`
 (all-attention `layer_types`, `shared_inter: 0`, `partial_rotary_factor: 1.0`,
 `zero_centered_norms: false`); the engine then skips the shared expert and
-passes the attention output ungated. The REAP prunes are the same
+passes the attention output ungated. A `METAL=1` build runs it on the Metal
+graph, as a container or as a GGUF ([qwen36-metal.md](qwen36-metal.md)). The REAP prunes are the same
 architecture with fewer experts and resolve to the same family under their
 own name. The chat template is its own: tools as XML, calls as
 `<tool_call><function=...><parameter=...>`, and no thinking at all. The gateway
@@ -859,6 +860,11 @@ token), machine D (RTX PRO 4000, 24 GB) and A (Ryzen 7 PRO 8700GE, 16 threads, t
 | UD-Q4_K_XL | CPU (A) | 26.1-27.5 tok/s warm | 67 tok/s |
 | UD-Q3_K_XL | CPU (A) | 28.9-30.4 tok/s warm | 67 tok/s |
 | int4 gs64 container | CPU (A) | 23.7-24.7 tok/s warm | 75 tok/s |
+
+On a 32 GB M1 Max (the CLI, 256 tokens after a 476-token prompt, the default
+12 GiB expert cache, medians of four), UD-Q4_K_XL decodes at 29.6 tok/s on the
+Metal graph against 5.1 on the CPU engine
+([the record](experiments/qwen36-coder-graph-2026-12-02/README.md)).
 
 On Vulkan every one of the 6144 experts stays on the card: the KV mirror is planned for the positions the card
 holds beside them (58368 of the 65536), and grows past them only when a conversation gets there. Before, the

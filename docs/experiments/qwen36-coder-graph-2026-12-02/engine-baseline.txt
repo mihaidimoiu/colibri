@@ -1,0 +1,195 @@
+--- engine-01-B.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/qwen3-coder-gguf/Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf: 1 file(s), 579 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 151936 pieces (max id 151935) from $HOME/colibri-models/qwen3-coder/tokenizer.json
+[enc] prompt tokens: 481 | generating 256 new tokens
+[gguf] qwen3moe: 48 layers (all attention), hidden 2048, 128 experts top-8, inter 768, vocab 151936
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q4_K, 2.72 MB per expert at most
+resident weights loaded in 0.1s | RSS after load: 1.02 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36] KV cache: float16, 0.75 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+
+TTFT: 19.420 s (time to first token)
+[qwen36 spec gate] run: T(1) 114.9 ms, rows 2:2.53, rho 1.41, acceptance by position 0.56 0.50 0.50 0.50 0.50
+[qwen36 lookup] run: 1.02 tokens/forward (251 forwards per 255 tokens) | acceptance 57.1% (4/7 drafts in 7 verifies) | gate on, 63 declined, 7 probes
+
+PEAK RSS: 2.16 GB
+Expert cache hit rate: 44.1% (hit=48188 miss=60999)
+Speed: 5.16 tok/s (49.6s for 256 tokens)
+       49.87 real       258.98 user        39.01 sys
+          2317418496  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              161862  page reclaims
+                   7  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+             1504852  involuntary context switches
+       3207417921453  instructions retired
+        903205248648  cycles elapsed
+          2314358096  peak memory footprint
+exit=0
+--- engine-04-B.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/qwen3-coder-gguf/Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf: 1 file(s), 579 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 151936 pieces (max id 151935) from $HOME/colibri-models/qwen3-coder/tokenizer.json
+[enc] prompt tokens: 481 | generating 256 new tokens
+[gguf] qwen3moe: 48 layers (all attention), hidden 2048, 128 experts top-8, inter 768, vocab 151936
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q4_K, 2.72 MB per expert at most
+resident weights loaded in 0.2s | RSS after load: 1.02 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36] KV cache: float16, 0.75 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+
+TTFT: 19.629 s (time to first token)
+[qwen36 spec gate] run: T(1) 117.7 ms, rows 2:2.53, rho 1.46, acceptance by position 0.56 0.50 0.50 0.50 0.50
+[qwen36 lookup] run: 1.02 tokens/forward (251 forwards per 255 tokens) | acceptance 57.1% (4/7 drafts in 7 verifies) | gate on, 63 declined, 7 probes
+
+PEAK RSS: 2.16 GB
+Expert cache hit rate: 43.8% (hit=47788 miss=61399)
+Speed: 5.11 tok/s (50.1s for 256 tokens)
+       50.34 real       260.08 user        39.41 sys
+          2318368768  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              164034  page reclaims
+                   8  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                6931  voluntary context switches
+             1556234  involuntary context switches
+       3210759515268  instructions retired
+        907130821430  cycles elapsed
+          2315308368  peak memory footprint
+exit=0
+--- engine-05-B.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/qwen3-coder-gguf/Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf: 1 file(s), 579 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 151936 pieces (max id 151935) from $HOME/colibri-models/qwen3-coder/tokenizer.json
+[enc] prompt tokens: 481 | generating 256 new tokens
+[gguf] qwen3moe: 48 layers (all attention), hidden 2048, 128 experts top-8, inter 768, vocab 151936
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q4_K, 2.72 MB per expert at most
+resident weights loaded in 0.1s | RSS after load: 1.02 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36] KV cache: float16, 0.75 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+
+TTFT: 19.420 s (time to first token)
+[qwen36 spec gate] run: T(1) 116.3 ms, rows 2:2.49, rho 1.41, acceptance by position 0.56 0.50 0.50 0.50 0.50
+[qwen36 lookup] run: 1.02 tokens/forward (251 forwards per 255 tokens) | acceptance 57.1% (4/7 drafts in 7 verifies) | gate on, 63 declined, 7 probes
+
+PEAK RSS: 2.16 GB
+Expert cache hit rate: 43.8% (hit=47851 miss=61336)
+Speed: 5.16 tok/s (49.6s for 256 tokens)
+       49.80 real       259.58 user        38.97 sys
+          2317533184  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              162016  page reclaims
+                   7  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+             1500905  involuntary context switches
+       3207535545496  instructions retired
+        904979595063  cycles elapsed
+          2314456376  peak memory footprint
+exit=0
+--- engine-08-B.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/qwen3-coder-gguf/Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf: 1 file(s), 579 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 151936 pieces (max id 151935) from $HOME/colibri-models/qwen3-coder/tokenizer.json
+[enc] prompt tokens: 481 | generating 256 new tokens
+[gguf] qwen3moe: 48 layers (all attention), hidden 2048, 128 experts top-8, inter 768, vocab 151936
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q4_K, 2.72 MB per expert at most
+resident weights loaded in 0.2s | RSS after load: 1.02 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36] KV cache: float16, 0.75 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+
+TTFT: 19.549 s (time to first token)
+[qwen36 spec gate] run: T(1) 116.4 ms, rows 2:2.48, rho 1.37, acceptance by position 0.56 0.50 0.50 0.50 0.50
+[qwen36 lookup] run: 1.02 tokens/forward (251 forwards per 255 tokens) | acceptance 57.1% (4/7 drafts in 7 verifies) | gate on, 63 declined, 7 probes
+
+PEAK RSS: 2.16 GB
+Expert cache hit rate: 43.8% (hit=47789 miss=61398)
+Speed: 5.12 tok/s (50.0s for 256 tokens)
+       50.25 real       259.68 user        39.36 sys
+          2317484032  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              163374  page reclaims
+                   8  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                6581  voluntary context switches
+             1547490  involuntary context switches
+       3210453751920  instructions retired
+        905857007950  cycles elapsed
+          2314440040  peak memory footprint
+exit=0
+--- engine-00-warmup.err
+[OMP] qwen36: 8 physical-core threads instead of 10 logical CPUs; SMT can halve decode throughput on some CPUs (#718); set OMP_NUM_THREADS=<n> to override
+[gguf] $HOME/colibri-models/qwen3-coder-gguf/Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf: 1 file(s), 579 tensors, read in place (native ggml types, no conversion)
+== qwen36 Phase-2 engine | cache=8/layer bits=8 ctx=8192 pilot=0 wide=1 hot=0 smooth=0.30 conf=0.92 ==
+[tok] loaded 151936 pieces (max id 151935) from $HOME/colibri-models/qwen3-coder/tokenizer.json
+[enc] prompt tokens: 481 | generating 256 new tokens
+[gguf] qwen3moe: 48 layers (all attention), hidden 2048, 128 experts top-8, inter 768, vocab 151936
+[gguf] experts: layer 0 gate Q4_K up Q4_K down Q4_K, 2.72 MB per expert at most
+resident weights loaded in 0.1s | RSS after load: 1.02 GB
+[qwen36] expert format on disk: GGUF native ggml types (the CUDA and Vulkan tiers hold the file's blocks)
+Generated (256 new tokens):
+Text : [qwen36] KV cache: float16, 0.75 GiB at 8192 positions (half of float32; Q36_KV=f32 keeps float32)
+
+TTFT: 20.061 s (time to first token)
+[qwen36 spec gate] run: T(1) 115.9 ms, rows 2:2.52, rho 1.41, acceptance by position 0.56 0.50 0.50 0.50 0.50
+[qwen36 lookup] run: 1.02 tokens/forward (251 forwards per 255 tokens) | acceptance 57.1% (4/7 drafts in 7 verifies) | gate on, 63 declined, 7 probes
+
+PEAK RSS: 2.16 GB
+Expert cache hit rate: 43.9% (hit=47938 miss=61249)
+Speed: 5.07 tok/s (50.5s for 256 tokens)
+       50.81 real       260.15 user        39.18 sys
+          2317336576  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              161946  page reclaims
+                   7  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 398  voluntary context switches
+             1517417  involuntary context switches
+       3207869843200  instructions retired
+        906108398740  cycles elapsed
+          2314276176  peak memory footprint
+exit=0

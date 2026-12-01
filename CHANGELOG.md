@@ -35,6 +35,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   `COLI_METAL=0`. In exact mode the vectors are the CPU engine's within 2e-4.
 - **`colibri.instruction` on `/v1/embeddings`**: a task description written before each text
   input (`Instruct: <task>\nQuery: <input>`).
+- **Qwen3-Coder on the Metal graph.** The graph refused a model without a shared expert, so
+  Qwen3-Coder-30B-A3B ran on the CPU engine on a Mac. It now takes Qwen3 MoE's shape (every layer
+  attending, no shared expert, no attention output gate, the rotary over the whole head), as
+  unsloth's GGUFs and as our int4 container. On a 32 GB M1 Max the setup's UD-Q4_K_XL decodes at
+  29.6 against 5.1 tok/s; its exact mode matches the CPU engine's within 3.4e-6
+  ([the record](docs/experiments/qwen36-coder-graph-2026-12-02/README.md)).
 - **Qwen3.6's Metal graph keeps its expert cache resident for the GPU queue** (a residency set,
   macOS 15; `QWEN36_SLOT_RESIDENCY=0` turns it off). A decode step that waits at every layer
   (the MTP head, `QWEN36_DECODE_AHEAD=0`) paid macOS making the cache's heaps resident again at

@@ -91,9 +91,12 @@ def long_text(n):
     return out[:n]
 
 
-def write_fixture(snap, nan_norm=False):
+def write_fixture(snap, nan_norm=False, coder=False):
     """config.json, qwen36_meta.json, tokenizer.json and one safetensors shard;
-    with nan_norm the norm before layer 0's router is NaN."""
+    with nan_norm the norm before layer 0's router is NaN. coder: Qwen3-Coder's shape as
+    tools/convert_qwen36.py writes a qwen3_moe checkpoint (every layer attending, C_HEAD_DIM and
+    C_KV_HEADS, no attention gate, no shared expert, no router bias, plain norms, the rotary over
+    the whole head)."""
     assert sys.byteorder == "little"
     rng = random.Random(1)
     tensors = {}
@@ -115,7 +118,7 @@ def write_fixture(snap, nan_norm=False):
         put(name, "F32", shape, array("f", values).tobytes())
 
     def norm(name, n):                           # zero-centred: the engine multiplies by 1 + w
-        bf16(name, [n], 0.1)
+        bf16(name, [n], 0.1, 1.0 if coder else 0.0)   # Qwen3 MoE's are plain: w itself
 
     bf16("model.embed_tokens.weight", [VOCAB, HIDDEN], 1.0)
     bf16("lm_head.weight", [VOCAB, HIDDEN], 0.25)
@@ -123,13 +126,20 @@ def write_fixture(snap, nan_norm=False):
     types = []
     for i in range(LAYERS):
         p = f"model.layers.{i}."
-        attn = i % 4 == 3
+        attn = coder or i % 4 == 3
         types.append("full_attention" if attn else "linear_attention")
         norm(p + "input_layernorm.weight", HIDDEN)
         norm(p + "post_attention_layernorm.weight", HIDDEN)
         if nan_norm and i == 0:
             put(p + "post_attention_layernorm.weight", "BF16", [HIDDEN], b"\xc0\x7f" * HIDDEN)
-        if attn:
+        if coder:
+            norm(p + "self_attn.q_norm.weight", C_HEAD_DIM)
+            norm(p + "self_attn.k_norm.weight", C_HEAD_DIM)
+            bf16(p + "self_attn.q_proj.weight", [Q_HEADS * C_HEAD_DIM, HIDDEN], HIDDEN ** -0.5)
+            bf16(p + "self_attn.k_proj.weight", [C_KV_HEADS * C_HEAD_DIM, HIDDEN], HIDDEN ** -0.5)
+            bf16(p + "self_attn.v_proj.weight", [C_KV_HEADS * C_HEAD_DIM, HIDDEN], HIDDEN ** -0.5)
+            bf16(p + "self_attn.o_proj.weight", [HIDDEN, Q_HEADS * C_HEAD_DIM], (Q_HEADS * C_HEAD_DIM) ** -0.5)
+        elif attn:
             norm(p + "self_attn.q_norm.weight", HEAD_DIM)
             norm(p + "self_attn.k_norm.weight", HEAD_DIM)
             bf16(p + "self_attn.q_proj.weight", [Q_HEADS * HEAD_DIM * 2, HIDDEN], HIDDEN ** -0.5)
@@ -148,11 +158,13 @@ def write_fixture(snap, nan_norm=False):
             bf16(q + "norm.weight", [DN_VDIM], 0.1, 1.0)   # the gated norm multiplies by w
             bf16(q + "out_proj.weight", [HIDDEN, DN_VHEADS * DN_VDIM], (DN_VHEADS * DN_VDIM) ** -0.5)
         bf16(p + "mlp.gate.weight", [EXPERTS, HIDDEN], 3 * HIDDEN ** -0.5)
-        f32(p + "mlp.gate.e_score_correction_bias", [EXPERTS], [0.01 * (rng.random() - 0.5) for _ in range(EXPERTS)])
-        bf16(p + "mlp.shared_expert.gate_proj.weight", [SHARED, HIDDEN], HIDDEN ** -0.5)
-        bf16(p + "mlp.shared_expert.up_proj.weight", [SHARED, HIDDEN], HIDDEN ** -0.5)
-        bf16(p + "mlp.shared_expert.down_proj.weight", [HIDDEN, SHARED], SHARED ** -0.5)
-        bf16(p + "mlp.shared_expert_gate.weight", [1, HIDDEN], HIDDEN ** -0.5)
+        if not coder:
+            f32(p + "mlp.gate.e_score_correction_bias", [EXPERTS],
+                [0.01 * (rng.random() - 0.5) for _ in range(EXPERTS)])
+            bf16(p + "mlp.shared_expert.gate_proj.weight", [SHARED, HIDDEN], HIDDEN ** -0.5)
+            bf16(p + "mlp.shared_expert.up_proj.weight", [SHARED, HIDDEN], HIDDEN ** -0.5)
+            bf16(p + "mlp.shared_expert.down_proj.weight", [HIDDEN, SHARED], SHARED ** -0.5)
+            bf16(p + "mlp.shared_expert_gate.weight", [1, HIDDEN], HIDDEN ** -0.5)
         for e in range(EXPERTS):
             # Any byte is a pair of int4 values; the scales give each matrix rows of
             # about the size of the dense ones (an int4 value has a deviation of 4.6).
@@ -166,7 +178,18 @@ def write_fixture(snap, nan_norm=False):
     with open(os.path.join(snap, "config.json"), "w") as f:
         json.dump({"hidden_size": HIDDEN, "num_hidden_layers": LAYERS, "vocab_size": VOCAB, "rms_norm_eps": 1e-6,
                    "rope_theta": 10000000, "num_experts": EXPERTS, "num_experts_per_tok": TOPK,
-                   "moe_intermediate_size": INTER, "model_type": "qwen3_5_moe_text"}, f)
+                   "moe_intermediate_size": INTER, "model_type": "qwen3_moe" if coder else "qwen3_5_moe_text"}, f)
+    if coder:
+        with open(os.path.join(snap, "qwen36_meta.json"), "w") as f:
+            json.dump({"hidden": HIDDEN, "n_layers": LAYERS, "n_active": LAYERS, "layer_types": types,
+                       "num_experts": EXPERTS, "topk": TOPK, "moe_inter": INTER, "shared_inter": 0, "rms_eps": 1e-6,
+                       "q_heads": Q_HEADS, "kv_heads": C_KV_HEADS, "head_dim": C_HEAD_DIM, "q_head_dim": C_HEAD_DIM,
+                       "k_head_dim": C_HEAD_DIM, "v_head_dim": C_HEAD_DIM, "o_in": Q_HEADS * C_HEAD_DIM,
+                       "expert_gs": GS, "partial_rotary_factor": 1.0, "rope_theta": 10000000,
+                       "attn_output_gate": False, "has_qk_norm": True, "has_bias": False,
+                       "zero_centered_norms": False}, f)
+        write_tokenizer(snap)
+        return
     with open(os.path.join(snap, "qwen36_meta.json"), "w") as f:
         json.dump({"hidden": HIDDEN, "n_layers": LAYERS, "n_active": types.count("full_attention"),
                    "layer_types": types, "num_experts": EXPERTS, "topk": TOPK, "moe_inter": INTER,
@@ -1859,6 +1882,49 @@ class Qwen36CoderGraphTest(GraphRuns):
                     if cache is not whole:
                         self.assertEqual(re.search(r"hit=(\d+) miss=(\d+)", run["stderr"]).groups(),
                                          re.search(r"hit=(\d+) miss=(\d+)", base["stderr"]).groups())
+
+
+@unittest.skipUnless(ENGINE, "make -C c test-qwen36-graph METAL=1 runs it (QWEN36_GRAPH_ENGINE)")
+class Qwen36CoderContainerGraphTest(GraphRuns):
+    """The graph on our own container of Qwen3-Coder's shape (write_fixture coder=True, as tools/convert_qwen36.py
+    writes a qwen3_moe checkpoint): the same three differences as the GGUF's, with int8 dense matrices and int4
+    experts."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.start("qwen36-coder-container-graph-", lambda snap: write_fixture(snap, coder=True))
+        if cls.off and not any(f"the Metal graph is off: {why};" in cls.off for why in Qwen36GgufGraphTest.DEVICE):
+            cls.tearDownClass()
+            raise AssertionError("the Metal graph does not take the Coder container: " + cls.off)
+
+    def test_exact_matches_the_cpu_engine(self):
+        """Prompt and decode with 24 slots, and a prompt of 1600 tokens in batches of 1024 rows: the CPU engine's
+        layers and logits within 2e-4 (as for the Qwen3.6 container), and its text."""
+        self.graph()
+        for text, n_new, env in ((PROMPT, 6, {}), (long_text(1600), 2, {"QWEN36_PROMPT_ROWS": "1024"})):
+            with self.subTest(n_new=n_new, chars=len(text)):
+                g = self.run_engine(text, n_new, EXACT, SMALL_CACHE, env)
+                c = self.run_engine(text, n_new, CPU, {"Q36_KV": "f32"})
+                self.assert_ran(g, True)
+                self.assert_ran(c, False)
+                self.assert_close(g, c, 2e-4, f"exact graph and CPU engine, {n_new} tokens after {len(text)} characters")
+                self.assertEqual(g["stdout"], c["stdout"])
+
+    def test_a_decode_step_ahead(self):
+        """QWEN36_DECODE_AHEAD (the default) with 24 slots, in both modes: the logits and text of a step that
+        waits, bit for bit."""
+        self.graph()
+        plain = {"DUMP_LAYERS": None}
+        for mode in (EXACT, {}):
+            with self.subTest(mode=mode):
+                base = self.run_engine(PROMPT, 24, mode, SMALL_CACHE, plain, {"QWEN36_DECODE_AHEAD": "0"})
+                run = self.run_engine(PROMPT, 24, mode, SMALL_CACHE, plain)
+                self.assertEqual((base["code"], run["code"]), (0, 0), run["stderr"][-3000:])
+                if "QWEN36_DECODE_AHEAD" not in run["stderr"]:
+                    self.skipTest("no table of slot addresses on this system")
+                self.assertNotIn("QWEN36_DECODE_AHEAD: off", run["stderr"])
+                for key in ("logits", "stdout"):
+                    self.assertEqual(run[key], base[key], key)
 
 
 if __name__ == "__main__":

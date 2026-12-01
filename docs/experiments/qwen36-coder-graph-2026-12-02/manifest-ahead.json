@@ -1,0 +1,81 @@
+{
+ "version": 1,
+ "hypothesis": "On a 32 GB M1 Max, sending a decode step of the Metal graph out a window of layers at a time (QWEN36_DECODE_AHEAD=1) instead of waiting at every layer makes Qwen3-Coder-30B-A3B's 256 tokens after a 476-token prompt at least 3% faster, with the same tokens.",
+ "commit": "581a2abd7326e636ad74ff954dda0e2fe70739bb",
+ "model": "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF, Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf, downloaded 2026-12-02",
+ "command": "make -C c qwen36 METAL=1; every run: /usr/bin/time -l env -i PATH=/usr/bin:/bin HOME=$HOME SNAP=$SNAP N_NEW=256 QWEN36_PROMPT_ROWS=1024 QWEN36_WAIT_STATS=1 <arm> ./qwen36 8 8 prompt.txt (driver.sh, series ahead)",
+ "prompt_hash": "c2b33c72da8aa90eaee1f6b42bc4945362681845882d5f95d92331ef101d4f7e",
+ "hardware": {
+  "cpu": "Apple M1 Max, 8 performance + 2 efficiency cores (MacBook Pro, MacBookPro18,2)",
+  "ram": "32 GB unified memory",
+  "storage": "internal APPLE SSD AP1024R, 1 TB, APFS",
+  "os": "macOS 27.2.1 (26B131), Apple clang 21.0.0, Homebrew libomp 23.1.3"
+ },
+ "warmup_runs": 1,
+ "changed_variables": [
+  "QWEN36_DECODE_AHEAD"
+ ],
+ "baseline": {
+  "config": {
+   "SNAP": "unsloth's Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf (17,665,334,432 bytes, SHA-256 2841aa314d916434860cfb8990347528dcdfe5c350dbcb9d1461dbee88ff2533 as Hugging Face lists it) on the internal SSD, through a colibri-gguf-v1 folder of links (tools/gguf_import.py --mode link)",
+   "BUILD": "make -C c qwen36 METAL=1 (Apple clang 21.0.0, Homebrew libomp 23.1.3) at commit 581a2abd",
+   "ENGINE": "arguments 8 8, QWEN36_PROMPT_ROWS=1024, QWEN36_WAIT_STATS=1; the default expert cache (12 GiB on 32 GB with the graph, 4,511 slots for 6,144 experts)",
+   "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt, from an empty state, then N_NEW=256 greedy tokens",
+   "ORDER": "1 warm-up run (baseline, discarded), then baseline trial trial baseline baseline trial trial baseline, one process each; the two series one after the other (driver.sh)",
+   "REST": "20 s before every run (10 s before the warm-up)",
+   "FILE_CACHE": "as the runs before left it; no cold-cache claim",
+   "MACHINE_STATE": "other programs open; 11.5 GB of swap in use, no run adding to it",
+   "MEASURED": "the engine's `Speed:` line: tokens per second over the 256 generated tokens",
+   "QWEN36_DECODE_AHEAD": "0: a decode step waits for the GPU at every layer"
+  },
+  "samples": {
+   "tok_s": [
+    21.74,
+    21.74,
+    21.92,
+    21.72
+   ]
+  },
+  "median_tok_s": 21.74,
+  "quality": {
+   "method": "the same text in the warm-up and the 8 timed runs of both arms (SHA-256 0dd95d5ba4701d94d3db607250322a5a6b0d7e11d119a1f0ef51f8c8ad403673); the hit and miss counts the same in both arms; Qwen36CoderGraphTest.test_a_decode_step_ahead holds the fixture's logits bit for bit in both modes",
+   "passed": true
+  },
+  "evidence": {
+   "uri": "docs/experiments/qwen36-coder-graph-2026-12-02/ahead-baseline.txt",
+   "sha256": "78f97897b507dca0e36dbc9c7eed0fd3c7918bfadbbbca97b13cef3023dbceaa"
+  }
+ },
+ "trial": {
+  "config": {
+   "SNAP": "unsloth's Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf (17,665,334,432 bytes, SHA-256 2841aa314d916434860cfb8990347528dcdfe5c350dbcb9d1461dbee88ff2533 as Hugging Face lists it) on the internal SSD, through a colibri-gguf-v1 folder of links (tools/gguf_import.py --mode link)",
+   "BUILD": "make -C c qwen36 METAL=1 (Apple clang 21.0.0, Homebrew libomp 23.1.3) at commit 581a2abd",
+   "ENGINE": "arguments 8 8, QWEN36_PROMPT_ROWS=1024, QWEN36_WAIT_STATS=1; the default expert cache (12 GiB on 32 GB with the graph, 4,511 slots for 6,144 experts)",
+   "PROMPT": "the first 2,048 bytes of docs/experiments/qwen36-prefetch-2026-10-18/chat.txt, from an empty state, then N_NEW=256 greedy tokens",
+   "ORDER": "1 warm-up run (baseline, discarded), then baseline trial trial baseline baseline trial trial baseline, one process each; the two series one after the other (driver.sh)",
+   "REST": "20 s before every run (10 s before the warm-up)",
+   "FILE_CACHE": "as the runs before left it; no cold-cache claim",
+   "MACHINE_STATE": "other programs open; 11.5 GB of swap in use, no run adding to it",
+   "MEASURED": "the engine's `Speed:` line: tokens per second over the 256 generated tokens",
+   "QWEN36_DECODE_AHEAD": "1: the layers go out a window at a time until an expert is not cached"
+  },
+  "samples": {
+   "tok_s": [
+    29.61,
+    29.83,
+    29.81,
+    29.74
+   ]
+  },
+  "median_tok_s": 29.775,
+  "quality": {
+   "method": "the same text in the warm-up and the 8 timed runs of both arms (SHA-256 0dd95d5ba4701d94d3db607250322a5a6b0d7e11d119a1f0ef51f8c8ad403673); the hit and miss counts the same in both arms; Qwen36CoderGraphTest.test_a_decode_step_ahead holds the fixture's logits bit for bit in both modes",
+   "passed": true
+  },
+  "evidence": {
+   "uri": "docs/experiments/qwen36-coder-graph-2026-12-02/ahead-trial.txt",
+   "sha256": "2a3e5028efcb169415e7c93172b59e5028537787999f8890f94f2e228d42a177"
+  }
+ },
+ "outcome": "improvement"
+}
