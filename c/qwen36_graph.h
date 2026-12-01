@@ -1461,12 +1461,21 @@ static int qg_layer_legacy(Model *m, Qwen36Graph *g, int il, int rows, int pos, 
  * experts as a step that waits does (qg_moe: the missing ones read, the table brought up to
  * the cache), and the next window follows behind them without a wait.
  *
- * Not with a GGUF (its experts have other kernels), the MTP head (a verify is not chained),
- * QWEN36_FAST_EXPERTS or QWEN36_PREFETCH (the CPU chooses among the experts there),
- * COLI_TIMERS, DUMP_LAYERS. */
+ * On by default (QWEN36_DECODE_AHEAD=0 turns it off, and the expert cache's default size back
+ * to a quarter of the RAM from 32 GB up: qwen36.c). Not with a GGUF (its experts have other
+ * kernels), the MTP head (a verify is not chained), QWEN36_FAST_EXPERTS or QWEN36_PREFETCH (the
+ * CPU chooses among the experts there), COLI_TIMERS, DUMP_LAYERS; unasked, it then steps aside
+ * without a line. */
+/* On unless QWEN36_DECODE_AHEAD=0: 1 (unset) lets the misses size the window, N > 1 fixes it.
+ * qg_chain_asked: the variable was set, so a reason it cannot run is printed. */
+static int qg_chain_asked;
 static int qg_chain_wanted(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("QWEN36_DECODE_AHEAD"); on = e && atoi(e) > 0 ? atoi(e) : 0; }
+    if (on < 0) {
+        const char *e = getenv("QWEN36_DECODE_AHEAD");
+        qg_chain_asked = e && *e;
+        on = !qg_chain_asked ? 1 : atoi(e) > 0 ? atoi(e) : 0;
+    }
     return on;
 }
 
@@ -1532,7 +1541,10 @@ static int qg_chain_prepare(Model *m, Qwen36Graph *g) {
     else if (tm_on()) why = "COLI_TIMERS ends a batch at every phase";
     else if (K > 8 || E > 256) why = "more than 8 choices a token or 256 experts a layer";
     g->chain = -1;
-    if (why) { fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: off, %s\n", why); return 0; }
+    if (why) {
+        if (qg_chain_asked) fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: off, %s\n", why);
+        return 0;
+    }
     const int whole = cache->retained >= (size_t)keys;
     g->slot_table = q36_tensor_new((size_t)keys * 8);
     g->slot_present = q36_tensor_new((size_t)keys);
@@ -1628,7 +1640,7 @@ static int qg_chain_settle(Model *m, Qwen36Graph *g) {
     if (gate[0]) {
         gate[0] = 0;
         fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: a router chose an expert out of range (non-finite logits?); "
-                        "run without it\n");
+                        "run with QWEN36_DECODE_AHEAD=0\n");
         return 0;
     }
     g->chain_steps++;
@@ -1677,7 +1689,7 @@ static int qg_chain_windows(Model *m, Qwen36Graph *g, int pos, int *next) {
             g->chain = -1;
             if (gate[0]) {      /* it ran after a miss: the step's state is not a layer's any more */
                 gate[0] = 0;
-                fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: and it ran after a miss; run without it\n");
+                fprintf(stderr, "[qwen36-metal] QWEN36_DECODE_AHEAD: and it ran after a miss; run with QWEN36_DECODE_AHEAD=0\n");
                 return 0;
             }
         }

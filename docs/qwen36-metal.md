@@ -183,8 +183,10 @@ beside the model that does not match is set aside with the reason and the
 matrices are converted, while one named by `QWEN_DENSE_CACHE` stops the start.
 
 The routed-expert cache defaults to a sixteenth of the RAM (512 MiB on an
-8 GB Mac), and to a quarter on a Mac with 32 GB or more (8 GiB on 32 GB, the
-size measured there); `QWEN_EXPERT_CACHE_BYTES=<bytes>` changes it
+8 GB Mac), and to three eighths on a Mac with 32 GB or more (12 GiB on 32 GB,
+the size measured there with a decode step ahead of its routers, the default:
+[below](#a-decode-step-ahead-of-its-routers-qwen36_decode_ahead); a quarter, 8 GiB,
+with `QWEN36_DECODE_AHEAD=0`); `QWEN_EXPERT_CACHE_BYTES=<bytes>` changes it
 (`2147483648` is the sixteenth of 32 GB, the default before). A larger cache means
 fewer disk reads, as long as the rest of the working set still fits. Its slots
 are cut from shared Metal heaps of 64 MiB (`QWEN36_SLOT_HEAP=0`: a buffer a
@@ -349,7 +351,7 @@ chose, finds their slots in the cache and hands them to the experts' kernels. On
 M1 Max the GPU works 19.6 ms of such a step's 36 and waits the rest, 42 times a step
 ([the measurement](experiments/qwen36-decode-wait-2026-11-29/README.md)).
 
-`QWEN36_DECODE_AHEAD=1` lets the experts' kernels (`q36_expert_gate_up_tab`,
+On by default (`QWEN36_DECODE_AHEAD=0` turns it off), the mode lets the experts' kernels (`q36_expert_gate_up_tab`,
 `q36_expert_down_tab`) find a slot themselves, by its GPU address in a table of the model's
 experts, so a layer's experts are encoded before its router has run. Each choice is
 computed alone and summed in the router's order, as in a step that waits: the logits are
@@ -372,27 +374,30 @@ the same bits, in exact and in fast mode, and the cache counts the same hits and
 
 | Qwen3.6-35B-A3B, 32 GB M1 Max, 1,024 tokens, median of 4 | a wait a layer | ahead | waits a step | footprint |
 |---|---|---|---|---|
-| default cache, 8 GiB | 25.7 tok/s | 26.6 tok/s (+3.4%) | 42 → 16 | 12.7 GB |
-| 12 GiB | 25.3 tok/s | 31.9 tok/s (+26%) | 42 → 7.7 | 16.9 GB |
+| 8 GiB, the default before | 25.7 tok/s | 26.6 tok/s (+3.4%) | 42 → 16 | 12.7 GB |
+| 12 GiB, the default now | 25.3 tok/s | 31.9 tok/s (+26%) | 42 → 7.7 | 16.9 GB |
 | every expert, 18 GiB | 26.7 tok/s | 43.3 tok/s (+62%) | 42 → 2 | 18.7 → 22.4 GB |
 
 ([every expert](experiments/qwen36-decode-ahead-2026-11-29/README.md),
 [a smaller cache](experiments/qwen36-decode-ahead-window-2026-11-30/README.md)). The
 larger the cache, the more it gains: a miss stops a window, and the layers encoded behind
 it still start their kernels only to return (about 3 ms a step on the GPU at 8 GiB, where
-a step misses almost ten times). Without the mode a larger cache gains nothing here.
+a step misses almost ten times). Without the mode a larger cache gains nothing here, so
+the default cache on 32 GB and up is three eighths of the RAM with the mode and a quarter
+without it: 12 GiB holds 4.2 GB more of a 32 GB machine than 8 GiB.
 
 Where it does not run:
 
 - The table needs Metal 3, macOS 15 and the slots cut from heaps (the default,
   `QWEN36_SLOT_HEAP`), which a residency set keeps in memory for the kernels.
-- Plain decode steps only. A prompt and an embedding run as before. It is off, with a line
-  that says why, for a GGUF (its experts have kernels of their own), with the MTP head (a
+- Plain decode steps only. A prompt and an embedding run as before. It steps aside (with a
+  line that says why when `QWEN36_DECODE_AHEAD` is set) for a GGUF (its experts have kernels of their own), with the MTP head (a
   verify is not chained; `QWEN36_MTP=0` runs without the head), with `QWEN36_FAST_EXPERTS`
   or `QWEN36_PREFETCH` (the CPU chooses among the experts there) and with `COLI_TIMERS`. A
   request with `DUMP_LAYERS` decodes with a wait a layer.
 - A router that chose no valid expert (non-finite logits), which a step that waits mends
-  on the CPU with a line, ends the run here with one.
+  on the CPU with a line, ends the run here with one; `QWEN36_DECODE_AHEAD=0` runs as
+  before.
 - With every expert cached, the hit rate counts the experts read at the start as misses.
 
 ## Speculative decoding

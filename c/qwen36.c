@@ -5322,7 +5322,13 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
          * sixteenth and a long answer comes 19% faster, with 9 to 10 GB of the
          * machine held against 4 to 5 and no swap, where 18 GiB swapped
          * (docs/experiments/qwen36-server-cache-2026-11-28). Between the two
-         * sizes nothing is measured, so the sixteenth stays there. */
+         * sizes nothing is measured, so the sixteenth stays there.
+         * With a decode step ahead of its routers (QWEN36_DECODE_AHEAD, on
+         * unless 0) three eighths from 32 GB up (12 GiB on 32 GB): there a
+         * miss stops the step's queued layers, so fewer misses pay where they
+         * did not without it: 31.9 tok/s against 26.6 with 8 GiB, and 25.3
+         * with 12 GiB without the mode; 16.9 GB held against 12.7, no swap
+         * (docs/experiments/qwen36-decode-ahead-window-2026-11-30). */
         const char *budget = getenv("QWEN_EXPERT_CACHE_BYTES");
         if (budget && *budget) {
             char *end = NULL; errno = 0; unsigned long long bytes = strtoull(budget, &end, 10);
@@ -5333,7 +5339,8 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
         } else {
             uint64_t ram = 0; size_t len = sizeof(ram);
             if (sysctlbyname("hw.memsize", &ram, &len, NULL, 0) || !ram) ram = (uint64_t)8 << 30;
-            m->global_cache_budget = (size_t)(ram / (ram >= ((uint64_t)32 << 30) ? 4 : 16));
+            if (ram < ((uint64_t)32 << 30)) m->global_cache_budget = (size_t)(ram / 16);
+            else m->global_cache_budget = (size_t)(qg_chain_wanted() ? ram / 8 * 3 : ram / 4);
         }
         {   /* an expert read into a slot does not stay in the file cache too (st.h) */
             const char *nc = getenv("QWEN36_EXPERT_NOCACHE");

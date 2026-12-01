@@ -794,13 +794,14 @@ class Qwen36GraphTest(GraphRuns):
         self.assert_close(x, f, 3e-4, "fast and exact graph, decode")
 
     def test_a_decode_step_in_one_batch(self):
-        """QWEN36_DECODE_AHEAD=1 with every expert in the cache: a decode step is encoded whole,
-        its experts found by the kernels in a table of slot addresses, and waited for once. The
-        logits are the same bits as a step that waits at every layer, in both modes; with a
-        cache that does not hold every expert it says so and decodes as before."""
+        """QWEN36_DECODE_AHEAD, on by default, with every expert in the cache: a decode step is
+        encoded whole, its experts found by the kernels in a table of slot addresses, and waited
+        for once. The logits are the same bits as a step that waits at every layer
+        (QWEN36_DECODE_AHEAD=0), in both modes; where it cannot run it says so when asked by
+        name and steps aside without a line when not."""
         self.graph()
         # without DUMP_LAYERS, which a chained step does not write: a request with it waits a layer
-        ahead, plain = {"QWEN36_DECODE_AHEAD": "1", "DUMP_LAYERS": None}, {"DUMP_LAYERS": None}
+        ahead, plain = {"DUMP_LAYERS": None}, {"DUMP_LAYERS": None, "QWEN36_DECODE_AHEAD": "0"}
         for mode in (EXACT, {}):
             with self.subTest(mode=mode):
                 base = self.run_engine(PROMPT, 12, mode, plain)
@@ -823,6 +824,9 @@ class Qwen36GraphTest(GraphRuns):
             run = self.run_engine(PROMPT, 4, {"QWEN36_DECODE_AHEAD": "1"}, env)
             self.assertIn("QWEN36_DECODE_AHEAD: off", run["stderr"])
             self.assertIn(word, run["stderr"])
+            unasked = self.run_engine(PROMPT, 4, env)
+            self.assertEqual(unasked["code"], 0, unasked["stderr"][-3000:])
+            self.assertNotIn("QWEN36_DECODE_AHEAD", unasked["stderr"])
 
     def test_a_decode_step_ahead_with_a_small_cache(self):
         """QWEN36_DECODE_AHEAD with a cache that does not hold every expert (24 slots for 512):
@@ -834,7 +838,7 @@ class Qwen36GraphTest(GraphRuns):
         plain = {"DUMP_LAYERS": None}
         for mode in (EXACT, {}):
             for cache in (SMALL_CACHE, STREAM_CACHE):
-                base = self.run_engine(PROMPT, 24, mode, cache, plain)
+                base = self.run_engine(PROMPT, 24, mode, cache, plain, {"QWEN36_DECODE_AHEAD": "0"})
                 self.assertEqual(base["code"], 0, base["stderr"][-3000:])
                 for window in ("1", "2", "3", "8"):
                     with self.subTest(mode=mode, cache=cache, window=window):
@@ -860,11 +864,11 @@ class Qwen36GraphTest(GraphRuns):
         self.assertLess(float(re.search(r"in ([0-9.]+) batches each", large["stderr"]).group(1)), LAYERS)
 
     def test_a_decode_step_in_one_batch_in_a_session(self):
-        """Turns of a serve session with QWEN36_DECODE_AHEAD=1 answer as without it."""
+        """Turns of a serve session with QWEN36_DECODE_AHEAD (the default) answer as without it."""
         self.graph()
         # without DUMP_LAYERS, which a chained step does not write
-        plain = Serve(self, {"DUMP_LAYERS": None})
-        one = Serve(self, {"DUMP_LAYERS": None, "QWEN36_DECODE_AHEAD": "1"})
+        plain = Serve(self, {"DUMP_LAYERS": None, "QWEN36_DECODE_AHEAD": "0"})
+        one = Serve(self, {"DUMP_LAYERS": None})
         try:
             turns = (chat(("user", "Hello")), chat(("user", "Hello"), ("assistant", "Hi"), ("user", "World")),
                      chat(("user", "Hello")))
@@ -1235,7 +1239,10 @@ class Qwen36GraphTest(GraphRuns):
             probe = self.run_engine("", 0, EXACT, head, {"QWEN36_MTP": "0"}, ref=(ids, ids + [0] * 24))
             gen = [int(t) for t in re.search(rb"C engine : ([0-9 ]+)", probe["stdout"]).group(1).split()]
             self.assertEqual(len(gen), 24)
-            plain = self.run_engine("", 0, EXACT, head, {"QWEN36_MTP": "0"}, ref=(ids, ids + gen))
+            # without the head a decode step goes ahead of its routers by default, its experts read
+            # at the start; QWEN36_DECODE_AHEAD=0 keeps the lookups a step at a time, as the head's
+            plain = self.run_engine("", 0, EXACT, head, {"QWEN36_MTP": "0", "QWEN36_DECODE_AHEAD": "0"},
+                                    ref=(ids, ids + gen))
             self.assert_ran(plain, True)
             dump = os.path.join(self.dir, f"idle-{idle_at}.f32")
             spec = self.run_engine("", 0, EXACT, head, {"Q36_MTP_VOCAB": str(first), "Q36_MTP_FORCE": "reject",

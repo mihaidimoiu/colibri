@@ -7,7 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
-- **`QWEN36_DECODE_AHEAD=1`: a decode step of Qwen3.6's Metal graph in one batch.** With every
+- **A decode step of Qwen3.6's Metal graph ahead of its routers, on by default
+  (`QWEN36_DECODE_AHEAD`; `0` turns it off).** With every
   routed expert in the cache the kernels find an expert's slot by its address in a table, so a
   step is encoded whole and waits for the GPU once instead of at every layer. The same logits,
   bit for bit. On a 32 GB M1 Max 43.3 against 26.7 tok/s (20.6 against 33.9 ms a step) with
@@ -16,7 +17,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   With a smaller cache the layers go out a window at a time until an expert is not cached: +3.4%
   at the default 8 GiB, +26% at 12 GiB (31.9 against 25.3 tok/s)
   ([the record](docs/experiments/qwen36-decode-ahead-window-2026-11-30/README.md)).
-  Off by default. `QWEN36_WAIT_STATS=1` prints where a decode step's time went.
+  On by default, and with it the expert cache's default from 32 GB up is three eighths of the RAM
+  (12 GiB on 32 GB, 4.2 GB more held than the quarter); `QWEN36_DECODE_AHEAD=0` gives back both.
+  A GGUF's experts, the MTP head and `COLI_TIMERS` decode as before. `QWEN36_WAIT_STATS=1` prints
+  where a decode step's time went.
 - **`POST /v1/responses`, stateless.** OpenAI's Responses request answered through the chat
   path: `input` as a string or items (messages, `function_call`, `function_call_output`),
   `instructions`, function tools, `text.format`, `reasoning.effort`; a response object back
