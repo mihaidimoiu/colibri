@@ -241,6 +241,14 @@ int q36_expert_gate_up_gq(q36_tensor *h, q36_tensor *x, q36_tensor *pairs, int f
 int q36_expert_down_gq(q36_tensor *y, q36_tensor *h, q36_tensor *pairs, int first, int n,
                        q36_tensor *const slots[8], int rows, int hidden, int inter, int topk,
                        const q36_gq_experts *t);
+/* A GGUF's experts found by the kernels in the table (as q36_expert_*_tab; t's factors unused,
+ * factors holds 3 floats a key: gate, up, down), in the kernel the mode takes for a decode step. */
+int q36_expert_gate_up_gq_tab(q36_tensor *h, q36_tensor *x, q36_tensor *ids, q36_tensor *table, q36_tensor *present,
+                              q36_tensor *status, q36_tensor *factors, int base, int experts, int rows, int hidden,
+                              int inter, int topk, const q36_gq_experts *t);
+int q36_expert_down_gq_tab(q36_tensor *y, q36_tensor *h, q36_tensor *ids, q36_tensor *table, q36_tensor *present,
+                           q36_tensor *status, q36_tensor *factors, int base, int experts, int rows, int hidden,
+                           int inter, int topk, const q36_gq_experts *t);
 
 #ifdef __cplusplus
 }

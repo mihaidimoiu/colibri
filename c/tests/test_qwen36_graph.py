@@ -1463,6 +1463,35 @@ class Qwen36GgufGraphTest(GraphRuns):
             self.assert_close(g, c, 1e-4, f"exact graph and CPU engine, {n_new} tokens after {len(text)} characters")
             self.assertEqual(g["stdout"], c["stdout"])
 
+    def test_a_decode_step_ahead(self):
+        """QWEN36_DECODE_AHEAD=1 on the GGUF (off there unless asked): its experts found by their own kernels in
+        the table, with the file's ".scale" factors from a table beside it. Every expert cached (a step in one
+        batch), 24 and 300 slots (a window at a time, stopped by the misses), in both modes: the logits and text
+        of a step that waits, bit for bit, and the same hits and misses."""
+        self.graph()
+        plain = {"DUMP_LAYERS": None}
+        whole = {"QWEN_EXPERT_CACHE_BYTES": str(600 * gguf_payload())}
+        for mode in (EXACT, {}):
+            for cache in (whole, G_SMALL_CACHE, G_STREAM_CACHE):
+                with self.subTest(mode=mode, cache=cache):
+                    base = self.run_engine(PROMPT, 24, mode, cache, plain)
+                    run = self.run_engine(PROMPT, 24, mode, cache, plain, {"QWEN36_DECODE_AHEAD": "1"})
+                    self.assertEqual((base["code"], run["code"]), (0, 0), run["stderr"][-3000:])
+                    self.assertNotIn("QWEN36_DECODE_AHEAD", base["stderr"])     # unasked on a GGUF: off, silent
+                    if "QWEN36_DECODE_AHEAD: off, it needs Metal 3" in run["stderr"]:
+                        self.skipTest("no table of slot addresses on this system")
+                    self.assertNotIn("QWEN36_DECODE_AHEAD: off", run["stderr"])
+                    if cache is not whole:
+                        self.assertRegex(run["stderr"], r"QWEN36_DECODE_AHEAD: 23 decode steps in [0-9.]+ batches each")
+                    else:
+                        self.assertIn("QWEN36_DECODE_AHEAD: 23 decode steps in one batch", run["stderr"])
+                    self.assertEqual(len(run["logits"]), VOCAB * 24)
+                    for key in ("logits", "stdout"):
+                        self.assertEqual(run[key], base[key], key)
+                    if cache is not whole:  # with every expert cached the ones read at the start count as misses
+                        self.assertEqual(re.search(r"hit=(\d+) miss=(\d+)", run["stderr"]).groups(),
+                                         re.search(r"hit=(\d+) miss=(\d+)", base["stderr"]).groups())
+
     def test_fast_is_close_to_exact(self):
         """The fast kernels, the prompt in windows of the batch with the experts after them, and decode with
         experts evicted (about 4e-5 when written)."""

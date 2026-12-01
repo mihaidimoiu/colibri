@@ -103,6 +103,7 @@ struct Qwen36Graph {
     uint64_t chain_hits, chain_steps, chain_loads, chain_evictions;   /* the cache's counts when the table was written */
     uint64_t chain_batches, chain_stops;        /* chain 2: the batches its steps went out in, and the misses that stopped one */
     float *chain_miss;                          /* chain 2, QWEN36_DECODE_AHEAD=1: how often each layer stopped a step lately */
+    q36_tensor *chain_factors;                  /* a GGUF's ".scale" factors, 3 floats a key (gate, up, down; 1 without) */
     int vadv_layer, vadv_n, vadv_ids[8 * Q36_SPEC_ROWS];    /* a verify's guesses for the next layer (qg_advise_ahead) */
     int guess_layer, guess_n, guess_ids[8 * Q36_SPEC_ROWS];  /* QWEN36_FAST_GUESSED, QWEN36_PREFETCH: the
                                                               * guesses for guess_layer */
@@ -1462,19 +1463,23 @@ static int qg_layer_legacy(Model *m, Qwen36Graph *g, int il, int rows, int pos, 
  * the cache), and the next window follows behind them without a wait.
  *
  * On by default (QWEN36_DECODE_AHEAD=0 turns it off, and the expert cache's default size back
- * to a quarter of the RAM from 32 GB up: qwen36.c). Not with a GGUF (its experts have other
- * kernels), the MTP head (a verify is not chained), QWEN36_FAST_EXPERTS or QWEN36_PREFETCH (the
- * CPU chooses among the experts there), COLI_TIMERS, DUMP_LAYERS; unasked, it then steps aside
- * without a line. */
+ * to a quarter of the RAM from 32 GB up: qwen36.c). Not with the MTP head (a verify is not
+ * chained), QWEN36_FAST_EXPERTS or QWEN36_PREFETCH (the CPU chooses among the experts there),
+ * COLI_TIMERS, DUMP_LAYERS; unasked, it then steps aside without a line. A GGUF's experts
+ * have kernels of their own by the table (q36_expert_*_gq_tab), with the file's ".scale"
+ * factors in a table beside it (chain_factors); off for a GGUF unless asked (qg_chain_wanted). */
 /* On unless QWEN36_DECODE_AHEAD=0: 1 (unset) lets the misses size the window, N > 1 fixes it.
- * qg_chain_asked: the variable was set, so a reason it cannot run is printed. */
+ * A GGUF only when asked: its experts are larger, the default cache holds fewer of them, and
+ * with the GPU idle while a miss is read it measured slower (16.4 against 19.6 tok/s, a 32 GB
+ * M1 Max, 12 GiB: docs/experiments/qwen36-gguf-decode-ahead-2026-12-01). Called once the model
+ * is open (g_gguf). qg_chain_asked: the variable was set, so a reason it cannot run is printed. */
 static int qg_chain_asked;
 static int qg_chain_wanted(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("QWEN36_DECODE_AHEAD");
         qg_chain_asked = e && *e;
-        on = !qg_chain_asked ? 1 : atoi(e) > 0 ? atoi(e) : 0;
+        on = !qg_chain_asked ? !g_gguf : atoi(e) > 0 ? atoi(e) : 0;
     }
     return on;
 }
@@ -1534,8 +1539,7 @@ static int qg_chain_prepare(Model *m, Qwen36Graph *g) {
     const int E = c->n_experts, K = c->topk, keys = c->n_layers * E;
     QwenGlobalCache *cache = m->global_cache;
     const char *pf = getenv("QWEN36_PREFETCH"), *why = NULL;
-    if (g_gguf) why = "a GGUF's experts are read by other kernels";
-    else if (m->mtp) why = "the MTP head's verifies are not chained (QWEN36_MTP=0 runs without it)";
+    if (m->mtp) why = "the MTP head's verifies are not chained (QWEN36_MTP=0 runs without it)";
     else if (!q36_slot_table_supported()) why = "it needs Metal 3, macOS 15 and the slots cut from heaps";
     else if (qg_fast_experts(K) || (pf && atoi(pf))) why = "QWEN36_FAST_EXPERTS and QWEN36_PREFETCH choose experts on the CPU";
     else if (tm_on()) why = "COLI_TIMERS ends a batch at every phase";
@@ -1555,6 +1559,19 @@ static int qg_chain_prepare(Model *m, Qwen36Graph *g) {
     g->chain_miss = calloc((size_t)c->n_layers, sizeof(*g->chain_miss));
     int ok = g->slot_table && g->slot_present && g->chain_status && g->chain_ids && g->chain_layer_ids && g->slot_addr &&
              g->chain_miss;
+    if (ok && g_gguf) {     /* a GGUF's experts: their factors by key, for the kernels that find them */
+        ok = (g->chain_factors = q36_tensor_new((size_t)keys * 3 * sizeof(float))) != NULL;
+        float *f = ok ? q36_tensor_data(g->chain_factors) : NULL;
+        for (int il = 0; ok && il < c->n_layers; il++) {
+            const GqExp *x = &m->gqx[il];
+            for (int e = 0; e < E; e++) {
+                float *k = f + 3 * ((size_t)il * E + e);
+                k[0] = x->sg ? x->sg[e] : 1.f;
+                k[1] = x->su ? x->su[e] : 1.f;
+                k[2] = x->sd ? x->sd[e] : 1.f;
+            }
+        }
+    }
     for (int i = 0; ok && i < c->n_layers; i++)
         ok = (g->chain_layer_ids[i] = q36_tensor_view(g->chain_ids, (size_t)i * K * 4, (size_t)K * 4)) != NULL;
     /* chain 1: every expert the cache does not hold yet, a top-k group at a time */
@@ -1603,6 +1620,16 @@ static int qg_layer_chain(Model *m, Qwen36Graph *g, int il, int pos) {
     QgTrunk t;
     if (!qg_trunk_bind(&t, g, c, c->is_attn[il], 0, 1, 0)) return 0;
     t.ids = g->chain_layer_ids[il];             /* the layer's choices stay for the CPU after the wait */
+    if (g_gguf) {
+        const GqExp *x = &m->gqx[il];
+        q36_gq_experts types = {x->hg, x->hu, x->hd, {0}, {0}, {0}};
+        return qg_trunk(m, g, &t, il, 1, pos, g->snap_rows, 1) && qg_shared_gpu(m, g, L, 1) &&
+               q36_expert_gate_up_gq_tab(g->eh, g->post, t.ids, g->slot_table, g->slot_present, g->chain_status,
+                                         g->chain_factors, il * E, E, 1, H, c->inter, K, &types) &&
+               q36_expert_down_gq_tab(g->ey, g->eh, t.ids, g->slot_table, g->slot_present, g->chain_status,
+                                      g->chain_factors, il * E, E, 1, H, c->inter, K, &types) &&
+               q36_expert_sum(g->x, g->ey, g->weights, g->shared, g->sum, 1, H, K);
+    }
     return qg_trunk(m, g, &t, il, 1, pos, g->snap_rows, 1) && qg_shared_gpu(m, g, L, 1) &&
            q36_expert_gate_up_tab(g->eh, g->post, t.ids, g->slot_table, g->slot_present, g->chain_status, il * E, E, 1,
                                   H, c->inter, K, g->slot_scales) &&

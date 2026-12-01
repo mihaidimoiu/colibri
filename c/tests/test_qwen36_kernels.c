@@ -2035,6 +2035,96 @@ static void test_gq_experts(int H, int I, int K, int E, int rows, int tg, int tu
     q36_tensor_free(y1);
 }
 
+/* A GGUF's experts by the table (q36_expert_*_gq_tab), in both modes: each choice the bits it gets
+ * alone through q36_expert_*_gq with its slot and factors (one pair, rows of x as a decode step's),
+ * and a choice of an absent expert or one out of range reported with its layer. */
+static void test_gq_experts_tab(int H, int I, int K, int E, int rows, int base, int tg, int tu, int td) {
+    if (!q36_slot_table_supported()) { printf("skip  GGUF expert table (needs Metal 3 and macOS 15)\n"); return; }
+    const int64_t rbg = gq_row_bytes(tg, H), rbu = gq_row_bytes(tu, H), rbd = gq_row_bytes(td, I);
+    const size_t up = (size_t)(rbg * I), down = up + (size_t)(rbu * I), bytes = down + (size_t)(rbd * H);
+    const int choices = rows * K, keys = base + E;
+    int saved = g_test_exact, ok = 1;
+    q36_tensor **slot = calloc((size_t)E, sizeof(*slot));
+    q36_tensor *table = q36_tensor_new((size_t)keys * 8), *present = q36_tensor_new((size_t)keys);
+    q36_tensor *status = q36_tensor_new(8), *factors = q36_tensor_new((size_t)keys * 3 * 4);
+    memset(q36_tensor_data(table), 0, (size_t)keys * 8);
+    memset(q36_tensor_data(present), 0, (size_t)keys);
+    float *f = q36_tensor_data(factors);
+    for (int k = 0; k < keys * 3; k++) f[k] = 0.5f + 0.25f * (frand() + 1.0f);
+    for (int e = 0; e < E; e++) {
+        slot[e] = q36_tensor_new_pooled(bytes);
+        uint8_t *p = q36_tensor_data(slot[e]);
+        gq_fill_rows(tg, p, I, H);
+        gq_fill_rows(tu, p + up, I, H);
+        gq_fill_rows(td, p + down, H, I);
+        if (e != E - 1) ok = q36_slot_table_set(table, present, (size_t)(base + e), slot[e]) && ok;   /* the last: absent */
+    }
+    ok = q36_slot_table_commit() && ok;
+    if (!ok) { printf("FAIL  GGUF expert table: the slots could not be entered\n"); g_failures++; return; }
+    q36_tensor *x = rand_tensor((size_t)rows * H, 1.0f), *idt = q36_tensor_new((size_t)choices * 4);
+    q36_tensor *pairs = q36_tensor_new((size_t)choices * 4);
+    q36_tensor *h = q36_tensor_new((size_t)choices * I * 4), *y = q36_tensor_new((size_t)choices * H * 4);
+    q36_tensor *h2 = q36_tensor_new((size_t)choices * I * 4), *y2 = q36_tensor_new((size_t)choices * H * 4);
+    int32_t *ids = q36_tensor_data(idt);
+    for (int r = 0; r < rows; r++)
+        for (int k = 0; k < K; k++) {
+            int e, taken;
+            do {
+                e = (int)((g_rng = g_rng * 1664525u + 1013904223u) >> 8) % (E - 1);   /* never the absent one */
+                taken = 0;
+                for (int j = 0; j < k; j++) taken |= ids[r * K + j] == e;
+            } while (taken);
+            ids[r * K + k] = e;
+        }
+    q36_gq_experts types = {tg, tu, td, {0}, {0}, {0}};
+    uint32_t *pp = q36_tensor_data(pairs);
+    for (int exact = 1; exact >= 0; exact--) {
+        test_set_exact(exact);
+        for (size_t i = 0; i < (size_t)choices * I; i++) F(h)[i] = F(h2)[i] = NAN;
+        for (size_t i = 0; i < (size_t)choices * H; i++) F(y)[i] = F(y2)[i] = NAN;
+        for (int p = 0; p < choices; p++) {     /* the reference: each choice alone, its slot and factors */
+            q36_tensor *s8[8] = {slot[ids[p]]};
+            const float *k3 = f + 3 * (base + ids[p]);
+            q36_gq_experts t = {tg, tu, td, {k3[0]}, {k3[1]}, {k3[2]}};
+            pp[p] = (uint32_t)p;
+            ok = q36_expert_gate_up_gq(h, x, pairs, p, 1, s8, rows, H, I, K, &t) && ok;
+            ok = q36_expert_down_gq(y, h, pairs, p, 1, s8, rows, H, I, K, &t) && ok;
+        }
+        memset(q36_tensor_data(status), 0, 8);
+        ok = q36_expert_gate_up_gq_tab(h2, x, idt, table, present, status, factors, base, E, rows, H, I, K, &types) &&
+             q36_expert_down_gq_tab(y2, h2, idt, table, present, status, factors, base, E, rows, H, I, K, &types) && ok;
+        sync_or_die();
+        char name[128];
+        snprintf(name, sizeof name, "GGUF expert table H=%d I=%d K=%d rows=%d base=%d types %d/%d/%d, %s: the same bits",
+                 H, I, K, rows, base, tg, tu, td, exact ? "exact" : "fast");
+        int same = ok && !memcmp(q36_tensor_data(h), q36_tensor_data(h2), (size_t)choices * I * 4) &&
+                   !memcmp(q36_tensor_data(y), q36_tensor_data(y2), (size_t)choices * H * 4) &&
+                   *(uint32_t *)q36_tensor_data(status) == 0;
+        printf("%s  %s\n", same ? "ok  " : "FAIL", name);
+        g_failures += !same;
+        for (int bad = 0; bad < 2; bad++) {     /* a choice of the absent expert, and one out of range */
+            int keep = ids[0];
+            ids[0] = bad ? E + 3 : E - 1;
+            memset(q36_tensor_data(status), 0, 8);
+            int took = q36_expert_gate_up_gq_tab(h2, x, idt, table, present, status, factors, base, E, rows, H, I, K,
+                                                 &types);
+            sync_or_die();
+            const uint32_t *st = q36_tensor_data(status);
+            int flagged = took && st[0] == 1 && st[1] == (uint32_t)(base / E);
+            printf("%s  GGUF expert table, %s: %s is reported\n", flagged ? "ok  " : "FAIL", exact ? "exact" : "fast",
+                   bad ? "an id out of range" : "an absent expert");
+            g_failures += !flagged;
+            ids[0] = keep;
+        }
+    }
+    test_set_exact(saved);
+    for (int e = 0; e < E; e++) q36_tensor_free(slot[e]);
+    free(slot);
+    q36_tensor_free(table); q36_tensor_free(present); q36_tensor_free(status); q36_tensor_free(factors);
+    q36_tensor_free(x); q36_tensor_free(idt); q36_tensor_free(pairs); q36_tensor_free(h); q36_tensor_free(y);
+    q36_tensor_free(h2); q36_tensor_free(y2);
+}
+
 int main(void) {
     /* GitHub's Apple Silicon runners expose Metal through the Apple Paravirtual device, where command
      * buffers never complete (tests/test_backend_metal.mm skips it too), and which need not meet the
@@ -2256,6 +2346,9 @@ int main(void) {
     test_gq_experts(256, 256, 4, 4, 20, GQ_Q4_K, GQ_Q5_K, GQ_Q4_K, 1);    /* a last tile of 3 row blocks (mm4) */
     test_gq_experts(256, 256, 4, 4, 44, GQ_Q6_K, GQ_Q4_K, GQ_Q5_K, 1);    /* a staged tile of 6 row blocks */
     test_gq_experts(256, 256, 4, 4, 52, GQ_IQ4_XS, GQ_Q8_0, GQ_Q6_K, 1);  /* and of 7 */
+    test_gq_experts_tab(2048, 512, 8, 40, 1, 0, GQ_Q4_K, GQ_Q4_K, GQ_Q5_K);      /* the 35B's layers, decode */
+    test_gq_experts_tab(2048, 512, 8, 40, 1, 400, GQ_Q4_K, GQ_Q4_K, GQ_Q6_K);    /* its last layers */
+    test_gq_experts_tab(64, 64, 4, 13, 1, 26, GQ_Q8_0, GQ_IQ4_NL, GQ_IQ4_NL);    /* blocks of 32 */
     test_gq_rows_bits(GQ_Q4_K, 3, 2048, 64);    /* the one-row 32-lane kernel against the rows' kernel */
     test_gq_rows_bits(GQ_Q5_K, 3, 2048, 64);
 
