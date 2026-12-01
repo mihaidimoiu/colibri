@@ -62,6 +62,82 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   calling; Inkling-2 calls tools, and only Inkling v1 answers 400. The headers of `cu_xb.cu` and
   `cu_tier_ops.h` listed a second device and streaming as missing from the CUDA tier; both are there.
 
+- **Vulkan: GLM-5.3's and DeepSeek V4's prompts keep their chunk beside the KV planned for the whole
+  context.** Planned at the first request (`COLI_KV_PLAN`), GLM-5.3's float16 MLA mirror for 131072
+  positions took the free memory a prompt chunk is sized from: on an RTX PRO 4000 with 62 GB, GLM-5.3 Flash
+  UD-IQ2_XXS's chunks came out 91 rows instead of v2.2.0's 256, and a 1000-token prompt went at 11.6-14.1
+  tok/s against v2.2.0's 16.1-17.5. The plan now leaves a step of 256 rows, the tier's staging room and a
+  margin (as qwen36's does, #3170) and the indexer's keys it did not count, the tier giving back what the
+  free memory lacks: chunks of 256 rows, the prompt at 20.9-23.4 tok/s, the decode as before (5.2-5.6).
+  DeepSeek V4's and V4.1's split compressed rows leave the same room: V4 Flash UD-IQ1_S's chunks 224 -> 256
+  rows, its prompt 15.4-19.3 -> 16.2-19.7 tok/s.
+- **Vulkan: the experts the CPU computes in a hybrid step reach the layer's sum.** In a decode step
+  the CPU computes the host pool's experts while the frame waits at an event the host sets, and the frame
+  then adds the CPU's sum. Every step's sum went to one place, and a frame that had read it once (a frame
+  holds a few layers' steps) could read the step before's from the device's cache: on an RTX PRO 4000,
+  Flint UD-Q4_K_XL with the hybrid gate off, 5115 of 18547 rows with CPU pairs left their CPU experts out.
+  Now and then an answer broke ("l'utente ch'ha mandato dì jë tu scrë"), and one prompt gave other texts
+  from run to run. Each step's sum goes to a place its frame has not read (16 places in turn, a prompt
+  chunk's after them; a place read already sends the frame off first), and the probe at start checks that
+  a frame waiting at the host's event reads the host's data in such a place, the timelines' frames where
+  it does not. 51418 rows checked against the full table, none off; the decode and the prompt as fast as
+  before (83.7-91.9 tok/s, the 2525-token prompt at 1556-1601 tok/s), the Italian answer sound in 5 runs of 5.
+  `COLI_VK_HYB_CHECK=1` checks every decode step that way.
+- **Vulkan: a model whose experts all fit on the card keeps them at the 64K default context.** The KV
+  mirror was planned for the whole context at the first request and took the room from the expert tier:
+  Qwen3-Coder-30B UD-Q4_K_XL on a 24 GB card sent 1986 of its 6144 experts to the CPU for positions a chat
+  never reached, 27-48 tok/s and a 2624-token prompt at 539 tok/s. Where the tier holds every expert, the
+  mirror is planned for the positions the card holds beside them and grows past them only when a
+  conversation gets there: 107.5-109.0 tok/s and the prompt at 2378 tok/s.
+- **CUDA: a GGUF whose experts all fit beside a shorter KV mirror keeps them, and its prompt keeps its
+  chunk.** The tier kept the chain's KV mirrors' room for the whole context, and a card without a chain
+  profile sized the mirrors to the host's cache, the whole context too: Qwen3.6-35B-A3B UD-Q4_K_M at the 128K
+  default on an RTX PRO 4000 held 543 of its 10240 experts off the card (decode 96.1-98.3 tok/s, a 2670-token
+  prompt staged at 335 tok/s), and with that room given to the experts the 2.68 GB mirror left 0.03 GB for
+  the prompt's chunk, which went through the per-matrix path at 129 tok/s. Where every expert fits with less
+  of that room, the tier gives the experts what they lack and the chain plans its mirrors (every path: the
+  conversation places', the exact one) for the positions the rest holds beside a prompt chunk, 67584 here;
+  past them they grow an eighth at a time, taking experts back. 105.3-109.2 tok/s and the prompt at 4041
+  tok/s, the same text as `--ctx 16384`.
+- **CUDA: a GGUF whose experts do not all fit keeps room to stage a prompt's host-pool experts.** The
+  tier counted every routed expert at the average slot of all layers, the dense ones' too, so Flint
+  UD-Q4_K_XL's budget looked like room for all of them (10143 of 12032 fit): nothing was kept for the
+  staging, and a prompt chunk's host-pool experts went to the CPU (a 2525-token prompt at 244 tok/s on an
+  RTX PRO 4000). It counts each layer's own slot now, and a prompt chunk's rows leave the staging and the KV
+  mirrors' room free: the same prompt at 1732 tok/s, the decode 93.8-95.2 tok/s.
+- **Vulkan: a prompt chunk whose layers' experts are staged whole for some and partly for others keeps
+  its frame.** The grouped GEMMs' work list grew between those layers, and freeing the one the frame had
+  used submitted the frame, so the chunk's next ops found none and the chain stopped for the request:
+  Flint UD-Q4_K_XL's 2525-token prompt went through the per-matrix path at 66 tok/s on an RTX PRO 4000. The
+  list is sized for the larger of its two forms from the start: 1575 tok/s.
+- **Tool calls to a `"strict": true` tool keep the nullable parameters the model left out, as null**
+  (#3184). OpenAI's strict mode lists every parameter in `required` and makes the optional ones
+  nullable; Qwen writes only the parameters it uses, so such a call was refused and its XML stayed in
+  the reply's content (HolmesGPT took it as its final answer, 3 of 4 calls lost in the report). On a
+  strict tool a missing required parameter whose schema allows null now comes back as `null`, in every
+  family's parser (Anthropic's `strict` tools too); one whose schema does not allow null still refuses
+  the call, and a tool without `strict` is read as before. The Qwen parser now says which call it left
+  in the text and why (`[api] qwen tool call to 'name' not taken: missing required 'cluster'`): before,
+  a second call refused beside one that parsed said nothing.
+- **CUDA: Qwen3.8-27B keeps its chain at a long context.** The CUDA tier kept room for the chain's KV
+  mirrors as floats, which the chain holds as float16: at the default 64K context UD-Q4_K_XL's trunk lost
+  21 matrices to the CPU on a 24 GB card and the chain stayed off, 8.6-9.5 tok/s and a 1209-token
+  prompt in 55 s. Counted at their size, the chain runs: 17.6-24.7 tok/s without drafts, the prompt in
+  1.5 s. Flint's experts get the room too (10143 of 12544 on the card instead of 9137).
+- **DFlash2: a drafter the card has no room for gives its memory back.** Its weights stayed on the card
+  after its rows were refused, and the chain's prompt chunks were left so little room that a 1209-token
+  prompt took 67 s instead of 1.5.
+- **Vulkan: a card whose budget shows memory it does not give keeps a long prompt on the GPU.** A
+  V100 with Qwen3.8-27B at `--ctx 45056`: the device refused the split KV cache its budget showed free,
+  the chain gave up with part of it still held, and the 21K-token prompt ran on the CPU (#3170). The
+  KV cache and a step's scratch are now planned again smaller when the device refuses them, and the
+  split says how much context would fit on the card whole. With that fault simulated on an RTX PRO
+  4000, a 4.8K-token prompt took 38 s against 357.
+- **`tools/datapoint.py` measures Qwen3-Coder again.** Its persistent campaign rendered the prompts
+  with the qwen36 family's template instead of the checkpoint's own, so Qwen3-Coder-30B-A3B ended
+  every rotating prompt on its first token (0 tokens, 0.00 tok/s) while chat worked (#3174). The
+  prompts now take the template `coli serve` uses, and a request that ends on its first token is
+  said instead of passing as a 0.00 tok/s row.
 - **Windows: a click in colibri's console no longer stops the chat.** With the console's QuickEdit
   a click in its window starts a selection, and until it ends every program writing to the console
   waits: the gateway and the chat UI log a line a request, so after two or three chats the page
@@ -110,6 +186,112 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   back to the CPU, and `coli build` builds the same way. The speed the menu shows for such a model
   is still the CPU estimate, named as one: no Metal figure is calibrated yet.
 
+- **DeepSeek V4 on Vulkan: a GGUF's experts on the block routes.** The expert batch kept V4 off the decode
+  kernel and the grouped GEMM, so a GGUF's experts went one at a time, three dispatches each. V4's activation
+  now runs in `chain_moe.comp` and the grouped block GEMMs, its route weights sit past the batch's x rows, and
+  the V4 pass rounds the hidden rows between gate+up and down on both routes. V4 Flash UD-IQ1_S on an RTX PRO
+  4000 with 62 GB, a 1000-token prompt and 300 tokens, four answers a serve, two serves a side alternated: the
+  tier's device time 120.1 -> 47.3-52.4 s, the prompt 19.5-19.8 -> 21.1-21.3 tok/s after the first answer, the
+  decode 6.32-6.40 -> 6.62-7.09; the CPU's experts bound it from there.
+- **DeepSeek V4 Flash on CUDA: every layer on the CUDA chain.** With the dense matrices on the card the
+  CPU still ran everything between them, a host round trip a matrix: the hyper-connections, the
+  compressors, the indexer and the sparse attention, 49 of a decode step's 170 ms. A prompt chunk's and a
+  decode step's layers now run on the card (`deepseek_v4_cuchain.h`, the Vulkan chain's layout op for op),
+  the host running the routed experts only, with V4's roundings where the CPU makes them (`cc_ds_round` and
+  `cc_ds_swiglu`, bit for bit against the engine's C). UD-IQ1_S on an RTX PRO 4000 with 62 GB, a 1000-token
+  prompt and 300 tokens, four answers a serve, two serves a side alternated: the prompt 20.3-21.0 ->
+  32.6-32.7 tok/s the first time and 27.4-28.0 -> 54.6-59.2 after, the decode 5.08-5.15 -> 7.16-7.23 the first
+  answer and 7.04-7.05 -> 9.35-9.89 the fourth. The chain's matrices and the head then go up in one block before
+  the tier sizes itself (uploaded at their first use they took 1 GiB more than their bytes, and the head stayed on
+  the CPU): the fourth answer's decode 8.99-10.01 -> 11.13-11.32 tok/s in a second pair of serves.
+  `COLI_CUDA_V4_CHAIN=0`: the CPU between the matrices.
+- **Kimi K3 on Vulkan: the planned MLA mirror leaves a prompt step its room.** As GLM-5.3's (#3202): the
+  mirror planned for the whole context went up after the tier had filled the card and took the room a
+  prompt chunk is sized from, the DSA layers' index keys after it uncounted. The plan now leaves them, a
+  step of 256 rows, the tier's staging room and a margin, the tier giving back what the free memory lacks.
+- **Vulkan: partial host pool promotions (GLM-5.3, DeepSeek V4.1).** Where the host pool does not hold
+  every expert the card leaves, `COLI_VK_TIER_PROMOTE_PARTIAL` was the CUDA tier's only: Vulkan's tensor copy
+  went one way. Where uploads are staged (a card without Resizable BAR), the copy engine now copies a
+  displaced resident down into the pool place its newcomer left, a resident of the newcomer's form; mapped
+  memory and a second device keep them off. `coli` sets `4` for GLM-5.3 and DeepSeek V4.1 on Vulkan too:
+  GLM-5.3 Flash UD-IQ2_XXS on an RTX PRO 4000 with 62 GB, four 300-token answers a serve, two pairs of
+  serves alternated, decode 4.47 -> 5.23 and 5.50 -> 5.95 tok/s on average, the prompt the same.
+- **GLM-5.3 on Vulkan: the indexer's keys and gates on the card for a window.** A step reads them only to
+  pool the pools it completes; every complete pool's key stays whole. The card holds them for two pools
+  past a step's most rows (8200 positions, 4 MiB a layer each instead of 64 at the 131072 default), the
+  rows moved to the window's start when they would pass its end, with the same bits: on that card the
+  tier 14.51 -> 15.80 GiB (181 more experts). `COLI_VK_IDX_WINDOW=0`: the whole context.
+- **DeepSeek V4 Flash on the CUDA tier: DeepSeek V4.1's streaming recipe.** Its engine sized its RAM
+  cache before the tier and gave none back, so the tier's host pool held 40-92 experts and nothing could
+  move up. `coli` now sets the cache at its least (`COLI_V4_EXPERT_SLOTS=22`), the partial promotions (`4`)
+  and the hybrid split (`512`) with `COLI_CUDA=1`: UD-IQ1_S on that card, a pool of 6015 experts in 38.75
+  GiB, a 1000-token prompt 16.0-22.9 -> 19.2-28.0 tok/s, the fourth 300-token answer 6.38-6.69 ->
+  7.07-7.08 (the first 5.90-6.08 -> 5.12-5.14, the hot experts placed as a conversation goes). On Vulkan
+  the same lost, so the cache keeps its size there.
+- **MiMo-V2.6 on CUDA: every layer on the CUDA chain.** With the routed experts on the CUDA tier the
+  CPU ran MiMo's attention and the dense matrices went to the card a call at a time, a prompt in blocks of
+  64 rows. Every layer of a prompt chunk and of a decode step now runs on the card (`mimo_cuchain.h`, the
+  Vulkan chain's layout on the CUDA chain's ops: the sliding windows and sink logits, the KV mirrors with
+  the host's caches canonical), a prompt in blocks of 512, the host running the routed experts. The dense
+  matrices live on the card only, which gives the tier's host pool their 5.25 GiB of RAM, a full layer's
+  mirror holds 16384 positions (`COLI_CUDA_KV_ROWS`; past them the per-matrix path, the mirrors for the
+  whole context had cost the tier 757 experts), and MiMo turns on the CUDA tier's partial promotions.
+  ggml-org's MiMo-V2.6-Flash Q2_K_S on an RTX PRO 4000 with 62 GB of RAM: a 2832-token prompt 296.5 ->
+  86.9 s (Vulkan 123.9), the third round of four 64-token answers 22.6-22.8 -> 26.8-29.7 tok/s summed.
+  `make CUDA=1 mimo-cuda-chain-check` holds it to the CPU's tokens on the tiny fixture.
+
+- **Qwen-Image on CUDA: every block of a denoising step and the VAE decoder on the card.** A CUDA build of `qwenimage` runs the diffusion transformer as one chain of the CUDA
+  ops (`qwenimage_cuchain.h`): the weights as the file holds them (a GGUF's blocks through the
+  tensor-core tiles), the attention a new full tensor-core op (`attn_full`, every image row over the
+  prompt's keys and the image's), the VAE's convolutions as taps and GEMMs (`qwenimage_vae_cu.h`, a new
+  `vae` op). Turbo Q4_K_M on an RTX PRO 4000, 8 steps: 1024x1024 in 23.7 s (12.7 s of denoising, 1.59 s
+  a step) against 46.6 s with Vulkan (4.2 s a step); 512x512 in 12.1 s against 96 on the CPU, 29.4 dB
+  from the CPU's picture (Vulkan's 29.8). `COLI_CUDA=0` keeps the CPU's.
+- **Inkling-2-Mini: a prompt chunk's experts run in the frame, CUDA and Vulkan.** The chains ran a
+  decode step's routed experts on the card and sent every prompt chunk to the host at each of its 48
+  steps, the tier running the experts from there. The CUDA backend's f16 tiles take SiTU-GLU and the
+  NVFP4 layers' global scales now (and NVFP4's blocks on the hcm tiles), Vulkan's grouped GEMMs too
+  (the scales from the expert table's words 19 and 20): a 2934-token prompt of UD-Q4_K_XL at 1212 tok/s
+  with CUDA (333 before) and 830 with Vulkan (290), UD-IQ2_XXS at 942 and 810 (350 and 290), on an RTX PRO
+  4000; the decode as before. `COLI_CUDA_CHAIN_MOE_ROWS=0` and `COLI_VK_CHAIN_MOE_ROWS=0` keep the host's
+  step.
+- **CUDA: a prompt's dense Q2_0 matrices on the tensor-core tiles.** Prism ML's ternary files are all
+  Q2_0, which the prompt GEMMs took only for routed experts: Ternary-Bonsai-2-9B's 2670-token prompt went
+  from 1196 to 2704 tok/s on an RTX PRO 4000 (the same answer), 2-4B's from 2150 to 4114; the decode as
+  before (100.9-105.2 and 175.7-182.2 tok/s).
+- **Setup: Qwen3-Coder-30B-A3B from unsloth's GGUF.** `qwen3-coder` (UD-Q4_K_XL, 17.7 GB) and
+  `qwen3-coder-q3` (UD-Q3_K_XL, 13.8 GB); the int4 container stays installable as `qwen3-coder-30b`, no
+  longer the setup's choice. On an RTX PRO 4000: 123.9-124.8 tok/s with CUDA, 107.5-109.0 with Vulkan, a
+  2624-token prompt at 2923 and 2378 tok/s; 26.1-27.5 tok/s on a Ryzen 7 PRO 8700GE (the container
+  23.7-24.7). Flint's entries read its renamed repository (`unsloth/flint-GGUF`).
+- **The MTP head drafts by itself for a dense model that has one.** Qwen3.8-27B's GGUFs carry their
+  checkpoint's head (inside UD-Q4_K_XL, the v3.1 file beside the others), and with `Q36_MTP` unset it
+  now drafts, three drafts a verify, where its drafts run on the device or the decode is the CPU's. The
+  head runs on the Vulkan device too now (it was the CPU's beside the Vulkan chain), when it leaves the
+  chain's KV cache room. UD-Q4_K_XL at 64K: an RTX PRO 4000 39.4-57.5 tok/s with CUDA (17.6-24.7
+  without drafts), 18.5-26.9 with Vulkan (13.6-15.9); a Ryzen 7 PRO 8700GE's CPU 5.3-7.8 (3.3-4.0). On
+  CUDA and the CPU the texts are those without drafts (on Vulkan a verify's batched rows can round a near
+  tie the other way); `Q36_MTP=0` keeps the head off. Beside a Vulkan chain the head decides at its first
+  draft and stays off where it would not leave the KV cache room at the context's length.
+- **`coli setup` offers Qwen3.8-27B and Flint from unsloth's GGUFs** (`qwen38-27b`, `qwen38-27b-iq2`,
+  `flint`, `flint-q3`). UD-IQ2_XXS fits an 8 to 12 GB card whole (46.4-71.9 tok/s with CUDA and its
+  head, 15.8-18.6 with Vulkan on 12 GB and 18.6-25.9 with its head on 16) where UD-Q4_K_XL runs at 3.3 to 6 there; a 32 GB machine without a card
+  now gets Flint UD-Q3_K_XL, about 20 tok/s on its CPU against 6 for Qwen3.6-35B-A3B.
+- **Prism ML's ternary Qwen3.8 models run on CUDA, Vulkan and the CPU.** The Ternary Bonsai `Q2_0`
+  files (every weight -1, 0 or +1; Apache-2.0) store their matrices in a rotated basis
+  (`prism.hadamard`), and the qwen36 engine now rotates the activations to match, on the CPU and on
+  the CUDA and Vulkan chains (a new op of each). On an RTX PRO 4000 Ternary-Bonsai-2.5-27B (7.9 GB)
+  decodes at 29.8 to 41.5 tok/s with CUDA, 44.3 to 74.7 with its MTP head and three drafts, against
+  19.7 to 20.9 for unsloth's UD-Q4_K_XL of Qwen3.8-27B; with Vulkan at 17.9 to 21.6 against 13.6 to
+  15.6. On a Ryzen 7 PRO 8700GE's CPU: 6.8 to 7.5 tok/s (9.2 to 14.8 with the head) against 2.9 to
+  3.6; 2-9B at 21.6 to 23.3, 2-4B at 34.8 to 39.2. `coli setup` offers `bonsai-27b` among its choices
+  and lists `bonsai-9b` and `bonsai-4b` without choosing them on its own. Metal does not rotate yet
+  (docs/gguf.md).
+- **`COLI_HF_XET=1`: `coli setup` downloads through `huggingface_hub` (Xet).** On a host where the
+  built-in downloader measured 17 to 38 MB/s, `huggingface_hub` with `hf_xet` measured about 96 MB/s
+  (#3179). Opt-in: every file is checked as before, the log names the downloader and each large
+  file's rate, and the built-in downloader takes over when the library is missing, fails, or is the
+  2.5.0 the report found broken.
 - **qwen36: teacher forcing (`TF=1`), colibri's for this engine.** On a `.json` reference the
   engine feeds `full_ids` through the model as a prompt, 256 rows at a time, reads every row's
   logits out and compares each position's argmax with the reference's `tf_pred`, the prompt's
@@ -148,6 +330,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   buffer again (the records:
   [the heaps](docs/experiments/qwen36-slot-heap-2026-11-28/README.md),
   [the server](docs/experiments/qwen36-server-cache-2026-11-28/README.md)).
+- **GLM-5.3 on the CPU: a prompt in chunks of 1024 rows instead of 128.** Each chunk read every layer's experts
+  the RAM cache lacks again, and its experts took a few rows each, each row its own GEMV. GLM-5.3-Flash
+  UD-IQ2_XXS on an i5-13500 with 62 GB and no GPU, a 900-token prompt: 4.7-4.8 -> 6.5-6.6 tok/s, the expert
+  reads 888 -> 233 a token, the decode the same (512 rows: 5.8-6.0). A device chain keeps its budget's chunk;
+  `GLM53_PREFILL_CHUNK` sets it.
+- **CPU: Inkling's and qwen36's MoE prompts stop waiting on their own threads.** Inkling computed a
+  prompt's every (token, expert) pair as its own GEMV, each expert's rows read once a pair: a round's pairs
+  go by expert now, its activation, gather and sum and the routing over the threads, and a decode step's
+  experts in two parallel regions instead of sixteen a layer (`INK_GX_GROUP=0`: as before). qwen36 ran a
+  prompt expert's gather, SwiGLU and sum on the engine's thread (`MOE_GQ_PAR=0`: as before), and its
+  attention converts each float16 key row once for four query heads (`kv16_dot_lanes_x4`). The same text
+  on every model. A Ryzen 7 8700GE, a 1000-token prompt: Inkling-2-Mini UD-Q4_K_XL 20.6-22.4 -> 31.1-33.7
+  tok/s and its decode 9.4-9.7 -> 10.1-11.0, UD-IQ2_XXS 20.5-21.0 -> 28.6-29.2, Qwen3-Coder-30B-A3B
+  UD-Q4_K_XL 99.6 -> 115.7 warm.
 
 - **qwen36, qwen38: `DUMP` writes every sampled row, `SNAP` falls back to `COLI_MODEL`.** `DUMP=<path>` used
   to keep the last token's logits only; it now appends every row a token is sampled from, raw f32,

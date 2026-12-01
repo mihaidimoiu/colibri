@@ -659,7 +659,7 @@ def _kimi_geometry(config, context, _model_dir):
 
 # Il default di GLM53_PREFILL_CHUNK in glm53.c. Se cambia li', cambia qui:
 # e' una costante con due consumatori.
-_GLM53_PREFILL_CHUNK = 128
+_GLM53_PREFILL_CHUNK = 1024
 
 
 def _glm53_dense_in_ram(on_disk_bytes):
@@ -1854,7 +1854,9 @@ FAMILIES = (
         capabilities=FamilyCapabilities(False, False, False, False),
         has_gateway_adapter=True,
         has_cli_adapter=True,
-        supports_accelerator=False,
+        # a CUDA build runs the transformer and the VAE on the card (qwenimage_cuchain.h), a Vulkan one with
+        # COLI_VULKAN=1 (qwenimage_chain.h); no tier to size
+        supports_accelerator=True,
         modality="image",
         tokenizer_file="processor/tokenizer.json",
     ),

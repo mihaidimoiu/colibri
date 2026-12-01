@@ -1070,6 +1070,9 @@ static int pp_victim(int layer, uint64_t hs) {
     int best = -1; uint64_t bs = 0;
     for (int l = 0; l < T.main_layers; l++) {
         if ((T.per_layer ? T.lcls[l] : 0) != cls) continue;
+#ifndef VKT_PPART_OK   /* Vulkan's way down keeps the place's form: the victim's must be the newcomer's */
+        if (form_of(l) != form_of(layer)) continue;
+#endif
         for (int x = 0; x < T.c.experts; x++) {
             VSlot *w = slot(l, x);
             if (w->state != VS_RESIDENT || w->host || w->dev || w->up || w->down || !w->ex) continue;
@@ -3504,8 +3507,8 @@ static void host_init(long long all) {
         const int ppr = pp && *pp ? atoi(pp) : 0;
 #ifdef VKT_PPART_OK   /* the CUDA tier (cu_tier.c): its tensor copy goes either way and takes the source's form */
         T.ppart = !T.full && !T.d2 && ppr > 0 && !(pe && *pe && atoi(pe) <= 0);
-#else
-        T.ppart = 0; (void)ppr;
+#else   /* Vulkan: the copy engine's way down needs staged uploads (coli_vk_tier_copies_down); a victim of the newcomer's form */
+        T.ppart = !T.full && !T.d2 && ppr > 0 && !(pe && *pe && atoi(pe) <= 0) && coli_vk_tier_copies_down();
 #endif
         if (T.ppart) rate = ppr;
     }
@@ -3554,6 +3557,14 @@ static void host_init(long long all) {
 
 int vkt_host_pool_on(void) { return T.on && T.dmax[2] > 0; }
 size_t vkt_stage_room(void) { return vkt_host_pool_on() ? T.stage_room : 0; }
+int vkt_holds_all(void) {
+    if (!T.on || !T.s) return 0;
+    const long long all = (long long)T.main_layers * T.c.experts;
+    pthread_mutex_lock(&T.mx);
+    const int held = (long long)T.dmax[0] >= all && (long long)T.dres[0] >= all;
+    pthread_mutex_unlock(&T.mx);
+    return held;
+}
 size_t vkt_budget_unfilled(void) {
     if (!T.on || !T.s) return 0;
     ColiVkPoolStats ps; coli_vk_pool_stats(1, &ps);
