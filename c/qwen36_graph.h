@@ -1467,19 +1467,16 @@ static int qg_layer_legacy(Model *m, Qwen36Graph *g, int il, int rows, int pos, 
  * chained), QWEN36_FAST_EXPERTS or QWEN36_PREFETCH (the CPU chooses among the experts there),
  * COLI_TIMERS, DUMP_LAYERS; unasked, it then steps aside without a line. A GGUF's experts
  * have kernels of their own by the table (q36_expert_*_gq_tab), with the file's ".scale"
- * factors in a table beside it (chain_factors); off for a GGUF unless asked (qg_chain_wanted). */
+ * factors in a table beside it (chain_factors). */
 /* On unless QWEN36_DECODE_AHEAD=0: 1 (unset) lets the misses size the window, N > 1 fixes it.
- * A GGUF only when asked: its experts are larger, the default cache holds fewer of them, and
- * with the GPU idle while a miss is read it measured slower (16.4 against 19.6 tok/s, a 32 GB
- * M1 Max, 12 GiB: docs/experiments/qwen36-gguf-decode-ahead-2026-12-01). Called once the model
- * is open (g_gguf). qg_chain_asked: the variable was set, so a reason it cannot run is printed. */
+ * qg_chain_asked: the variable was set, so a reason it cannot run is printed. */
 static int qg_chain_asked;
 static int qg_chain_wanted(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("QWEN36_DECODE_AHEAD");
         qg_chain_asked = e && *e;
-        on = !qg_chain_asked ? !g_gguf : atoi(e) > 0 ? atoi(e) : 0;
+        on = !qg_chain_asked ? 1 : atoi(e) > 0 ? atoi(e) : 0;
     }
     return on;
 }

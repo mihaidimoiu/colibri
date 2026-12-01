@@ -1464,9 +1464,8 @@ class Qwen36GgufGraphTest(GraphRuns):
             self.assertEqual(g["stdout"], c["stdout"])
 
     def test_a_decode_step_ahead(self):
-        """QWEN36_DECODE_AHEAD=1 on the GGUF (off there unless asked): its experts found by their own kernels in
-        the table, with the file's ".scale" factors from a table beside it. Every expert cached (a step in one
-        batch), 24 and 300 slots (a window at a time, stopped by the misses), in both modes: the logits and text
+        """QWEN36_DECODE_AHEAD (the default) on the GGUF: its experts found by their own kernels in the table, with
+        the file's ".scale" factors from a table beside it. Every expert cached (a step in one batch), 24 and 300 slots (a window at a time, stopped by the misses), in both modes: the logits and text
         of a step that waits, bit for bit, and the same hits and misses."""
         self.graph()
         plain = {"DUMP_LAYERS": None}
@@ -1474,11 +1473,11 @@ class Qwen36GgufGraphTest(GraphRuns):
         for mode in (EXACT, {}):
             for cache in (whole, G_SMALL_CACHE, G_STREAM_CACHE):
                 with self.subTest(mode=mode, cache=cache):
-                    base = self.run_engine(PROMPT, 24, mode, cache, plain)
-                    run = self.run_engine(PROMPT, 24, mode, cache, plain, {"QWEN36_DECODE_AHEAD": "1"})
+                    base = self.run_engine(PROMPT, 24, mode, cache, plain, {"QWEN36_DECODE_AHEAD": "0"})
+                    run = self.run_engine(PROMPT, 24, mode, cache, plain)
                     self.assertEqual((base["code"], run["code"]), (0, 0), run["stderr"][-3000:])
-                    self.assertNotIn("QWEN36_DECODE_AHEAD", base["stderr"])     # unasked on a GGUF: off, silent
-                    if "QWEN36_DECODE_AHEAD: off, it needs Metal 3" in run["stderr"]:
+                    self.assertNotIn("QWEN36_DECODE_AHEAD", base["stderr"])
+                    if "QWEN36_DECODE_AHEAD" not in run["stderr"]:     # unasked and unsupported: off, silent
                         self.skipTest("no table of slot addresses on this system")
                     self.assertNotIn("QWEN36_DECODE_AHEAD: off", run["stderr"])
                     if cache is not whole:

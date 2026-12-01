@@ -391,10 +391,18 @@ Where it does not run:
 - The table needs Metal 3, macOS 15 and the slots cut from heaps (the default,
   `QWEN36_SLOT_HEAP`), which a residency set keeps in memory for the kernels.
 - Plain decode steps only. A prompt and an embedding run as before. It steps aside (with a
-  line that says why when `QWEN36_DECODE_AHEAD` is set) for a GGUF (its experts have kernels of their own), with the MTP head (a
-  verify is not chained; `QWEN36_MTP=0` runs without the head), with `QWEN36_FAST_EXPERTS`
-  or `QWEN36_PREFETCH` (the CPU chooses among the experts there) and with `COLI_TIMERS`. A
+  line that says why when `QWEN36_DECODE_AHEAD` is set) with the MTP head (a verify is not
+  chained; `QWEN36_MTP=0` runs without the head), with `QWEN36_FAST_EXPERTS` or
+  `QWEN36_PREFETCH` (the CPU chooses among the experts there) and with `COLI_TIMERS`. A
   request with `DUMP_LAYERS` decodes with a wait a layer.
+- A GGUF's experts have table kernels of their own (`q36_expert_*_gq_tab`, exact and fast,
+  the file's `.scale` factors from a table beside it): the same logits as a step that waits.
+  On a 32 GB M1 Max with Qwen3.6-35B-A3B-UD-Q4_K_M and 12 GiB, 26.7 against 17.8 tok/s over
+  1,024 tokens and 16.9 against 4.5 over 256, most of it the time macOS spends on each of a
+  waiting step's 87 batches, which was unsteady there; in two probes where it was low, a
+  step that waits was faster over 256 tokens (19.4–20.7 against 16.3–16.4: a miss stops a
+  window and the GPU idles while the CPU reads it)
+  ([the record](experiments/qwen36-gguf-decode-ahead-2026-12-01/README.md)).
 - A router that chose no valid expert (non-finite logits), which a step that waits mends
   on the CPU with a line, ends the run here with one; `QWEN36_DECODE_AHEAD=0` runs as
   before.

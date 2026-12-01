@@ -1,0 +1,30 @@
+00-warmup aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 swap_mb=11266.25->11339.94 Speed: 11.33 tok/s (90.4s for 1024 tokens) | Expert cache hit rate: 96.1% (hit=321191 miss=12928) | footprint=13921745680 | exit=0
+[wait-stats] 1023 plain decode steps: 84.03 ms a step | GPU busy 22.19 | CPU blocked on the GPU 78.58 in 42.0 waits | CPU not blocked 5.45 | GPU idle 61.84 | kernel 50.82 | 86.6 batches a step
+01-B aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 swap_mb=11323.94->11315.94 Speed: 17.72 tok/s (57.8s for 1024 tokens) | Expert cache hit rate: 96.1% (hit=321191 miss=12928) | footprint=13922286304 | exit=0
+[wait-stats] 1023 plain decode steps: 52.60 ms a step | GPU busy 21.86 | CPU blocked on the GPU 47.35 in 42.0 waits | CPU not blocked 5.25 | GPU idle 30.74 | kernel 19.83 | 86.6 batches a step
+02-T aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 swap_mb=11315.94->11299.94 Speed: 26.69 tok/s (38.4s for 1024 tokens) | Expert cache hit rate: 96.1% (hit=321191 miss=12928) | footprint=13923973904 | exit=0
+[qwen36-metal] QWEN36_DECODE_AHEAD: 1023 decode steps in 9.1 batches each, 4.8 stopped by an expert not cached
+[wait-stats] 1023 plain decode steps: 33.63 ms a step | GPU busy 23.46 | CPU blocked on the GPU 25.25 in 10.2 waits | CPU not blocked 8.38 | GPU idle 10.17 | kernel 0.82 | 19.6 batches a step
+03-T aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 swap_mb=11299.94->11299.94 Speed: 26.76 tok/s (38.3s for 1024 tokens) | Expert cache hit rate: 96.1% (hit=321191 miss=12928) | footprint=13922581288 | exit=0
+[qwen36-metal] QWEN36_DECODE_AHEAD: 1023 decode steps in 9.1 batches each, 4.8 stopped by an expert not cached
+[wait-stats] 1023 plain decode steps: 33.47 ms a step | GPU busy 23.53 | CPU blocked on the GPU 25.45 in 10.2 waits | CPU not blocked 8.03 | GPU idle 9.94 | kernel 0.87 | 19.6 batches a step
+04-B aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 swap_mb=11299.94->11299.94 Speed: 17.78 tok/s (57.6s for 1024 tokens) | Expert cache hit rate: 96.1% (hit=321191 miss=12928) | footprint=13924105096 | exit=0
+[wait-stats] 1023 plain decode steps: 52.56 ms a step | GPU busy 21.72 | CPU blocked on the GPU 47.38 in 42.0 waits | CPU not blocked 5.18 | GPU idle 30.84 | kernel 20.14 | 86.6 batches a step
+05-B aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 swap_mb=11299.94->11259.94 Speed: 23.32 tok/s (43.9s for 1024 tokens) | Expert cache hit rate: 96.1% (hit=321191 miss=12928) | footprint=13923646200 | exit=0
+[wait-stats] 1023 plain decode steps: 39.20 ms a step | GPU busy 21.66 | CPU blocked on the GPU 33.88 in 42.0 waits | CPU not blocked 5.32 | GPU idle 17.54 | kernel 6.90 | 86.6 batches a step
+06-T aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 swap_mb=11179.94->11155.94 Speed: 26.92 tok/s (38.0s for 1024 tokens) | Expert cache hit rate: 96.1% (hit=321191 miss=12928) | footprint=13923318496 | exit=0
+[qwen36-metal] QWEN36_DECODE_AHEAD: 1023 decode steps in 9.1 batches each, 4.8 stopped by an expert not cached
+[wait-stats] 1023 plain decode steps: 33.45 ms a step | GPU busy 23.51 | CPU blocked on the GPU 25.35 in 10.2 waits | CPU not blocked 8.10 | GPU idle 9.94 | kernel 0.85 | 19.6 batches a step
+07-T aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 swap_mb=11155.94->11355.81 Speed: 26.49 tok/s (38.7s for 1024 tokens) | Expert cache hit rate: 96.1% (hit=321191 miss=12928) | footprint=13921745776 | exit=0
+[qwen36-metal] QWEN36_DECODE_AHEAD: 1023 decode steps in 9.1 batches each, 4.8 stopped by an expert not cached
+[wait-stats] 1023 plain decode steps: 33.67 ms a step | GPU busy 23.62 | CPU blocked on the GPU 25.50 in 10.2 waits | CPU not blocked 8.17 | GPU idle 10.05 | kernel 0.87 | 19.6 batches a step
+08-B aa91e25ab4a1bc77b7477c70b8d087df20ed40c0e1295389ecaa32237c2b17d4 swap_mb=11355.81->11339.81 Speed: 17.53 tok/s (58.4s for 1024 tokens) | Expert cache hit rate: 96.1% (hit=321191 miss=12928) | footprint=13923203808 | exit=0
+[wait-stats] 1023 plain decode steps: 52.98 ms a step | GPU busy 21.81 | CPU blocked on the GPU 47.72 in 42.0 waits | CPU not blocked 5.27 | GPU idle 31.18 | kernel 20.53 | 86.6 batches a step
+dump-B 9d2722fe980a6575238345b09968b8af1fb02c4da339dceb33868bb5260d1b7c swap_mb=11315.81->11243.81 Speed: 3.41 tok/s (75.1s for 256 tokens) | Expert cache hit rate: 90.1% (hit=79626 miss=8733) | footprint=13899627256 | exit=0
+[wait-stats] 255 plain decode steps: 279.66 ms a step | GPU busy 24.22 | CPU blocked on the GPU 272.33 in 42.0 waits | CPU not blocked 7.33 | GPU idle 255.44 | kernel 242.80 | 87.3 batches a step
+dump-B logits sha256 f810ba381973a9e96fa315a0ec2822cf3d3ae6483ed1bc21f6446953733b8f82 bytes 254279680
+dump-T 9d2722fe980a6575238345b09968b8af1fb02c4da339dceb33868bb5260d1b7c swap_mb=11243.81->11219.81 Speed: 17.82 tok/s (14.4s for 256 tokens) | Expert cache hit rate: 90.1% (hit=79626 miss=8733) | footprint=13896628984 | exit=0
+[qwen36-metal] QWEN36_DECODE_AHEAD: 255 decode steps in 9.8 batches each, 5.5 stopped by an expert not cached
+[wait-stats] 255 plain decode steps: 43.65 ms a step | GPU busy 23.59 | CPU blocked on the GPU 25.80 in 11.1 waits | CPU not blocked 17.85 | GPU idle 20.05 | kernel 1.24 | 21.9 batches a step
+dump-T logits sha256 f810ba381973a9e96fa315a0ec2822cf3d3ae6483ed1bc21f6446953733b8f82 bytes 254279680
+DONE

@@ -19,8 +19,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   ([the record](docs/experiments/qwen36-decode-ahead-window-2026-11-30/README.md)).
   On by default, and with it the expert cache's default from 32 GB up is three eighths of the RAM
   (12 GiB on 32 GB, 4.2 GB more held than the quarter); `QWEN36_DECODE_AHEAD=0` gives back both.
-  A GGUF's experts, the MTP head and `COLI_TIMERS` decode as before. `QWEN36_WAIT_STATS=1` prints
-  where a decode step's time went.
+  A GGUF's experts have table kernels of their own, the same logits: unsloth's UD-Q4_K_M at
+  12 GiB 26.7 against 17.8 tok/s over 1,024 tokens, a waiting step's per-batch cost in macOS
+  unsteady there ([the record](docs/experiments/qwen36-gguf-decode-ahead-2026-12-01/README.md)).
+  The MTP head and `COLI_TIMERS` decode as before. `QWEN36_WAIT_STATS=1` prints where a decode
+  step's time went.
 - **`POST /v1/responses`, stateless.** OpenAI's Responses request answered through the chat
   path: `input` as a string or items (messages, `function_call`, `function_call_output`),
   `instructions`, function tools, `text.format`, `reasoning.effort`; a response object back
