@@ -4793,7 +4793,6 @@ static int qwen_graph_eligible(Model *m) {
         why = text;
     } else if (g_cache_route) why = "CACHE_ROUTE=1 (cache-aware routing is the CPU engine's)";
     else if (c->n_experts < 1) why = "a dense model, with no routed experts";
-    else if (c->shared_inter < 1) why = "a model without a shared expert";
     else if (c->router_sigmoid || c->attn_sinks || c->window || c->dense_inter || c->muse)
         why = "sigmoid routing, attention sinks, a sliding window or dense layers (Flint and Muse Spark are the "
               "CPU engine's)";

@@ -336,8 +336,15 @@ def write_gguf(path, metadata, tensors):
             f.write(data + b"\0" * (-len(data) % 32))
 
 
-def write_gguf_fixture(snap, types=None, bias=None):
+# Qwen3-Coder's shape (llama.cpp's qwen3moe): every layer attends, the query has no gate half, the rotary spans the
+# head, and there is no shared expert. Heads of 128, two key-value heads.
+C_HEAD_DIM, C_KV_HEADS = 128, 2
+
+
+def write_gguf_fixture(snap, types=None, bias=None, coder=False):
     """model.gguf, gguf.json naming it and tokenizer.json, as `coli import --mode link` makes a model directory.
+    coder: Qwen3-Coder's shape instead (qwen3moe: C_HEAD_DIM, C_KV_HEADS, no DeltaNet, no attention gate, no shared
+    expert, the post-attention norm named ffn_norm).
     As llama.cpp writes them, the norms are full gamma (1 + w), A_log is A = -exp(A_log), and the DeltaNet value
     heads are in the file's (tiled) order; a random model, so nothing has to be permuted. A few matrices have a
     ".scale" (G_SCALES). types: a matrix's type by name, over gguf_type's. bias: a router bias by layer and expert
@@ -370,6 +377,18 @@ def write_gguf_fixture(snap, types=None, bias=None):
     for i in range(LAYERS):
         p = f"blk.{i}."
         norm(p + "attn_norm.weight", HIDDEN)
+        if coder:
+            norm(p + "ffn_norm.weight", HIDDEN)
+            norm(p + "attn_q_norm.weight", C_HEAD_DIM)
+            norm(p + "attn_k_norm.weight", C_HEAD_DIM)
+            matrix(p + "attn_q.weight", [HIDDEN, Q_HEADS * C_HEAD_DIM], HIDDEN ** -0.5)
+            matrix(p + "attn_k.weight", [HIDDEN, C_KV_HEADS * C_HEAD_DIM], HIDDEN ** -0.5)
+            matrix(p + "attn_v.weight", [HIDDEN, C_KV_HEADS * C_HEAD_DIM], HIDDEN ** -0.5)
+            matrix(p + "attn_output.weight", [Q_HEADS * C_HEAD_DIM, HIDDEN], (Q_HEADS * C_HEAD_DIM) ** -0.5)
+            matrix(p + "ffn_gate_inp.weight", [HIDDEN, EXPERTS], 3 * HIDDEN ** -0.5)
+            for part, n, rows in G_EXPERTS:
+                matrix(p + f"ffn_{part}_exps.weight", [n, rows, EXPERTS], n ** -0.5)
+            continue
         norm(p + "post_attention_norm.weight", HIDDEN)
         if i % 4 == 3:
             norm(p + "attn_q_norm.weight", HEAD_DIM)
@@ -398,6 +417,19 @@ def write_gguf_fixture(snap, types=None, bias=None):
         tensors.append((p + "ffn_gate_inp_shexp.weight", [HIDDEN], 0, floats(HIDDEN, HIDDEN ** -0.5)))
         for part, n, rows in G_EXPERTS:
             matrix(p + f"ffn_{part}_exps.weight", [n, rows, EXPERTS], n ** -0.5)
+    if coder:
+        a = "qwen3moe."
+        write_gguf(os.path.join(snap, "model.gguf"), [
+            ("general.architecture", 8, "qwen3moe"), (a + "block_count", 4, LAYERS), (a + "embedding_length", 4, HIDDEN),
+            (a + "attention.head_count", 4, Q_HEADS), (a + "attention.head_count_kv", 4, C_KV_HEADS),
+            (a + "attention.key_length", 4, C_HEAD_DIM), (a + "attention.value_length", 4, C_HEAD_DIM),
+            (a + "attention.layer_norm_rms_epsilon", 6, 1e-6), (a + "rope.freq_base", 6, 10000000.0),
+            (a + "expert_count", 4, EXPERTS), (a + "expert_used_count", 4, TOPK),
+            (a + "expert_feed_forward_length", 4, G_INTER)], tensors)
+        with open(os.path.join(snap, "gguf.json"), "w") as f:
+            json.dump({"gguf": "model.gguf"}, f)
+        write_tokenizer(snap)
+        return
     a = "qwen35moe."
     write_gguf(os.path.join(snap, "model.gguf"), [
         ("general.architecture", 8, "qwen35moe"), (a + "block_count", 4, LAYERS), (a + "embedding_length", 4, HIDDEN),
@@ -1763,6 +1795,70 @@ class Serve:
         log = self.log()
         self.err.close()
         return log
+
+
+@unittest.skipUnless(ENGINE, "make -C c test-qwen36-graph METAL=1 runs it (QWEN36_GRAPH_ENGINE)")
+class Qwen36CoderGraphTest(GraphRuns):
+    """The graph on a GGUF of Qwen3-Coder's shape (write_gguf_fixture coder=True, llama.cpp's qwen3moe): every layer
+    attends, the query has no gate half and the attention goes to its output projection as it is, the rotary spans
+    the 128-wide heads, and with no shared expert the experts' sum adds nothing for it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.start("qwen36-coder-graph-", lambda snap: write_gguf_fixture(snap, coder=True))
+        if cls.off and not any(f"the Metal graph is off: {why};" in cls.off for why in Qwen36GgufGraphTest.DEVICE):
+            cls.tearDownClass()
+            raise AssertionError("the Metal graph does not take the Coder fixture: " + cls.off)
+
+    def test_exact_matches_the_cpu_engine(self):
+        """Prompt and decode with 24 and 300 expert slots, and a prompt of 1600 tokens in batches of 1024 rows (the
+        last layer's tail): the CPU engine's layers and logits within 1e-4 of their largest value, and its text.
+        Both keep the attention's keys and values as floats (Q36_KV=f32: the CPU's default is float16)."""
+        self.graph()
+        long = (long_text(1600), 2, 24, {"QWEN36_PROMPT_ROWS": "1024"})
+        for text, n_new, slots, env in ((PROMPT, 6, 24, {}), (PROMPT, 6, 300, {}), long):
+            with self.subTest(n_new=n_new, slots=slots, chars=len(text)):
+                cache = {"QWEN_EXPERT_CACHE_BYTES": str(slots * gguf_payload())}
+                g = self.run_engine(text, n_new, EXACT, cache, env)
+                c = self.run_engine(text, n_new, G_CPU, {"Q36_KV": "f32"})
+                self.assert_ran(g, True)
+                self.assert_ran(c, False)
+                self.assertIn(f"slots={slots} ", g["stderr"])
+                self.assert_close(g, c, 1e-4, f"exact graph and CPU engine, {n_new} tokens after {len(text)} characters")
+                self.assertEqual(g["stdout"], c["stdout"])
+
+    def test_fast_is_close_to_exact(self):
+        """The fast kernels against exact mode, decode with experts evicted and a prompt of 1600 tokens."""
+        self.graph()
+        f = self.run_engine(PROMPT, 6, G_SMALL_CACHE)
+        x = self.run_engine(PROMPT, 6, EXACT, G_SMALL_CACHE)
+        self.assert_ran(f, True)
+        self.assert_close(x, f, 3e-4, "fast and exact graph, decode")
+        env = {"QWEN36_PROMPT_ROWS": "1024"}
+        f = self.run_engine(long_text(1600), 2, G_STREAM_CACHE, env)
+        x = self.run_engine(long_text(1600), 2, EXACT, G_STREAM_CACHE, env)
+        self.assert_close(x, f, 3e-4, "fast and exact graph, 1600 tokens in batches of 1024 rows")
+
+    def test_a_decode_step_ahead(self):
+        """QWEN36_DECODE_AHEAD (the default) on the Coder shape, every expert cached and 24 slots, in both modes: the
+        logits and text of a step that waits, bit for bit, and the same hits and misses."""
+        self.graph()
+        plain = {"DUMP_LAYERS": None}
+        whole = {"QWEN_EXPERT_CACHE_BYTES": str(600 * gguf_payload())}
+        for mode in (EXACT, {}):
+            for cache in (whole, G_SMALL_CACHE):
+                with self.subTest(mode=mode, cache=cache):
+                    base = self.run_engine(PROMPT, 24, mode, cache, plain, {"QWEN36_DECODE_AHEAD": "0"})
+                    run = self.run_engine(PROMPT, 24, mode, cache, plain)
+                    self.assertEqual((base["code"], run["code"]), (0, 0), run["stderr"][-3000:])
+                    if "QWEN36_DECODE_AHEAD" not in run["stderr"]:
+                        self.skipTest("no table of slot addresses on this system")
+                    self.assertNotIn("QWEN36_DECODE_AHEAD: off", run["stderr"])
+                    for key in ("logits", "stdout"):
+                        self.assertEqual(run[key], base[key], key)
+                    if cache is not whole:
+                        self.assertEqual(re.search(r"hit=(\d+) miss=(\d+)", run["stderr"]).groups(),
+                                         re.search(r"hit=(\d+) miss=(\d+)", base["stderr"]).groups())
 
 
 if __name__ == "__main__":
