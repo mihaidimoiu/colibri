@@ -52,8 +52,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   Measured with every expert cached on a 32 GB M1 Max: no change, so it is off
   ([the record](docs/experiments/qwen36-vs-llamacpp-2026-11-29/README.md), which also has
   llama.cpp on the same file, 52.4 against 20.9 tok/s, and where a token's time goes).
+- **`QWEN36_KERNEL_PROFILE=1`**: the Metal graph's GPU time by kernel, each dispatch timestamped by
+  the GPU in an encoder of its own, printed at exit (a measurement switch: the step is slower, the
+  text the same). [Where a decode step's GPU time goes](docs/research/qwen36-metal-gpu-time.md):
+  1,107 dependent dispatches in a serial encoder, 20.7 ms for about 2.5 GB that need 7 ms; levers
+  ranked. Also [Qwen4-35B-A3B on a Mac's GPU](docs/research/qwen4-on-metal.md), and
+  `c/tools/fork_try_merge.sh`, a dry run of an upstream merge in a temporary worktree.
 
 ### Fixed
+
+- **The prompt's expert matrix kernels bind their own buffers** (`q36_expert_*_mm`): they used the
+  ones the kernel before them left in the encoder, right only while both share one.
 
 - **A CPU setup on a Mac runs the CPU engine.** Qwen3.6's Metal build runs its graph with nothing
   set, and `coli setup --backend cpu` (or `--no-gpu`) after a Metal setup kept that build and

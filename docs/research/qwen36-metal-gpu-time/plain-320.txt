@@ -1,0 +1,6 @@
+[qwen36-metal] QWEN36_DECODE_AHEAD: a decode step goes out up to 8 layers at a time until an expert is not cached (7273 slots for 10240 experts; QWEN_EXPERT_CACHE_BYTES=18133549056 holds them all, a step then one batch)
+[qwen36-metal] QWEN36_DECODE_AHEAD: 319 decode steps in 7.5 batches each, 3.5 stopped by an expert not cached
+[wait-stats] 319 plain decode steps: 26.80 ms a step | GPU busy 20.67 | CPU blocked on the GPU 23.35 in 8.7 waits | CPU not blocked 3.44 | GPU idle 6.13 | kernel 1.56 | 15.7 batches a step
+Expert cache hit rate: 92.6% (hit=100770 miss=8084)
+Speed: 28.91 tok/s (11.1s for 320 tokens)
+exit=0

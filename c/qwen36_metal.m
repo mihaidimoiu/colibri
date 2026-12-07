@@ -487,8 +487,164 @@ const char *q36_gpu_gate_violation(void) {
     return g_gate_violation ? q36_kernel_names[g_gate_violation - 1] : NULL;
 }
 
+/* QWEN36_KERNEL_PROFILE=1 (a measurement, docs/research/qwen36-metal-gpu-time.md): every
+ * dispatch gets an encoder of its own whose start and end the GPU timestamps, and the
+ * totals by kernel go to stderr at exit. The dispatches of a step then run one after the
+ * other, so the step is slower than without it; the results are the same. */
+#define Q36_KP_PER_BATCH 2048
+#define Q36_KP_PENDING 4                        /* batches waiting to be read; macOS allows few sample buffers */
+#define Q36_KP_BUFS 8                           /* sample buffers a batch, Q36_KP_PER_BATCH dispatches each */
+typedef struct {
+    id<MTLCommandBuffer> cb;
+    id<MTLCounterSampleBuffer> buf[Q36_KP_BUFS];
+    int n;
+    short kernel[Q36_KP_BUFS * Q36_KP_PER_BATCH];
+} q36_kp_batch;
+static int g_kp_on = -1, g_kp_n, g_kp_npending;
+static id<MTLCounterSet> g_kp_set;
+static id<MTLFence> g_kp_fence;                 /* the encoders run in order: the cache's heaps are untracked */
+static id<MTLCounterSampleBuffer> g_kp_buf[Q36_KP_BUFS];
+static short g_kp_kernel[Q36_KP_BUFS * Q36_KP_PER_BATCH];
+static q36_kp_batch g_kp_pending[Q36_KP_PENDING];
+static id<MTLCounterSampleBuffer> g_kp_free[(Q36_KP_PENDING + 1) * Q36_KP_BUFS];
+static int g_kp_nfree;
+static double g_kp_s[K_COUNT], g_kp_batch_s, g_kp_span_s;
+static uint64_t g_kp_count[K_COUNT], g_kp_batches;
+int q36_gpu_flush(void);
+static void q36_end_encoder(void) {
+    if (!g_encoder) return;
+    if (g_kp_on > 0) [g_encoder updateFence:g_kp_fence];
+    [g_encoder endEncoding];
+    g_encoder = nil;
+}
+static void q36_kp_collect(void) {
+    for (int b = 0; b < g_kp_npending; b++) {
+        q36_kp_batch *p = &g_kp_pending[b];
+        [p->cb waitUntilCompleted];
+        /* The timestamps' unit is the GPU's own: scaled by the batch's span in seconds. */
+        uint64_t lo = UINT64_MAX, hi = 0;
+        const MTLCounterResultTimestamp *t[Q36_KP_BUFS] = {0};
+        NSData *keep[Q36_KP_BUFS] = {0};
+        for (int j = 0; j * Q36_KP_PER_BATCH < p->n; j++) {
+            const int n = p->n - j * Q36_KP_PER_BATCH < Q36_KP_PER_BATCH ? p->n - j * Q36_KP_PER_BATCH : Q36_KP_PER_BATCH;
+            keep[j] = [p->buf[j] resolveCounterRange:NSMakeRange(0, (NSUInteger)n * 2)];
+            t[j] = keep[j] ? (const MTLCounterResultTimestamp *)keep[j].bytes : NULL;
+            for (int i = 0; t[j] && i < 2 * n; i++) {
+                if (t[j][i].timestamp == MTLCounterErrorValue) continue;
+                if (t[j][i].timestamp < lo) lo = t[j][i].timestamp;
+                if (t[j][i].timestamp > hi) hi = t[j][i].timestamp;
+            }
+        }
+        const double span = p->cb.GPUEndTime - p->cb.GPUStartTime;
+        const double unit = hi > lo ? span / (double)(hi - lo) : 0;
+        for (int i = 0; i < p->n; i++) {
+            const MTLCounterResultTimestamp *u = t[i / Q36_KP_PER_BATCH];
+            if (!u) continue;
+            const int k = i % Q36_KP_PER_BATCH;
+            const uint64_t s = u[2 * k].timestamp, e = u[2 * k + 1].timestamp;
+            if (s == MTLCounterErrorValue || e == MTLCounterErrorValue || e < s) continue;
+            g_kp_s[p->kernel[i]] += (double)(e - s) * unit;
+            g_kp_count[p->kernel[i]]++;
+        }
+        if (hi > lo) g_kp_span_s += unit * (double)(hi - lo);
+        g_kp_batch_s += span;
+        g_kp_batches++;
+        p->cb = nil;
+        for (int j = 0; j < Q36_KP_BUFS; j++)
+            if (p->buf[j]) { g_kp_free[g_kp_nfree++] = p->buf[j]; p->buf[j] = nil; }
+    }
+    g_kp_npending = 0;
+}
+static void q36_kp_report(void) {
+    q36_gpu_flush();
+    q36_kp_collect();
+    double sum = 0;
+    uint64_t n = 0;
+    for (int k = 0; k < K_COUNT; k++) { sum += g_kp_s[k]; n += g_kp_count[k]; }
+    fprintf(stderr, "[kernel-profile] %llu batches, GPU %.1f ms, %llu dispatches, inside them %.1f ms\n",
+            (unsigned long long)g_kp_batches, g_kp_batch_s * 1e3, (unsigned long long)n, sum * 1e3);
+    for (;;) {
+        int best = -1;
+        for (int k = 0; k < K_COUNT; k++)
+            if (g_kp_count[k] && (best < 0 || g_kp_s[k] > g_kp_s[best])) best = k;
+        if (best < 0) break;
+        fprintf(stderr, "[kernel-profile] %-34s %9llu dispatches %10.2f ms %7.2f us each %5.1f%%\n",
+                q36_kernel_names[best], (unsigned long long)g_kp_count[best], g_kp_s[best] * 1e3,
+                g_kp_s[best] * 1e6 / (double)g_kp_count[best], sum > 0 ? 100.0 * g_kp_s[best] / sum : 0);
+        g_kp_count[best] = 0;
+    }
+}
+static int q36_kp_enabled(void) {
+    if (g_kp_on < 0) {
+        const char *e = getenv("QWEN36_KERNEL_PROFILE");
+        g_kp_on = 0;
+        if (e && atoi(e) > 0 && g_device) {
+            if (![g_device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+                fprintf(stderr, "[kernel-profile] off: this GPU samples no timestamps at an encoder's boundaries\n");
+            else {
+                for (id<MTLCounterSet> s in g_device.counterSets)
+                    if ([s.name isEqualToString:MTLCommonCounterSetTimestamp]) g_kp_set = s;
+                if (!g_kp_set) fprintf(stderr, "[kernel-profile] off: no timestamp counter set\n");
+                else {
+                    g_kp_fence = [g_device newFence];
+                    g_kp_on = 1;
+                    atexit(q36_kp_report);
+                    fprintf(stderr, "[kernel-profile] on: a dispatch an encoder, timed by the GPU\n");
+                }
+            }
+        }
+    }
+    return g_kp_on;
+}
+static void q36_kp_hand_off(id<MTLCommandBuffer> cb) {
+    if (!g_kp_n) return;
+    if (g_kp_npending == Q36_KP_PENDING) q36_kp_collect();
+    q36_kp_batch *p = &g_kp_pending[g_kp_npending++];
+    p->cb = cb;
+    for (int j = 0; j < Q36_KP_BUFS; j++) { p->buf[j] = g_kp_buf[j]; g_kp_buf[j] = nil; }
+    p->n = g_kp_n;
+    memcpy(p->kernel, g_kp_kernel, sizeof(short) * (size_t)g_kp_n);
+    g_kp_n = 0;
+}
+static id<MTLComputeCommandEncoder> q36_kp_encoder(int kernel) {
+    q36_end_encoder();
+    if (g_kp_n == Q36_KP_BUFS * Q36_KP_PER_BATCH) {
+        fprintf(stderr, "[kernel-profile] a batch of more than %d dispatches\n", Q36_KP_BUFS * Q36_KP_PER_BATCH);
+        exit(1);
+    }
+    if (!g_batch) g_batch = [g_queue commandBuffer];
+    const int j = g_kp_n / Q36_KP_PER_BATCH, k = g_kp_n % Q36_KP_PER_BATCH;
+    if (!g_kp_buf[j] && g_kp_nfree) g_kp_buf[j] = g_kp_free[--g_kp_nfree];
+    if (!g_kp_buf[j] && g_kp_npending) { q36_kp_collect(); g_kp_buf[j] = g_kp_free[--g_kp_nfree]; }
+    if (!g_kp_buf[j]) {
+        MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+        d.counterSet = g_kp_set;
+        d.storageMode = MTLStorageModeShared;
+        d.sampleCount = 2 * Q36_KP_PER_BATCH;
+        NSError *err = nil;
+        g_kp_buf[j] = [g_device newCounterSampleBufferWithDescriptor:d error:&err];
+        if (!g_kp_buf[j]) {
+            fprintf(stderr, "[kernel-profile] no sample buffer: %s\n", err.localizedDescription.UTF8String);
+            exit(1);
+        }
+    }
+    MTLComputePassDescriptor *pass = [MTLComputePassDescriptor computePassDescriptor];
+    pass.dispatchType = g_concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+    pass.sampleBufferAttachments[0].sampleBuffer = g_kp_buf[j];
+    pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)(2 * k);
+    pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)(2 * k + 1);
+    g_kp_kernel[g_kp_n++] = (short)kernel;
+    id<MTLComputeCommandEncoder> e = [g_batch computeCommandEncoderWithDescriptor:pass];
+    [e waitForFence:g_kp_fence];
+    return e;
+}
+
 static id<MTLComputeCommandEncoder> q36_encoder(int kernel) {
-    if (!g_encoder) {
+    if (q36_kp_enabled()) {
+        g_encoder = q36_kp_encoder(kernel);
+        q36_tensor *gate = q36_gpu_gate();
+        if (gate) [g_encoder setBuffer:gate->buffer offset:gate->offset atIndex:30];
+    } else if (!g_encoder) {
         if (!g_batch) g_batch = [g_queue commandBuffer];
         g_encoder = [g_batch computeCommandEncoderWithDispatchType:g_concurrent ? MTLDispatchTypeConcurrent
                                                                                 : MTLDispatchTypeSerial];
@@ -503,10 +659,7 @@ static id<MTLComputeCommandEncoder> q36_encoder(int kernel) {
 void q36_gpu_concurrent(int on) {
     on = on != 0;
     if (on == g_concurrent) return;
-    if (g_encoder) {                            /* encoders of one batch run in order */
-        [g_encoder endEncoding];
-        g_encoder = nil;
-    }
+    q36_end_encoder();                          /* encoders of one batch run in order */
     g_concurrent = on;
 }
 
@@ -542,15 +695,13 @@ static void q36_ws_collect(void) {
 void q36_gpu_wait_stats(Q36WaitStats *out) { *out = g_ws_sum; }
 
 int q36_gpu_flush(void) {
-    if (g_encoder) {
-        [g_encoder endEncoding];
-        g_encoder = nil;
-    }
+    q36_end_encoder();
     if (g_batch) {
         [g_batch addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             if (cb.status == MTLCommandBufferStatusError) atomic_store(&g_failed, 1);
         }];
         [g_batch commit];
+        if (g_kp_on > 0) q36_kp_hand_off(g_batch);
         g_last = g_batch;
         if (q36_ws_enabled()) {
             if (g_ws_n == Q36_WS_CAP) q36_ws_collect();
@@ -1461,7 +1612,12 @@ static int q36_experts(int kernel, q36_tensor *out, uint64_t out_bytes, q36_tens
             [e setBytes:&rg length:sizeof(rg) atIndex:12];
             [e dispatchThreadgroups:MTLSizeMake(1, cols, 8) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             if (tile <= 32) return 1;           /* no slot has a tile of 5 row blocks or more */
+            /* bound again: QWEN36_KERNEL_PROFILE gives this dispatch an encoder of its own */
             e = q36_encoder(gate_up ? K_EXPERT_GATE_UP_MM : K_EXPERT_DOWN_MM);
+            q36_bind(e, in, 0); q36_bind(e, pairs, 1); q36_bind(e, out, 2);
+            [e setBytes:&a length:sizeof(a) atIndex:3];
+            for (int k = 0; k < 8; k++) q36_bind(e, slots[k] ? slots[k] : pairs, (NSUInteger)(4 + k));
+            [e setBytes:&rg length:sizeof(rg) atIndex:12];
             [e setThreadgroupMemoryLength:64 * 32 * F4 atIndex:0];
             [e dispatchThreadgroups:MTLSizeMake((tile + 63) / 64, cols, 8) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return 1;

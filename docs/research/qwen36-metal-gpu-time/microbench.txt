@@ -1,0 +1,10 @@
+shape                            MB        cur      wide2      wide4       read   (GB/s; us a call for cur)
+DeltaNet qkv 2048x8192         16.0      304.1      330.7      337.0      352.4   55.2 us, max rel diff 3.0e-04
+DeltaNet z 2048x4096            8.0      257.2      306.3      305.4      327.4   32.6 us, max rel diff 1.1e-04
+out proj 4096x2048              8.0      226.8      310.2      285.1      330.9   37.0 us, max rel diff 2.0e-04
+shared expert 2048x512          1.0      121.7      161.1      131.0      178.2   8.6 us, max rel diff 2.3e-04
+shared down 512x2048            1.0      125.3      185.3      157.5      182.3   8.4 us, max rel diff 1.0e-04
+LM head 2048x248320           485.0      377.3      361.5      364.6      357.9   1348.0 us, max rel diff 3.2e-03
+serial encoder                             2.25 us a dispatch
+concurrent, a barrier after each           2.38 us a dispatch
+concurrent, no barriers (64 buffers)       0.07 us a dispatch

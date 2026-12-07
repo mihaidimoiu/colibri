@@ -1,0 +1,105 @@
+# Qwen4-35B-A3B on a Mac's GPU: what it would take
+
+Research of 2026-12-07, from reading the code; nothing here is built or measured yet. "Checked"
+means read in the code at the cited place; "estimate" means inferred.
+
+## Where it stands
+
+Qwen4-35B-A3B (upstream 2.4.0, catalog id `qwen4-35b`, unsloth's UD-Q4_K_XL GGUF) runs on the
+`qwen38` engine. That engine has a CPU path, a CUDA chain and tier, and a Vulkan chain and tier
+(`c/qwen38_chain.h`); it has no Metal path. On a Mac it therefore decodes on the CPU. A model of this kind on this Mac's CPU engine ran at 5.1
+tok/s (Qwen3-Coder-30B, [its record](../experiments/qwen36-coder-graph-2026-12-02/README.md)),
+against 30 to 37 for Qwen3.6 on the Metal graph. Qwen4 on the CPU here is not measured.
+
+## What Qwen4 is, as `qwen38` runs it
+
+Checked in `c/qwen38_core.h` unless marked.
+
+- **40 layers**: three Gated DeltaNet layers, then one Qwen Sparse Attention (QSA) layer, ten times
+  (`docs/qwen38.md`, the importer's `(i+1) % interval` rule). `model_type` `qwen4_moe_text`; outside
+  the DFlash drafter the forward is Qwen3.8-Flash-Next's (`:1067`).
+- **Hyper-connections (HC) instead of a residual**: every row carries four streams of the hidden
+  size (`hc_count` 4, low rank `hc_lowrank` 320, `:1113`). Each layer reads the streams twice (before
+  the mixer, before the MoE): a norm of each stream, a low-rank SiLU projection, a sigmoid mix of
+  the four into one input, and an "inject" weight per stream (`q38_gr_read`, `:2186-2210`); the
+  block's output is added back to each stream by its weight (`:2212-2218`). A final read feeds the
+  LM head. There are no separate input and post-attention norms.
+- **DeltaNet**: Qwen3.6's math, except that the gated norm's gate is a sigmoid, not SiLU (`:3951`).
+- **QSA**: gated attention (as Qwen3.6's) plus an indexer. Keys are pooled into blocks of R tokens,
+  scored against index queries with ReLU, the best `budget/R` blocks kept, and attention runs over
+  the kept positions plus the incomplete last block (`:4028-4183`). The selection takes
+  `min(blocks, budget/R)` blocks (`:4100`): **until the context passes the budget every block is
+  kept, and QSA is plain causal attention.**
+- **MoE**: 256 experts, top 8, softmax renormalised, a shared expert with a sigmoid gate: the same
+  as Qwen3.6 (`:5637-5718`).
+- **The n-gram embedding (PLE)** at one layer: bigram and trigram hashes pick 16 rows of an 11.5 GB
+  table read from disk each token, then gated and passed through a small causal convolution
+  (`q38_ple`, `:3670-3729`).
+- **MTP head**: one HC layer with QSA and MoE (`:6463-6483`).
+- Sizes (`c/setup_catalog.py`): experts 21.4 GB, dense 2.44 GB, MTP 0.6 GB, n-gram table 11.5 GB.
+
+## Against the qwen36 Metal graph
+
+| Part | The graph has it? | Work |
+|---|---|---|
+| GGUF matrices (Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, IQ4_XS) | yes, `q36_dot_gq` | reuse; slice Qwen4's fused tensors |
+| DeltaNet | yes | reuse, sigmoid gate (the `q36_gate` kernel already has the mode) |
+| Gated attention, KV, rotary | yes | reuse |
+| Router, experts, expert cache, decode ahead | yes; 256 experts and top 8 are within the graph's limits | reuse; decode ahead's router guess needs the next HC read |
+| HC read / apply | no | 4 new small kernels; the Vulkan chain has them (`c/shaders/chain_ew.comp`) |
+| Residual data flow | `x` plus norms | rewritten around the four streams |
+| QSA indexer and selection | no | new: port `c/shaders/chain_qsa.comp` (pooling, scores, a radix select); not needed while the context is within the budget |
+| Attention over selected rows | no | new gather variant |
+| PLE | no | host-side hashing and reads (reuse qwen38's), 2 matrices and a gate-and-conv kernel (`c/shaders/chain_ple.comp`) |
+| MTP head | the graph's is Qwen3.6's, and not on GGUFs | leave off at first |
+| Pictures | the graph takes none | stay on the CPU |
+
+Nothing in it is impossible: every operation has a reference in qwen38's CPU code and in its Vulkan
+shaders.
+
+## Three routes
+
+**0. Try the Vulkan chain on MoltenVK first (cheapest, unknown speed).** `qwen38` already runs its
+trunk and an expert tier on Vulkan, and the Vulkan backend loads `libMoltenVK.dylib` on macOS
+(`c/backend_vulkan.c:78`); `docs/vulkan.md` records validation runs on MoltenVK. Needs Homebrew's
+`molten-vk` and `shaderc` (for `glslc`), `make -C c qwen38 VK=1`, the Qwen4 GGUF (about 35 GB with
+the n-gram table) and `COLI_VULKAN=1`. Whether it is fast on an M1 Max is unknown: MoltenVK
+translates the shaders to Metal and nothing here has measured qwen38 that way. A day's work to know.
+
+**A. A Metal path inside `qwen38`** (recommended if route 0 is slow). A new `qwen38_metal_graph.h`
+on qwen38's own model, built like the Vulkan chain and reusing the qwen36 Metal library as it is
+(`qwen36_metal.m`, the kernels, the expert cache, its slot table and residency). Estimate: 400 to
+600 lines of new Metal kernels (HC, QSA, PLE, gather attention, ported from the Vulkan shaders),
+about 300 of wrappers, 1,200 to 2,000 of graph code. In phases: the trunk, HC and experts with
+full attention (correct up to the budget); then QSA's selection; then the MTP head.
+
+**B. Extend the qwen36 graph** (not recommended). The graph is tested against qwen36's CPU engine,
+which has no HC, QSA or PLE, so this first means porting several thousand lines of qwen38 into
+qwen36.c and moving Qwen4 between families: two CPU implementations of one model that can drift.
+Qwen3-Coder was small only because qwen36.c already ran its shape.
+
+## Testing
+
+The oracle is qwen38's CPU engine in its exact settings (`GQ_EXACT=1 Q38_KV=f32
+Q38_NATIVE_BF16=0 Q38_TRUNK_CPU_INT8=0`, as `c/tests/qwen4_moe_oracle.py` runs it), itself held to
+transformers within 5e-7 a layer. The fixture writers (`c/tools/make_qwen4_moe_tiny.py`) need torch,
+transformers and llama.cpp; a Metal test in the style of `c/tests/test_qwen36_graph.py` would want a
+small standard-library writer of the qwen4moe GGUF shape, or a fixture generated once and kept. The
+hard case is QSA's selection: a score that differs in its last bit can swap a block, so exact mode
+must score in the CPU's order (the Vulkan shader does, `chain_qsa.comp:22`), and the test's budget
+must be small enough for prompts to pass it.
+
+## Memory on 32 GB
+
+Experts 21.4 GB do not fit with everything else; a 12 GiB expert cache holds about 60% of them.
+Dense 2.44 GB, MTP 0.6 GB and the cache come to about 17.5 to 18.5 GB (estimate; Qwen3.6 measured
+16.9 GB at 12 GiB). The n-gram table is read 16 rows a token through the file cache and is not held.
+It fits. Expected speed (estimate): below Qwen3.6's 30 tok/s on its GGUF, for the HC matrices and a
+lower hit rate.
+
+## Recommendation
+
+1. Route 0: install MoltenVK and shaderc, build `qwen38` with `VK=1`, download the UD-Q4_K_XL
+   GGUF, measure tok/s against the CPU. This needs your go-ahead for the installs and the 35 GB.
+2. If it is far below Qwen3.6's 30 tok/s, route A in its phases, each landing with a test against
+   the CPU oracle and a record, as the qwen36 work did.

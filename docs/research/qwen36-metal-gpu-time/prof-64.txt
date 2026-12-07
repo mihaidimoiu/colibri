@@ -1,0 +1,45 @@
+[qwen36-metal] QWEN36_DECODE_AHEAD: a decode step goes out up to 8 layers at a time until an expert is not cached (7273 slots for 10240 experts; QWEN_EXPERT_CACHE_BYTES=18133549056 holds them all, a step then one batch)
+[qwen36-metal] QWEN36_DECODE_AHEAD: 63 decode steps in 6.3 batches each, 2.3 stopped by an expert not cached
+Expert cache hit rate: 74.1% (hit=19966 miss=6968)
+Speed: 10.84 tok/s (5.9s for 64 tokens)
+[kernel-profile] 2123 batches, GPU 3858.9 ms, 91877 dispatches, inside them 2359.5 ms
+[kernel-profile] q36_dot_i8_vec4                        24970 dispatches     629.95 ms   25.23 us each  26.7%
+[kernel-profile] q36_dot_i8_mm                           1112 dispatches     303.74 ms  273.14 us each  12.9%
+[kernel-profile] q36_expert_gate_up_tab                  2972 dispatches     181.87 ms   61.19 us each   7.7%
+[kernel-profile] q36_expert_gate_up_mm                    561 dispatches     144.07 ms  256.80 us each   6.1%
+[kernel-profile] q36_expert_gate_up_mm4                   852 dispatches     105.76 ms  124.13 us each   4.5%
+[kernel-profile] q36_expert_down_tab                     2972 dispatches      86.33 ms   29.05 us each   3.7%
+[kernel-profile] q36_rmsnorm_fast                        4748 dispatches      75.86 ms   15.98 us each   3.2%
+[kernel-profile] q36_shared_gate_row                     3116 dispatches      65.84 ms   21.13 us each   2.8%
+[kernel-profile] q36_dn_aux                              2208 dispatches      64.34 ms   29.14 us each   2.7%
+[kernel-profile] q36_rmsnorm_wide                        8847 dispatches      62.82 ms    7.10 us each   2.7%
+[kernel-profile] q36_dn_scan                             2208 dispatches      62.44 ms   28.28 us each   2.6%
+[kernel-profile] q36_expert_down_mm                       561 dispatches      55.34 ms   98.65 us each   2.3%
+[kernel-profile] q36_router_select                        312 dispatches      52.41 ms  167.97 us each   2.2%
+[kernel-profile] q36_router_select_row                   2973 dispatches      48.28 ms   16.24 us each   2.0%
+[kernel-profile] q36_expert_down_mm4                      852 dispatches      48.25 ms   56.63 us each   2.0%
+[kernel-profile] q36_dn_conv                             2448 dispatches      40.33 ms   16.48 us each   1.7%
+[kernel-profile] q36_expert_sum                          3155 dispatches      32.36 ms   10.26 us each   1.4%
+[kernel-profile] q36_dn_l2                               2448 dispatches      27.91 ms   11.40 us each   1.2%
+[kernel-profile] q36_gate                                3285 dispatches      26.78 ms    8.15 us each   1.1%
+[kernel-profile] q36_dn_chunk_step                        450 dispatches      24.67 ms   54.83 us each   1.0%
+[kernel-profile] q36_router_softmax_fast                 3285 dispatches      24.57 ms    7.48 us each   1.0%
+[kernel-profile] q36_add                                 3285 dispatches      19.12 ms    5.82 us each   0.8%
+[kernel-profile] q36_expert_gate_up                       287 dispatches      18.47 ms   64.34 us each   0.8%
+[kernel-profile] q36_silu_mul                            3116 dispatches      18.34 ms    5.89 us each   0.8%
+[kernel-profile] q36_scale_rows                          3116 dispatches      17.04 ms    5.47 us each   0.7%
+[kernel-profile] q36_dn_chunk_inv                         240 dispatches      17.03 ms   70.96 us each   0.7%
+[kernel-profile] q36_attn_gqa_pv_half                     765 dispatches      15.83 ms   20.69 us each   0.7%
+[kernel-profile] q36_attn_gqa_qk_half                     765 dispatches      15.61 ms   20.41 us each   0.7%
+[kernel-profile] q36_dn_aux4                              240 dispatches      11.87 ms   49.44 us each   0.5%
+[kernel-profile] q36_dn_chunk_gram                        240 dispatches      11.70 ms   48.77 us each   0.5%
+[kernel-profile] q36_attn_rope                           1675 dispatches       9.55 ms    5.70 us each   0.4%
+[kernel-profile] q36_attn_gqa_softmax                     765 dispatches       6.56 ms    8.57 us each   0.3%
+[kernel-profile] q36_expert_down                          287 dispatches       6.51 ms   22.69 us each   0.3%
+[kernel-profile] q36_dn_chunk_uw                          240 dispatches       5.59 ms   23.28 us each   0.2%
+[kernel-profile] q36_attn_kv_half                         838 dispatches       5.30 ms    6.32 us each   0.2%
+[kernel-profile] q36_attn_split                           774 dispatches       5.20 ms    6.72 us each   0.2%
+[kernel-profile] q36_attn_gqa_reduce                      765 dispatches       4.65 ms    6.07 us each   0.2%
+[kernel-profile] q36_attn_pv8_half                         72 dispatches       3.96 ms   55.01 us each   0.2%
+[kernel-profile] q36_attn_qk8_half                         72 dispatches       3.31 ms   45.91 us each   0.1%
+exit=0
