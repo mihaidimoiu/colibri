@@ -494,7 +494,9 @@ def require_model(model, file="tokenizer.json", engine=None, target="", build="c
         sys.exit(f"{C.yel}no model directory given.{C.r}\n  {NO_MODEL_HINT}")
     if not os.path.isdir(model):
         sys.exit(f"{C.yel}model not found:{C.r} {model}\n  set COLI_MODEL or use --model")
-    if file and not os.path.exists(os.path.join(model, file)):
+    if file and not os.path.exists(os.path.join(model, file)) and not (
+        file == "tokenizer.json" and os.path.exists(os.path.join(model, "tokenizer-compat", "tokenizer.json"))
+    ):
         sys.exit(f"{C.yel}{file} is missing from {model}{C.r}")
     if engine and not os.path.exists(engine):
         label = f"{target} " if target else ""
@@ -4145,8 +4147,13 @@ def cmd_web(a):
         # process by its pid) or a crash does not leave it holding its port. Its stdin is no pipe:
         # on Windows a thread waiting on one (the UI watched for it to close) held it, and a child
         # the UI started, which inherits it, could not start until that read ended (#3140)
+        # Pass --api-key to the UI child via env (not argv) so local loopback sessions can authenticate (#2063).
+        ui_key = getattr(a, "api_key", None)
+        ui_env = None
+        if ui_key and os.environ.get("COLI_API_KEY") != ui_key:
+            ui_env = dict(os.environ, COLI_API_KEY=ui_key)
         ui = subprocess.Popen([sys.executable, server, "--host", a.host, "--port", str(ui_port), "--backend", api.rstrip("/"),
-                               "--exit-with-parent", str(os.getpid())], stdin=subprocess.DEVNULL)
+                               "--exit-with-parent", str(os.getpid())], stdin=subprocess.DEVNULL, env=ui_env)
     if ui is not None and not getattr(a, "no_browser", False):
         import threading, urllib.request, webbrowser
         def opener():

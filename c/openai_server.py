@@ -1251,11 +1251,14 @@ def parse_k3_tool_calls(reply, tools=None):
                         args[key] = val
                     else:
                         try:
-                            args[key] = json.loads(val)
+                            parsed = json.loads(val)
+                            if not _json_shaped(parsed):    # NaN, Infinity, 1e999
+                                raise ValueError(val)
+                            args[key] = parsed
                         except (json.JSONDecodeError, ValueError):
                             container = _literal_container(val, (typ,))
                             args[key] = val if container is None else container
-                arguments = json.dumps(args, ensure_ascii=False)
+                arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
             calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                           "function": {"name": name, "arguments": arguments}})
     if THINK_CLOSE in text:
@@ -1330,7 +1333,7 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
             _sideband_text, calls = parse_k3_tool_calls(tool_reply, tools)
             return reply.strip(), calls, None, None
         return parse_k3_tool_calls(reply, tools) + (None, None)  # pre-#1147 engines
-    if chat_flavor() in ("qwen36", "qwen38", "qwen3_coder", "lfm3"):
+    if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3"):
         return parse_qwen_tool_calls(reply, tools) + (None, None)
     if chat_flavor() == "muse":
         return parse_muse_tool_calls(reply, tools) + (None, None)
@@ -1383,7 +1386,7 @@ _TOOL_TRACE_LOCK = threading.Lock()
 def _call_openers(text):
     """How many tool calls `text` opens, counted by the family's per-call marker."""
     # shortcut: kimi's marker opens a block, not a call; count its calls if K3 is ever traced
-    marker = ("<function=" if chat_flavor() in ("qwen36", "qwen38", "qwen3_coder", "lfm3")
+    marker = ("<function=" if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3")
               else _tool_stream_markers()[-1])
     return text.count(marker)
 
@@ -1430,7 +1433,7 @@ class ToolTextStream:
         self.tools = tools
         self.sideband = sideband
         self.qwen = (QwenToolStream(emit, tools) if chat_flavor() in
-                     ("qwen36", "qwen38", "qwen3_coder", "lfm3") else None)
+                     ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3") else None)
         self.buf = ""
         self.in_tool = False
         self.hold = _tool_hold()
@@ -1532,6 +1535,26 @@ def detect_chat_flavor(family_id, model_dir):
                     "effective_reasoning_effort = reasoning_effort if reasoning_effort is defined" in text and
                     "enable_thinking" not in text):
                 return "glm53_full"
+        return None
+    if family_id == "qwen38" and model_dir:
+        try:
+            config = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            config = {}
+        if isinstance(config, dict):
+            text_cfg = config.get("text_config")
+            types = (config.get("model_type"), text_cfg.get("model_type") if isinstance(text_cfg, dict) else None)
+            if any(t in ("qwen4_moe", "qwen4_moe_text") for t in types):
+                return "qwen4"
+        for name in ("chat_template.jinja", "tokenizer-compat/chat_template.jinja",
+                     "tokenizer_config.json", "tokenizer-compat/tokenizer_config.json"):
+            try:
+                text = (Path(model_dir) / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "Qwen4 Jinja chat template" in text or (
+                    "<|im_start|>tool\\n" in text and "Reasoning effort is set to " in text):
+                return "qwen4"
         return None
     if family_id != "qwen36" or not model_dir:
         return None
@@ -1794,10 +1817,10 @@ def parse_inkling2_tool_calls(reply, tools=None):
         if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
             continue
         args = obj.get("args", {})
-        if not isinstance(args, dict) or (tools and obj["name"] not in names):
+        if not isinstance(args, dict) or not _json_shaped(args) or (tools and obj["name"] not in names):
             continue
         calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
-                      "function": {"name": obj["name"], "arguments": json.dumps(args, ensure_ascii=False)}})
+                      "function": {"name": obj["name"], "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}})
     text = "".join(content).replace(INK2_CALL_OPEN, "").replace(INK2_CALL_CLOSE, "")
     return text.strip(), calls
 
@@ -3310,7 +3333,7 @@ def render_chat_qwen3_coder(messages, tools=None, tool_choice=None, add_generati
 QWEN_CALL_RE = re.compile(
     r"<tool_call>\s*<function=([^>\n]+)>\s*(.*?)</function>\s*</tool_call>", re.S)
 QWEN_FUNCTION_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)</function>", re.S)
-QWEN_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n(.*?)\n</parameter>", re.S)
+QWEN_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>?\n(.*?)\n</parameter(?:[>=]|(?=\s|$))", re.S)
 
 
 def _qwen_argument(raw, declared, root=None):
@@ -3815,6 +3838,205 @@ def render_chat_qwen38(messages, enable_thinking=True, reasoning_effort=None, to
     if add_generation_prompt:
         parts.append("<|im_start|>assistant\n")
         parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
+    return "".join(parts)
+
+
+def _qwen4_tool_block(tools):
+    """Qwen4's `# Tools` system section, byte-identical to tokenizer-compat/chat_template.jinja."""
+    lines = [
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+    ]
+    for tool in tools:
+        if not isinstance(tool, dict):
+            raise APIError(400, "Each tool must be an object.", "tools")
+        if tool.get("type") == "function" and "function" in tool:
+            entry = tool
+        elif "function" in tool:
+            entry = {"type": "function", "function": tool["function"]}
+        else:
+            entry = {"type": "function", "function": tool}
+        lines.append(json.dumps(entry, ensure_ascii=False, separators=(", ", ": ")) + "\n")
+    lines.append(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+        "{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+    )
+    return "".join(lines)
+
+
+def _qwen4_tool_calls(tool_calls, index):
+    """Render Qwen4 assistant tool_calls, byte-identical to tokenizer-compat/chat_template.jinja."""
+    if tool_calls is not None and not isinstance(tool_calls, list):
+        raise APIError(400, "`tool_calls` must be an array.", f"messages.{index}.tool_calls")
+    out = []
+    for position, call in enumerate(tool_calls or []):
+        if not isinstance(call, dict):
+            raise APIError(400, "Each tool call must be an object.",
+                           f"messages.{index}.tool_calls.{position}")
+        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            raise APIError(400, "`function.name` must be a non-empty string.",
+                           f"messages.{index}.tool_calls.{position}.function.name")
+        out.append(f"<tool_call>\n<function={name}>\n")
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            if args.strip():
+                try:
+                    args = json.loads(args)
+                except (TypeError, ValueError, RecursionError):
+                    raise APIError(400, "`function.arguments` must be a JSON object.",
+                                   f"messages.{index}.tool_calls.{position}.function.arguments")
+            else:
+                args = None
+        if isinstance(args, dict):
+            for key, value in args.items():
+                kstr = key if isinstance(key, str) else json.dumps(
+                    key, ensure_ascii=False, separators=(", ", ": "))
+                vstr = value if isinstance(value, str) else json.dumps(
+                    value, ensure_ascii=False, separators=(", ", ": "))
+                out.append(f"<parameter={kstr}>\n{vstr}\n</parameter>\n")
+        elif args is not None:
+            raise APIError(400, "`function.arguments` must be a JSON object.",
+                           f"messages.{index}.tool_calls.{position}.function.arguments")
+        out.append("</function>\n</tool_call>")
+    return "".join(out)
+
+
+def _qwen4_reorder_tool_results(messages):
+    """Reorder consecutive text-only tool results by matching tool_call_id against the
+    preceding assistant's tool_calls order, mirroring tokenizer-compat/chat_template.jinja."""
+    ordered = []
+    call_ids = []
+    pending = []
+    unresolved = False
+    for message in list(messages) + [None]:
+        if message is None or not isinstance(message, dict) or message.get("role") != "tool":
+            if pending:
+                if not unresolved:
+                    pending.sort(key=lambda item: item[0])
+                ordered.extend(item[1] for item in pending)
+                pending = []
+                unresolved = False
+            if message is not None:
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    call_ids = []
+                    for call in (message.get("tool_calls") or []):
+                        if isinstance(call, dict) and call.get("id") is not None:
+                            call_ids.append(str(call["id"]))
+                ordered.append(message)
+        else:
+            content = message.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, str) and (
+                            not isinstance(part, dict) or part.get("type") != "text"):
+                        unresolved = True
+            elif content is not None and not isinstance(content, str):
+                unresolved = True
+            cid = message.get("tool_call_id")
+            pos = None
+            if cid is not None:
+                scid = str(cid)
+                for idx_c, call_id in enumerate(call_ids):
+                    if call_id == scid:
+                        pos = idx_c
+                        break
+            if pos is None:
+                unresolved = True
+            pending.append((pos, message))
+    return ordered
+
+
+def render_chat_qwen4(messages, enable_thinking=True, reasoning_effort=None, tools=None,
+                      tool_choice=None, add_generation_prompt=True, preserve_thinking=True):
+    """Qwen4-35B-A3B's chat template (tokenizer-compat/chat_template.jinja), byte for byte.
+
+    Key differences from Qwen3.8:
+    - Always opens with its own `<|im_start|>system\\nReasoning effort is set to {effort}.`
+      turn (plus `# Tools` when tools are present); the user's own system/developer messages
+      follow as separate `<|im_start|>system` turns.
+    - Supported efforts: xhigh, high (default), low, off (when thinking is disabled).
+    - `<think>{reasoning}</think>{content}{tool_calls}` with no newlines around tags.
+    - Tool results render as `<|im_start|>tool\\n{content}\\n<|im_end|>\\n`."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if tool_choice in ("none",):
+        tools = None
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "`tools` must be an array.", "tools")
+    tools, forced = _forced_tools(tools, tool_choice)
+
+    if not enable_thinking:
+        effort = "off"
+    else:
+        raw_effort = reasoning_effort if reasoning_effort is not None else "high"
+        mapped = {"minimal": "low", "medium": "high", "none": "off"}.get(raw_effort, raw_effort)
+        if mapped not in ("xhigh", "high", "low", "off"):
+            raise APIError(400, "Qwen4 reasoning_effort must be xhigh, high, low, or off.",
+                           "reasoning_effort")
+        effort = mapped
+
+    sys_body = f"Reasoning effort is set to {effort}."
+    if tools:
+        block = _qwen4_tool_block(tools)
+        if forced:
+            block += forced_tool_instruction(forced)
+        elif tool_choice == "required":
+            block += TOOL_CHOICE_REQUIRED_INSTRUCTION
+        sys_body += "\n\n" + block
+    parts = [f"<|im_start|>system\n{sys_body}<|im_end|>\n"]
+
+    ordered = _qwen4_reorder_tool_results(messages)
+    last_user = -1
+    if not preserve_thinking:
+        for idx, msg in enumerate(ordered):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user = idx
+
+    for index, message in enumerate(ordered):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        role = message.get("role")
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant", "tool"):
+            raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        raw = message.get("content")
+        text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if role in ("system", "user"):
+            parts.append(f"<|im_start|>{role}\n{text}<|im_end|>\n")
+        elif role == "assistant":
+            if not preserve_thinking and index < last_user:
+                reasoning = ""
+            else:
+                raw_r = message.get("reasoning_content")
+                if raw_r is None:
+                    raw_r = message.get("reasoning")
+                if raw_r is None:
+                    reasoning = ""
+                elif isinstance(raw_r, str):
+                    reasoning = raw_r.strip()
+                else:
+                    raise APIError(400, "`reasoning_content` must be a string.",
+                                   f"messages.{index}.reasoning_content")
+            if add_generation_prompt is CONTINUE_IN_THINK and index == len(ordered) - 1:
+                parts.append(f"<|im_start|>assistant\n<think>{reasoning}")
+                continue
+            body_text = text.strip()
+            calls = message.get("tool_calls")
+            rendered_calls = _qwen4_tool_calls(calls, index) if calls else ""
+            terminator = "" if (not add_generation_prompt and index == len(ordered) - 1) else "<|im_end|>\n"
+            parts.append(
+                f"<|im_start|>assistant\n<think>{reasoning}</think>{body_text}{rendered_calls}{terminator}"
+            )
+        elif role == "tool":
+            parts.append(f"<|im_start|>tool\n{text}\n<|im_end|>\n")
+
+    if add_generation_prompt:
+        parts.append("<|im_start|>assistant\n<think></think>" if effort == "off"
+                     else "<|im_start|>assistant\n<think>")
     return "".join(parts)
 
 
@@ -4374,6 +4596,11 @@ def expand_qwen38_images(messages, model_dir, max_tokens=None, pad=QWEN38_IMAGE_
 # window reaches 16M pixels, 16384 tokens, and the tower attends over all of a picture's patches
 LFM3_IMAGE_PAD = "<|image|>"
 LFM3_MAX_IMAGE_TOKENS = 1024
+# Qwen3.6's and Qwen4's (and Qwen3.8's) ceiling: the processor's window reaches 16.7M pixels, 16384 tokens,
+# and the tower attends over all of a picture's patches. 2048 tokens keep a 1920 x 1080 picture whole (2040)
+# and a 12-megapixel photo to about 2 megapixels: its tower in the CUDA card's room beside an expert tier
+# (coli_cuda_vision_blocks), where 4800 tokens went to the CPU (293 s on an RTX PRO 4000).
+QWEN_MAX_IMAGE_TOKENS = 2048
 
 
 def _preprocess_ml4_image(data, model_dir, max_tokens=None):
@@ -5176,7 +5403,8 @@ def parse_mistral_tool_calls(reply, tools=None):
             args, end = decoder.raw_decode(rest.lstrip())
         except ValueError:
             return reply.strip(), []
-        if not isinstance(args, dict) or rest.lstrip()[end:].strip().replace(ML4_EOS, ""):
+        if (not isinstance(args, dict) or not _json_shaped(args)   # 1e999 reads as inf
+                or rest.lstrip()[end:].strip().replace(ML4_EOS, "")):
             return reply.strip(), []
         calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
                       "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}})
@@ -5503,7 +5731,7 @@ def default_reasoning_effort():
     opt-in default (none), which COLI_THINK=1 turns on for all of them."""
     if chat_flavor() in ("qwen38", "muse", "glm53_full"):
         return "xhigh"
-    if ARCH == "mimo" or chat_flavor() == "lfm3" or os.environ.get("COLI_THINK", "0") == "1":
+    if ARCH == "mimo" or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
         return "high"
     return None
 
@@ -5555,6 +5783,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "glm53":
         return render_chat_glm53(messages, enable_thinking, reasoning_effort, tools,
                                  tool_choice, add_generation_prompt)
+    if chat_flavor() == "qwen4":
+        return render_chat_qwen4(messages, enable_thinking, reasoning_effort, tools,
+                                 tool_choice, add_generation_prompt, preserve_thinking)
     if chat_flavor() == "qwen38":
         return render_chat_qwen38(messages, enable_thinking, reasoning_effort, tools,
                                   tool_choice, add_generation_prompt)
@@ -6300,8 +6531,7 @@ def generation_options(body, limit):
     stop_sequences = parse_stop_sequences(body)
     if body.get("frequency_penalty", 0) or body.get("presence_penalty", 0):
         raise APIError(400, "Token penalties are not supported yet.", None, "unsupported_parameter")
-    # `seed` is accepted for request-shape compatibility and silently discarded:
-    # this server puts no per-request seed on the wire, at any temperature.
+    # `seed` is read by seed_option(), against the engine that serves the request.
     # response_format -> optional per-request grammar for the engine's grammar-forced
     # draft source (#70/#148). NEVER a sampling constraint: drafts are verified, so a
     # schema the engine cannot compile degrades to "no speedup", not to an error and
@@ -6860,7 +7090,26 @@ def _completion_choice_fields(stats, *, raw_text, text, chat, engine_k, echo, di
     return text, logprobs_obj, finish_reason
 
 
-def _engine_extension_args(engine_k):
+SEED_MIN, SEED_MAX = -2 ** 63, 2 ** 63 - 1
+
+
+def seed_option(body, honoured):
+    """The `seed` to send the engine, or None.
+
+    An engine that does not seed its requests (`FamilyCapabilities.seed`) is sent
+    nothing and the field stays accepted and ignored, as before (#1720). One that
+    does gets any signed 64-bit integer; anything else is a named 400, since a
+    seed the engine cannot take would otherwise be dropped in silence."""
+    seed = body.get("seed")
+    if seed is None or not honoured:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, int) or not SEED_MIN <= seed <= SEED_MAX:
+        raise APIError(400, "`seed` must be an integer between -2^63 and 2^63-1.",
+                       "seed", "invalid_value")
+    return seed
+
+
+def _engine_extension_args(engine_k, seed=None):
     """The `Engine.generate()` keyword arguments that carry this request's SUBMIT
     extension, built once from the parsed options and spread at each call site.
 
@@ -6875,10 +7124,13 @@ def _engine_extension_args(engine_k):
     /v1/systemone's scoring sends its keys through the same rule (`_engine_gbytes_args`):
     without the field, colibri.c refused its header and the request waited for an answer
     that never came."""
-    if not engine_k:
-        return {}
-    args = {"logprobs": engine_k}
-    args.update(_engine_gbytes_args())
+    args = {}
+    if engine_k:
+        args["logprobs"] = engine_k
+    if seed is not None:
+        args["seed"] = seed
+    if args:
+        args.update(_engine_gbytes_args())
     return args
 
 
@@ -7559,6 +7811,7 @@ class Engine:
         self.supports_logprobs_echo = (family.capabilities.logprobs_echo
                                        and CHAT_FLAVOR in (None, arch))
         self.supports_tok_ids = (arch == "glm")
+        self.supports_seed = family.capabilities.seed
         child_env = dict(env or os.environ, SNAP=str(model), SERVE="1", SERVE_BATCH="1",
                          NGEN=str(max_tokens), KV_SLOTS=str(kv_slots))
         # All three are off unless set (0 = off). When one fires the engine is killed and
@@ -8267,7 +8520,7 @@ class Engine:
     def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None, stopped=None, on_accept=None, audio=None,
                  on_tool=None, image=None, logprobs=0, pin=False, on_echo=None,
-                 gbytes_before_ext=False):
+                 gbytes_before_ext=False, seed=None):
         if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
             raise APIError(400, "Invalid cache slot.", "cache_slot")
         # GLM's ids=1 intake consumes decimal token IDs directly, without a
@@ -8344,6 +8597,8 @@ class Engine:
             ext += " pin=1"
         if token_ids:
             ext += " ids=1"
+        if seed is not None:
+            ext += f" seed={int(seed)}"
         # `gbytes_before_ext` asks for the 7th numeric field ahead of the extension keys
         # even with no grammar or audio payload to describe. It defaults to False, so
         # every caller that does not ask keeps the wire it had.
@@ -8391,14 +8646,16 @@ class Engine:
         # the dispatcher never parses a tail for a request that did not ask for one.
         generated_logprobs = []
 
-        def _cancel():
+        refused = None     # the caller's APIError from on_accept: raised once the engine stopped
+
+        def _cancel(why=None):
             # #2290: the client left mid-turn. The admission (the slot) stays this
             # request's until the engine stops, so say so: without a line the server
             # looks healthy and idle while every later request queues behind it.
             nonlocal cancel_sent, cancel_at
             cancel_sent = True
             cancel_at = time.monotonic()
-            sys.stderr.write(f"[api] {request_id}: the client left while the engine was "
+            sys.stderr.write(f"[api] {request_id}: {why or 'the client left'} while the engine was "
                              f"{'generating' if produced else 'reading the prompt'}; "
                              "cancelling, the slot frees when the engine stops\n")
             self._write_frame(request_id, f"CANCEL {request_id}\n".encode(), "CANCEL")
@@ -8406,18 +8663,25 @@ class Engine:
         def _cancelled():
             sys.stderr.write(f"[api] {request_id}: the engine stopped "
                              f"{time.monotonic() - cancel_at:.1f} s after the cancel; the slot is free\n")
-            return ClientCancelled()
+            return refused or ClientCancelled()
 
         def _accept(info):
             # #597: commit exactly once, on the first of ACCEPT / DATA / DONE. A new engine sends
             # ACCEPT before any output, so on_accept fires before prefill and a preceding
             # CONTEXT_EXCEEDED never reaches here (it propagates as a 400 with nothing committed).
             # An older engine that never sends ACCEPT still commits on its first DATA/DONE.
-            nonlocal accepted
+            # on_accept may turn the prompt down with an APIError (context compaction, by the
+            # engine's count): the turn is cancelled and the error raised when the engine stops,
+            # by #2290's rule, as nothing was committed.
+            nonlocal accepted, refused
             if not accepted:
                 accepted = True
                 if on_accept is not None:
-                    on_accept(info)
+                    try:
+                        on_accept(info)
+                    except APIError as error:
+                        refused = error
+                        _cancel("the prompt was turned down at its accept")
 
         while True:
             try:
@@ -10720,6 +10984,7 @@ class APIHandler(BaseHTTPRequestHandler):
                                 "engine yet.", "response_format", "unsupported_parameter")
         engine_k, echo, display_k = logprobs_options(
             body, chat, getattr(self.server.engine, "supports_logprobs_echo", False))
+        seed = seed_option(body, getattr(self.server.engine, "supports_seed", False))
         stop_sequences, ignore_leading_stop = stop_policy(body, chat)
         cache_slot = body.get("cache_slot")
         if (cache_slot is not None and
@@ -10744,12 +11009,12 @@ class APIHandler(BaseHTTPRequestHandler):
             # bool("false") is True: a string, number or object would have turned the usage frame on
             raise APIError(400, "`stream_options.include_usage` must be a boolean.", "stream_options.include_usage")
         include_usage = bool(include_usage)
-        return (maximum, temperature, top_p, grammar, engine_k, echo, display_k,
+        return (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
                 stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage)
 
     def generation(self, body, prompt, request_id, chat, tools=None, tool_choice=None,
                    enable_thinking=False, audio=None, image=None,
-                   add_generation_prompt=True, compaction=None):
+                   add_generation_prompt=True, compaction=None, fit=False):
         # COLI_DEBUG tees the engine transaction to stderr: 1 = decoded output stream only,
         # 2 = both sides (rendered prompt + output). render_chat already folds prior turns and
         # tool results into `prompt`, so level 2 is the full conversation the engine saw.
@@ -10760,12 +11025,35 @@ class APIHandler(BaseHTTPRequestHandler):
         if dbg >= 2:
             sys.stderr.write(f"\n===== PROMPT [{request_id}] =====\n{prompt}\n===== OUTPUT [{request_id}] =====\n")
             sys.stderr.flush()
-        (maximum, temperature, top_p, grammar, engine_k, echo, display_k,
+        (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
          stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage) = (
             self._generation_request_options(body, chat))
         # tools and tool_choice come from chat_completion() already processed/filtered
         if chat and tool_choice == "none":
             tools = None          # client forbade tools: never surface tool_calls
+
+        def fits(info=None):
+            """fit (context compaction): the engine's own count of the prompt, at its ACCEPT,
+            leaves the answer the room _context_pressure promises (up to a quarter of the
+            context), or the turn is refused as context_length_exceeded and the conversation
+            compacted. The pressure check before it estimates by characters, and a prompt of
+            code has more tokens a character than the chat's prose measured: it passed, and the
+            engine cut the answer to what was left of the context."""
+            used = (info or {}).get("prompt_tokens")
+            limit = getattr(self.server, "context_limit", None)
+            if not fit or used is None or not limit:
+                return
+            room = min(maximum, limit // 4)
+            if used + room <= limit:
+                return
+            print(f"[compact] the engine counts {used} prompt tokens: {limit - used} left for the answer, "
+                  f"less than {room}; compacting first", file=sys.stderr)
+            error = APIError(400, f"This model's maximum context length is {limit} tokens, however your "
+                             f"messages resulted in {used} tokens, which leaves less than {room} for the "
+                             f"answer.", "messages", "context_length_exceeded")
+            error.context = (used, limit)
+            raise error
+
         prefer_slot = None
         cache_key = None
         if cache_slot is None and self.server.kv_slots > 1:
@@ -10809,10 +11097,11 @@ class APIHandler(BaseHTTPRequestHandler):
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                     self.client_disconnected, grammar=grammar, stopped=generation_stopped,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
+                    **({"on_accept": fits} if fit else {}),
                     **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
                     **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
-                    **_engine_extension_args(engine_k))
+                    **_engine_extension_args(engine_k, seed))
                 if channels:
                     channels.finish()
                 stop_filter.finish()
@@ -10976,6 +11265,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 nonlocal connected
                 if stream_started[0]:
                     return
+                fits(_accept_info)
                 stream_started[0] = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -11050,7 +11340,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
-                    **_engine_extension_args(engine_k))
+                    **_engine_extension_args(engine_k, seed))
                 if channels:
                     channels.finish()
                 stop_filter.finish()
@@ -11091,7 +11381,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
-                    **_engine_extension_args(engine_k))
+                    **_engine_extension_args(engine_k, seed))
                 if channels:
                     channels.finish()
                 stop_filter.finish()
@@ -11150,16 +11440,16 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, "`strict_tool_calls` does not support `logprobs` yet.",
                            "logprobs", "unsupported_parameter")
         reasoning_effort = body.get("reasoning_effort")
-        efforts = (None, "none", "minimal", "low", "medium", "high", "xhigh")
+        efforts = (None, "none", "off", "minimal", "low", "medium", "high", "xhigh")
         if reasoning_effort not in efforts:
-            raise APIError(400, "`reasoning_effort` must be none, minimal, low, medium, high, or xhigh.",
+            raise APIError(400, "`reasoning_effort` must be none, off, minimal, low, medium, high, or xhigh.",
                            "reasoning_effort")
         # COLI_THINK=1 makes thinking the default when the client sends NEITHER reasoning_effort
         # nor enable_thinking (a global switch, like the old server's --think). An explicit
         # client value always wins. Default off => exact OpenAI-standard behavior.
         if reasoning_effort is None and "enable_thinking" not in body:
             reasoning_effort = default_reasoning_effort()
-        enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
+        enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none", "off"))
         if not isinstance(enable_thinking, bool):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
         if not template_thinks() and enable_thinking:
@@ -11180,8 +11470,8 @@ class APIHandler(BaseHTTPRequestHandler):
         # block then carries what the model wrote. Either way the resent history is the
         # engine's state byte for byte and prefix reuse can engage. Only the qwen36
         # renderer reads it.
-        preserve_thinking = body.get("preserve_thinking",
-                                     preserve_thinking_default(body.get("messages"), enable_thinking))
+        preserve_default = True if chat_flavor() == "qwen4" else preserve_thinking_default(body.get("messages"), enable_thinking)
+        preserve_thinking = body.get("preserve_thinking", preserve_default)
         if not isinstance(preserve_thinking, bool):
             raise APIError(400, "`preserve_thinking` must be a boolean.", "preserve_thinking")
         # The request's shape is checked before the image expanders and the renderer read it.
@@ -11236,7 +11526,7 @@ class APIHandler(BaseHTTPRequestHandler):
                                     enable_thinking=enable_thinking,
                                     add_generation_prompt=add_generation_prompt,
                                     audio=b"".join(audio_clips) if audio_clips else None,
-                                    image=image, compaction=report)
+                                    image=image, compaction=report, fit=compact and attempt == 0)
                     return
                 except APIError as error:
                     context = getattr(error, "context", None)
@@ -11426,7 +11716,7 @@ class APIHandler(BaseHTTPRequestHandler):
             ceiling = os.environ.get("Q38_MAX_IMAGE_TOKENS" if ARCH == "qwen38"
                                      else "Q36_MAX_IMAGE_TOKENS")
             messages, images = expand_qwen38_images(messages, model_dir,
-                                                    int(ceiling) if ceiling else None)
+                                                    int(ceiling) if ceiling else QWEN_MAX_IMAGE_TOKENS)
         else:
             return messages, None
         if len(images) > 1:
@@ -11472,9 +11762,16 @@ class APIHandler(BaseHTTPRequestHandler):
         thinking = body.get("thinking")
         if thinking is not None and not isinstance(thinking, dict):
             raise APIError(400, "`thinking` must be an object.", "thinking")
-        enable_thinking = bool(thinking and thinking.get("type") == "enabled")
-        if not enable_thinking and thinking is None:
-            if chat_flavor() in ("qwen38", "lfm3") or ARCH == "mimo":
+        kind = None if thinking is None else thinking.get("type")
+        if thinking is not None and kind not in ("enabled", "disabled", "adaptive"):
+            raise APIError(400, "`thinking.type` must be enabled, disabled or adaptive.",
+                           "thinking.type", "invalid_value")
+        # `adaptive` (what Claude Code sends) leaves it to the model whether to think:
+        # here that is the family's default, as for a request with no `thinking`.
+        model_decides = kind in (None, "adaptive")
+        enable_thinking = kind == "enabled"
+        if not enable_thinking and model_decides:
+            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH == "mimo":
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
                 enable_thinking = True
@@ -11490,13 +11787,14 @@ class APIHandler(BaseHTTPRequestHandler):
             translated["tool_choice"] = tool_choice
         if tool_choice == "none":
             tools = None
-        default_effort = "xhigh" if chat_flavor() == "qwen38" and thinking is None else "high"
+        default_effort = "xhigh" if chat_flavor() == "qwen38" and model_decides else "high"
         add_generation_prompt = resolve_generation_prompt(messages, body)
         prompt = render_chat_for_arch(messages, enable_thinking,
                                       default_effort if enable_thinking else None,
                                       tools, tool_choice,
                                       add_generation_prompt=add_generation_prompt,
-                                      preserve_thinking=preserve_thinking_default(messages, enable_thinking))
+                                      preserve_thinking=(True if chat_flavor() == "qwen4"
+                                                         else preserve_thinking_default(messages, enable_thinking)))
         return translated, prompt, tools, enable_thinking, add_generation_prompt, image
 
     def anthropic_generation(self, body, prompt, request_id, tools, enable_thinking,

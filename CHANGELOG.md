@@ -82,6 +82,114 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   calling; Inkling-2 calls tools, and only Inkling v1 answers 400. The headers of `cu_xb.cu` and
   `cu_tier_ops.h` listed a second device and streaming as missing from the CUDA tier; both are there.
 
+## [2.4.0] - 2026-12-06
+
+### Added
+
+- **Qwen4-35B-A3B.** The Qwen3.8 engine runs Qwen4-35B-A3B (35B, 3B active, a 20B n-gram table, a vision
+  tower and an MTP head) from unsloth's GGUFs, from ISTA-DASLab's GSQ-RCO GGUFs and from the official FP8
+  checkpoint, on the CPU, with Vulkan and on the CUDA chain; its chat template with `reasoning_effort` from
+  `off` to `xhigh` and its XML tool calls. On an RTX PRO 4000 UD-Q4_K_XL decodes at 78-106 tok/s with
+  CUDA, 61-65 with Vulkan and 9.6-13 on the CPU; a chat of ten turns at 131072 positions with `--vram 8`
+  keeps the chain on the card at 30-50. KairaCode's #3240 (with its CUDA chain work: split-K partials on
+  by default, `COLI_CUDA_SK_PART=0` the single pass), #3269 (`indexed_attention` layers) and #3270 (the
+  `qwen4` pre-tokenizer); the setup downloads `qwen4-35b` and `qwen4-35b-iq3` by name
+  ([qwen38.md](docs/qwen38.md#qwen4-35b-a3b)).
+- **Qwen4's pictures, on the card.** mstekh's #3275 reads Qwen4's tower from its mmproj and turns a
+  picture's rows by their interleaved 3D positions. The CUDA and Vulkan chains now take those positions as
+  their rows' angles, so a request with a picture keeps its prompt and its answer on the card instead of the
+  CPU: a 448 x 448 picture's first token in 0.6 s against 66-73 on an RTX PRO 4000 (with the tower below), the
+  answer at the text's speed, the same words as the CPU's.
+- **The Qwen vision towers' blocks on the CUDA card.** Qwen3.6's and Qwen4's towers sent each matrix to
+  the card alone, through a kernel made for a few rows, and brought every activation back: 12.4 s of
+  Qwen4's tower for a 1280 x 960 picture, 11.1 of them in the matrices. A call now runs its blocks on the
+  card one after the other with the chain's tiled f32 GEMM, the next block's weights crossing while this one
+  computes: that picture's first token in 1.9 s against 14.2, a 896 x 896 one's in 1.2 against 9.4, each
+  product within f32's precision (3e-7 of the largest output against double). `coli_cuda_vision_linear` and `coli_cuda_vision_blocks`, optional in the DLL loader.
+- **DFlash2 for Qwen4.** RadixArk's drafter for Qwen4-35B-A3B, 1.73 tokens a forward against the MTP
+  head's 1.59 (3.54 against 2.06 on code), 72-133 tok/s on an RTX PRO 4000. Anionex's #3263 (the next
+  attention mix it reads) and KairaCode's #3268 (drafter configs that do not fit their target refused).
+- **ISTA-DASLab's n-gram table, linked on import.** Their GSQ-RCO GGUFs ship Qwen4's n-gram table once
+  for every build, in `ngram/`; `coli import` links it under the build's second file name (the BF16 one when
+  both are there), and the setup's link step no longer takes it for a model.
+
+### Changed
+
+- **Qwen pictures: 2048 tokens at most unless set.** Qwen3.6's, Qwen3.8's and Qwen4's gateway shrinks a
+  picture to 2048 tokens (`Q36_MAX_IMAGE_TOKENS`, `Q38_MAX_IMAGE_TOKENS`; the processor's own window goes
+  to 16384): a 1920 x 1080 picture goes whole, a 12-megapixel photo comes down to about 2 megapixels, and
+  the tower keeps to the CUDA card's room beside an expert tier, where a 2560 x 1920 picture's 768 MB were
+  refused and its blocks went to the CPU (293 s). Where the room is short the tower's blocks also take a
+  lighter layout before giving up.
+
+### Fixed
+
+- **A dense model's trunk before the whole context's KV mirrors (#3249).** v2.3.0's KV plan took the CUDA
+  card's KV mirrors for the whole context out of the tier's allowance before it placed the trunk:
+  Qwen3.8-27B UD-IQ2_XXS at 32768 positions on a 10 GB card left 24 of its 304 trunk matrices on the CPU,
+  the chain and the MTP head off, 54.6 -> 10.0 tok/s. The trunk is now placed against the mirrors at their
+  least and takes what it needs out of their room: all of it on the card, the chain and MTP on (44 tok/s
+  against 13 with 8.9 GB free on an RTX PRO 4000).
+- **Places for other conversations only past every expert (#3247).** With `--kv-slots` above 1 the places
+  that keep a whole context took half of the card's free memory before the experts: a 16 GB card kept 4
+  places no conversation had opened and a third of Qwen3.6's experts. A card short of its experts now plans
+  the chain's own place and room for 2048-row prompt chunks, the other conversations' state through the
+  host; on the whole card the experts come first too. Qwen3.6 Q4_K_M, `--kv-slots 8`, 65536 positions, an
+  RTX PRO 4000: with 15 GB free, CUDA decodes at 57-62 tok/s against 48-55 and reads a 13K prompt at 2809
+  against 2336, Vulkan at 58-63 against 38-49 and 1065 (898 in v2.2.0, 1776 in v2.3.0, whose unopened
+  places had left the prompt its room); with the whole card, 98-102 against 58-60 with CUDA and 79-90
+  against 54-62 with Vulkan.
+- **The Vulkan frame governor at 1500 ms (#3247).** At 400 ms, and back a level only after frames under a
+  quarter of it, a Pascal card's prompt frames took the governor to its smallest frames on the first long
+  prompt and kept it there (Qwen3.6's prompt 184 -> 130 tok/s on a Quadro P5200). `COLI_VK_FRAME_MS` now
+  defaults to 1500, three quarters of Windows' 2 s timeout, and a level comes back under half of it.
+
+### Fixed
+
+- **Qwen3.8 and Qwen4: a picture past about 836 x 836 is no longer answered without it.** The engine took
+  an IMAGE frame of 16 MiB at most; a larger one was refused by the codec, its bytes skipped line by line,
+  and the SUBMIT answered without the picture (a red circle and a blue square came back as a vertical
+  rectangle). The frame takes up to 1 GiB, as Qwen3.6's: Qwen4's processor window goes to 16.7 megapixels.
+- **CUDA on Windows: Qwen3.8's and Qwen4's hybrid prompt chunks no longer stall.** A prompt chunk's host
+  share now goes to the host-share thread as a decode step's does, and under WDDM the chunk's frame is
+  submitted before the share is served (`COLI_CUDA_CHAIN_SERVE_LAG=1` the old order), so the device no longer
+  waits for a host that waits for it. From KairaCode's #3240 (#3267).
+- **CUDA: Qwen3.8's and Qwen4's chain fits its reserve to the card instead of passing it over.** On a card
+  the trunk leaves short (an RTX 3070 at 32768 positions: 4.10 GiB asked into 3.79), the placer passed the
+  whole reserve over, the experts took the card and the chain found no memory. The reserve is a plan: the
+  prompt's rows, then the layer-by-layer segment, then the MTP head go down until it fits.
+  kreuzzelg's #3252 and #3253 (#3267).
+- **Qwen4's official FP8 checkpoint.** Its scale sidecars are read as the unbroken runs they are
+  (kreuzzelg's #3256) and its FP8 experts go to the CUDA tier and chain by default, with clear messages
+  for what stays off the card (KairaCode's #3260) (#3254).
+- **Qwen4's GGUF rows checked against the official model.** Anionex's #3264 compares the fused GGUF's
+  layers, attention mixes and logits with transformers' `Qwen4MoeForCausalLM` and requires four wrong-row
+  mutations to fail it (`make qwen4-moe-oracle-check`, optional).
+
+## [2.3.0] - 2026-12-02
+
+### Fixed
+
+- **CUDA: Qwen3.8's hybrid decode steps no longer stall on the host's share.** With experts both on the
+  card and on the host, a decode step's hybrid layer has the device wait for the slots the CPU computes.
+  The recording thread served that share only after recording the next layer, so a CUDA call of that layer
+  that waits for the stream (a full launch queue, a free, the context's lock under WDDM) waited for a device
+  that waited for it, until `COLI_CUDA_HOST_WAIT_S` ran out and the chain was lost. The share is now handed
+  right after the layer's signal to the pool's server or to a host-share thread of its own.
+  `COLI_CUDA_CHAIN_HOST_THREAD=0` keeps the old order. On an RTX PRO 4000 the hybrid decode at `--vram 8`
+  and the full card run at the same speed as before. KairaCode's #3212.
+- **Windows: a model's load no longer freezes the network card on some boards.** A big tensor (Inkling-2-Mini's
+  embeddings at 883 MiB, Qwen3.8's at 1.2 GiB) went to the disk in one `ReadFile` of up to 2 GiB. On an AMD
+  X670E board whose NVMe shares the chipset's PCIe switch with a Realtek 2.5GbE card, one read over 256 MiB
+  froze the card's receive ring until a restart. Each read now asks for 16 MiB at most, which on that board
+  read faster (5.1 GB/s against 4.3). From KairaCode's #3139 (#3177).
+- **CUDA: Inkling's and Kimi K3's kernels wait for the kernel before them.** On a card of sm_90 or
+  later (H100, RTX 50 series, RTX PRO Blackwell) the chain starts each kernel as a programmatic dependent
+  launch: it is set up while the kernel before it ends, and its first statement waits for that kernel's
+  writes. The 14 kernels of Inkling and Inkling-2 and Kimi K3's two had no such wait, so they could start
+  reading their input before the kernel ahead had finished writing it (no wrong answer was seen). They wait
+  now, and `test_cuda_pdl_wait.py` covers their files. KairaCode found it for Inkling in #3177, after
+  adding the same wait to the 30 kernels of DFlash, DeepSeek V4's chain and GLM-5.3's chain (#3081).
 - **Vulkan: GLM-5.3's and DeepSeek V4's prompts keep their chunk beside the KV planned for the whole
   context.** Planned at the first request (`COLI_KV_PLAN`), GLM-5.3's float16 MLA mirror for 131072
   positions took the free memory a prompt chunk is sized from: on an RTX PRO 4000 with 62 GB, GLM-5.3 Flash
@@ -187,6 +295,67 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   passes ("Metal engine on the Apple GPU") and the plan shows the Apple GPU as unified memory with
   no VRAM budget; when it is off it warns and names the variable; a Metal build on a Mac with no
   Metal GPU found says so. (#2921)
+- **Setup: a model the engine has run stays ready.** GLM-5.2's repository ships a `.coli_usage`, the
+  experts' history that the engine adds to every run and saves back. The setup checked it against its
+  download size like a weight file, so after the first run `coli start` said the installation was not
+  complete, and a new `coli setup` fetched the repository's copy again over the model's own history. The
+  engine's `.coli_*` files now count at any size, and a download keeps the one on disk. (#3211)
+- **The gateway runs a POST only when it comes from no other site, and the UI's page-only routes answer
+  only this machine.** A POST whose `Origin` names another site runs only when `--cors-origin` allows that
+  site; one with no `Origin` (a script, an SDK) or from a page this server serves runs as before (#3014).
+  `/agents`, `/models/`, `/web/` and
+  `/doc/extract` check the caller's address as well as its headers, so a UI that listens beyond loopback
+  answers them only to this machine; `--allow-remote-ui` (`COLI_UI_ALLOW_REMOTE=1`) opens them for
+  Docker's port mapping or a reverse proxy (#3013). Both by giri-kondisetty.
+- **A browser on this machine opens an API-key-protected gateway's chat without the key.** The UI hands a
+  loopback page an HttpOnly session cookie, so the real key never has to be pasted into the page (#3190,
+  ZacharyZcR, for #2063).
+- **Vulkan: the tier sizes itself after the driver counts the mapped-weights window again.** The start
+  asks for the window in 1 GiB blocks and frees them; a driver that reports the freed budget late left
+  the tier a budget of 0 on some starts, every expert on the CPU (Inkling-2-Mini on an RX 9060 XT). The
+  start now waits, bounded at 3 s, as the trunk-first ask did (#3150, wenmiI, for #3148).
+- **Vulkan chain fixes.** `vkc_reserve` opens the frame again when freeing the old buffer submitted it, the
+  rest of #2793 (#3187); the KDA rows and DeepSeek V4's tiled scores give the same bits as their twins on
+  an RTX 3070 (#3189), both by kreuzzelg; the staging buffer's free-memory check covers the bytes it asks
+  for (#3154, for #2975) and a give-back keeps its books when a picked block does not empty (#3036, for
+  #3035), both by ZacharyZcR.
+- **Claude Code's requests keep the model's thinking.** Claude Code sends `"thinking": {"type": "adaptive"}`
+  with every `/v1/messages` request, and colibri took anything but `enabled` as thinking off. `adaptive` now
+  leaves the family's default, as a request with no `thinking` does (on for Qwen3.8, MiMo and LFM3, or for
+  every family under `COLI_THINK=1`), `disabled` turns it off, and any other `type` is refused with a 400
+  (#3216, dinhkarate). `coli chat`'s context refusals are tested byte for byte: a long UTF-8 prompt reaches
+  the engine whole and once, and a full history recovers only after `:reset` (#3213, bherald).
+- **Tool calls.** The arguments of Inkling-2's, Kimi K3's and Mistral's tool calls stay valid JSON, with no
+  NaN or Infinity, as the other parsers' do (#3146, chuenchen309; #3051, KairaCode). Qwen-form arguments
+  take their type through `anyOf`, `oneOf`, `allOf` and `$ref`, the schemas pydantic and FastMCP write
+  (#3022, for #3021), and `/v1/messages` splits off the reasoning of the models that open it themselves
+  (Flint, Muse Spark, Mistral-Large-4) (#3024, for #3023), both by ZacharyZcR.
+- **The chat.** The text the model reads (the web search prompt, the tools and their results, attached
+  documents) is in English whatever the page's language (#3205), and `context_compaction: "auto"` decides
+  on the engine's count of the prompt instead of an estimate from its characters (#3195), both by
+  GrahamIrwin.
+- **The machine the setup sees.** A container's memory limit bounds the total the model is chosen for
+  (#3030, #3031); a container's CPU quota bounds the OpenMP team where the topology cannot be read (#3038,
+  #3106); a team probe catches a VM or WSL2 guest that shows more CPUs than it runs at once (146 s against
+  7.3 s in #3044, #3045); WSL2's virtual disk is of an unknown kind instead of a hard disk (#3025, #3026);
+  mountinfo options with spaces no longer stop `coli plan` (#3000); Apple Silicon's thread team comes from
+  its tiers' names (MiMo-V2.6 on an M5 Pro 0.60 -> 1.18 tok/s, #2938, #2999); the download says what it
+  is waiting for (#2970, #3001); the engines print their resident memory in one unit (#3032, #3033). All
+  by ZacharyZcR.
+- **Inkling.** A GGUF's small tensors in a block type (AtomicChat's Q8_0 ones) are dequantized at load
+  (#3040, rylos, for #3039); Inkling-2's Vulkan chain caps its plan at a long context and gives the tier
+  back what it lacks (#3091); the MTP drafts fall back to the whole vocabulary when the adaptive one is
+  empty (#3049); the drafts' int4 head is built from a GGUF's own rows (#3145, wenmiI).
+- **Windows.** MSYS2's gcc 16 finds libgomp when `-lgomp` is missing (#2617, Marouane-elfadli); the
+  converters close their shards and the test suites run (#3080), the CUDA checkpoint's same-file check
+  uses the file's identity (#3084), stdin polling sees a broken pipe (#3057).
+- **More fixes from contributors.** The loader refuses a tensor whose element count does not match before
+  it reads it (#1824, Xore); CUDA's dense matmul decodes bf16 (#1620, DebugSultan); `COLI_NO_OMP_TUNE`
+  keeps the plan from choosing GLM's thread team (#2962) and a disk prefix checkpoint with the MTP head
+  holds zeros where the head writes nothing (#2963), both by Avicennasis; a qwen38 layer cache stops
+  growing under 1 GB of free RAM (#3082, KairaCode); and 27 fixes by rudycelekli across the chat's
+  streaming, the MCP server, the API's compaction and stop reasons, the setup and the converters
+  (#2444-#2483).
 
 ### New
 
@@ -238,6 +407,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   mirror planned for the whole context went up after the tier had filled the card and took the room a
   prompt chunk is sized from, the DSA layers' index keys after it uncounted. The plan now leaves them, a
   step of 256 rows, the tier's staging room and a margin, the tier giving back what the free memory lacks.
+- **GLM-5.3, DeepSeek V4.1 and Qwen3.8 stream their experts faster on the CUDA tier** (#3168). Where
+  the experts come from RAM or the SSD, the card gathers a step's rows itself (`COLI_CUDA_TIER_GATHER`),
+  GLM-5.3's RAM slots are pinned and go up as they are (`G53_SLOT_PIN`), a step's outputs come back
+  straight into pinned rows (`COLI_VK_TIER_SUB_OUT`), the tier's images sit in pinned memory
+  (`COLI_CUDA_TIER_PIN_IMG`), the CPU computes its experts while the card is busy (`COLI_VK_TIER_IDLE`),
+  the prefetch runs beside a step instead of inside it (`COLI_TIER_PF_ASYNC`), and DeepSeek V4.1's RAM
+  cache keeps 16 slots a layer on CUDA (`V41_CACHE_FLOOR`, top-k before). GLM-5.3 computes a decode
+  step's CPU experts in two parallel regions instead of three an expert (`G53_CPU1`, the same bits), and
+  its CUDA chain runs a row's 16 MLA heads in one block (`COLI_CUDA_MLA_HG`), the per-head GEMVs as tiles
+  (`COLI_CUDA_MLA_HGT`) and a prompt in segments of 16384 rows (`COLI_CUDA_G53_SEG`, V4.1's
+  `COLI_CUDA_V41_SEG`). On an RTX PRO 4000 with 62 GB of RAM, an
+  agent's prompt of about 10K tokens: GLM-5.3 Flash UD-IQ2_XXS 115.8 -> 40 s on a warm server, DeepSeek
+  V4.1 107.4 -> 54-55 s and its decode 9.1-9.4 -> 9.7-9.9 tok/s; Qwen3.8-Flash-Next with 32 GB of RAM
+  309 -> 22.5 s. Each switch set to `0` keeps the path before.
 - **Vulkan: partial host pool promotions (GLM-5.3, DeepSeek V4.1).** Where the host pool does not hold
   every expert the card leaves, `COLI_VK_TIER_PROMOTE_PARTIAL` was the CUDA tier's only: Vulkan's tensor copy
   went one way. Where uploads are staged (a card without Resizable BAR), the copy engine now copies a
@@ -338,6 +521,58 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **`DSV4_CUDA_REQUIRE=1` makes DeepSeek V4 exit when its GPU tier does not start** (missing
   backend DLL or CUDA runtime, init failure, unsupported device), with the cause on stderr,
   instead of running the whole model on the CPU at a fraction of the speed. Default off.
+- **Qwen3.6 on CUDA: the int4 g64 container tuned card by card** (CoTi1938, #2979-#2998, twenty steps).
+  The prompt cache grows on an L4; routing is specialised for 256 experts; the prompt's attention goes
+  through the tensor cores and is split over long prefixes; device-to-host copies overlap the compute;
+  short and tiled int8 and int4 projections, packed activations reused within a frame, SwiGLU fused with
+  the shared expert, the residual norm fused with RoPE, DeltaNet's convolution and recurrence inputs
+  prepared in parallel, and the routed experts' matmul tiled by expert. Each of A100 SXM4 40 GB, RTX
+  3090, RTX PRO 4000 Blackwell, RTX 4090, RTX 5090, RTX PRO 6000 Blackwell Server Edition and L40S gets
+  the paths measured faster on it, with the FP32 logits the same bit for bit over sixteen workloads. A
+  16,384-token prompt: 4,156 -> 6,887 tok/s on an RTX PRO 4000 (decode 133.7 -> 136.0), 5,552 -> 10,889
+  on an L40S (decode 135.4 -> 148.3).
+- **Qwen-Image-2.1 edits a picture** (Anionex). `coli run --image` and `POST /v1/images/edits` take one
+  reference image and a prompt (#3073): the reference goes through the Qwen3.8 vision tower with its
+  DeepStack features (#2945) and conditions the denoising (#2946), and the chat sends it when a model
+  says it edits (#3158). On Metal the denoiser's projections run on the GPU (`COLI_IMG_METAL=1`, #3074),
+  a GGUF's packed blocks too (#3159): Turbo at 256x256 in two steps on an M5 Pro, 42.2 s -> 14.2 s.
+- **Inkling-2-Mini: the whole CUDA forward as one graph, the MTP drafter on the Vulkan chain**
+  (KairaCode). `INK2_CC_GRAPH=1` (the default) captures a decode step's forward and replays it, with the
+  convolution rings synchronised lazily: int4 g64 on an RTX 5090, 40.0 -> 70.9 tok/s with the same tokens
+  (#3079). `INK2_MTP=1` drafts on the Vulkan dense chain instead of turning it off: 67.1 -> 86.0 tok/s on
+  the same card (#3111).
+- **Kimi K3 reads its routed experts from `COLI_MODEL_MIRROR` copies** through a shared
+  `mirror_policy.h` (mbalser, #3156, part of #812). Kimi K3.1 Pro's int8 container, the primary and two
+  copies on drives of their own: 0.256 -> 0.430 tok/s; on one drive as before.
+- **DeepSeek V4 on AMD cards and small VRAM.** `V4_HOT_SPLIT` keeps the hot experts on the card and
+  computes the rest on the CPU at the same time, on by itself on HIP below 10 GiB: an RX 7600M XT at
+  `--vram 5`, 1.66 -> 3.41 tok/s, the CPU alone 3.14 (#2917); RDNA3 builds 64-lane waves, the FP4 expert
+  group 37-39% faster (#2916); no prompt bank is asked for while the dense mirrors stay in RAM (#2871),
+  all three by kflirik. `V4_ROUTE_FORCED_ONLY` and `V4_RAM_PROMPT_COLD` (off by default) trim a hash
+  layer's routing and keep a prompt's bank reads at the cold end of the RAM cache (#2913, #2912), and the
+  two-run mirror refills on the uploader's stream (#2875), by dcutugno; the FP4 grouped GEMV is 2.65x
+  faster on an RTX 5090 with the same bits (#3113, KairaCode).
+- **DeepSeek V4.1 on a hybrid CPU** (lBroth). The OpenMP team is bound to the performance cores (2.56 ->
+  2.79 tok/s on an i7-13700KF, #2956), and a decode step reads the next layer's likely experts while it
+  computes (2.77 -> 3.10 tok/s on one NVMe, #2942); the hyper-connections' post-mix of a decode step runs
+  on the calling thread (#3093, KairaCode).
+- **Qwen3.6 on the CPU.** `Q36_PRELOAD=1` fills the expert cache in the background, a fresh server's
+  first replies at 9.1-9.9 tok/s instead of 2.8-7.2 (#2910), and CPUs with AVX but no AVX2+FMA get an
+  int8 kernel, 10.0 -> 11.6 tok/s on two Xeon E5-2670 (#2909), both by jva-widget; missed experts are read
+  concurrently with a prefill lookahead and a PILOT worker pool (#2850, veerareddyvishal144); query heads
+  that share a KV head share its loads (#3046), and F16/BF16 matmuls and the gate+up pair run fused
+  (#3047, #3055), by ZacharyZcR.
+- **GLM-5.3 serves FP8 e4m3 checkpoints**, dequantized at load (#3087, KairaCode).
+- **Gateway.** A per-request `seed` reaches the engines that seed (#3143, ZacharyZcR, step 1 of #1698);
+  KV slots go by exact prefix and least recent use (#3048, ZacharyZcR); an engine that stops answering
+  mid-request is restarted after the request's deadline (#2653, ZacharyZcR); `COLI_TOOL_TRACE` writes a
+  JSONL record for each request with tools (#3122, KairaCode).
+- **Smaller pieces.** `tools/convert_basalt_to_gguf.py` turns a Basalt `.basalt` qwen35 pack into a GGUF
+  for qwen36 (#2958); qwen38 reads a chunk's PLE rows once and coalesced (`Q38_PLE_COALESCE`, #3117); the
+  split GEMV partials can live in a kept buffer (`COLI_CUDA_SK_PART=1`, #3005); the Vulkan GEMV goes in
+  groups of four rows past four (#3099); the MTP drafts reuse their scratch (#3052), all by KairaCode;
+  Ledger gets a memory map and a decode window (#3016, ZacharyZcR); the qwen38 fixture generators accept
+  newer transformers (#3085).
 ### Changed
 
 - **qwen36 on a Mac with 32 GB or more: the expert cache defaults to a quarter of the RAM.** It was
@@ -393,6 +628,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   to the device through one staging buffer (`Q36_GGUF_STAGE_KB`, 64 MiB), and is read back from
   the file only if the CPU ever needs it. New optional backend export:
   `coli_cuda_tensor_upload_rows`.
+- **One copy of each shared helper** (ZacharyZcR, no change in what runs): the gateway's compaction and
+  Inkling's audio in their own modules (#3063, #3060), one `ToolTextStream` for both streaming surfaces
+  (#3037) and one reader of a tool parameter's declared types (#3029), `json_read_int_array`,
+  `coli_falloc`, the logit dump and `vkc_dev2_wanted` each defined once (#3061, #3058, #3059, #3062), qwen36's GGUF CPU MoE through `ExpertStore` leases (#3027), glm53's
+  requests through `serve_codec.h` (#2881), unreferenced code removed (#3193, #3056), and `make check-env`
+  holds the docs to the registry too (#3034).
 
 ## [2.2.0] - 2026-11-21
 

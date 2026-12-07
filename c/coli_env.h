@@ -161,6 +161,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_CHAIN_FLASH2", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_CHAIN_GREEDY_CARD", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_HOST_SKIP", CE_STR, CE_QWEN38, 0, NULL},
+    {"COLI_CUDA_CHAIN_HOST_THREAD", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_LANES", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_LANE_STAGE", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_LAYERS", CE_INT, CE_KIMI, 0, NULL},
@@ -189,6 +190,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_CHAIN_QKV", CE_STR, CE_OLMOE, 0, NULL},
     {"COLI_CUDA_CHAIN_ROUTER_GATE", CE_STR, CE_QWEN, 0, NULL},
     {"COLI_CUDA_CHAIN_ROWS", CE_INT, CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO, 0, NULL},
+    {"COLI_CUDA_CHAIN_SERVE_LAG", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_SERVE_THREADS", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_STAGE_RING", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_TEST", CE_BOOL, CE_QWEN, 0, NULL}, /* Presence enables test-mode kernel settings, including when set to 0. Default unset. */
@@ -281,7 +283,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_V41_SEG", CE_INT, CE_DSV41, 0, NULL},
     {"COLI_CUDA_V4_CHAIN", CE_BOOL, CE_DSV4, 0, NULL},
     {"COLI_CUDA_V4_ROWS", CE_INT, CE_DSV4, 0, NULL},
-    {"COLI_CUDA_VISION", CE_STR, CE_QWEN, 0, NULL},   /* 0: the Qwen tower's matrices on the CPU, not the CUDA card */
+    {"COLI_CUDA_VISION", CE_STR, CE_QWEN, 0, NULL},   /* 0: the Qwen tower on the CPU (its blocks and matrices), not the CUDA card */
     {"COLI_CUDA_W4_PACKED", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_XB_BATCH", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_DENSE_BITS", CE_INT, CE_QWEN, CE_LAUNCHER, NULL},
@@ -294,7 +296,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_DFLASH_CAUSAL", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_DFLASH_SELECT", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_DISKCLASS_WINDOW",            CE_STR   , CE_COLIBRI                                      , 0             , NULL},
-    {"COLI_DISK_WEIGHTS",                CE_STR   , CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_QWEN38, 0, NULL},
+    {"COLI_DISK_WEIGHTS",                CE_STR   , CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_KIMI | CE_QWEN38, 0, NULL},
     {"COLI_DOCS", CE_STR, 0, 0, NULL},   /* colibri-tui: the chat's document reader (ui/docs.py), set by coli tui */
     {"COLI_DRAFT_CORPUS",                CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_DSA_GATHER",                  CE_INT   , CE_COLIBRI                                      , 0             , NULL},
@@ -350,7 +352,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_MMAP",                        CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_MODEL",                       CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_MODEL_DIRS",                  CE_PATH  , CE_COLIBRI | CE_DSV4 | CE_DSV41, 0             , NULL},
-    {"COLI_MODEL_MIRROR",                CE_STR   , CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_QWEN38, 0, NULL},
+    {"COLI_MODEL_MIRROR",                CE_STR   , CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_KIMI | CE_QWEN38, 0, NULL},
     {"COLI_MTP_GUARD_PCT",               CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_MTP_GUARD_WINDOW",            CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_NO_FUSED_PAIR",               CE_INT   , CE_COLIBRI                                      , 0             , NULL},
@@ -903,6 +905,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_MAXT",                         CE_INT   , CE_QWEN38                                       , 0             , NULL},
     {"Q38_MISS_STAGE", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_MISS_STAGE_MIN", CE_INT, CE_QWEN38, 0, NULL},
+    {"Q38_MMPROJ", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_MOE_GROUPED", CE_STR, CE_QWEN38, 0, NULL},
     {"Q38_MTP", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_MTP_CAP", CE_INT, CE_QWEN38, 0, NULL},
@@ -1049,7 +1052,6 @@ static const ColiEnvVar coli_env_table[] = {
     {"V41_SPEC_FORCE", CE_BOOL, CE_DSV41, 0, NULL},
     {"V41_STATS", CE_BOOL, CE_DSV41, 0, NULL},
     {"V41_TRACE", CE_BOOL, CE_DSV41, 0, NULL},
-    {"V4_ATTN_BATCH_PROJ", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_BANK_MAKE_ROOM", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_COMP_EMIT_PAR", CE_INT, CE_DSV4, 0, NULL},
     {"V4_DECODE_GPU_PROJ", CE_INT, CE_DSV4, 0, NULL},

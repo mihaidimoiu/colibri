@@ -84,6 +84,8 @@ typedef struct {
     /* EMBED: the pooling (0 mean, 1 last token) and whether the payload is token ids.
      * Zero for every other command. */
     int embed_pool, embed_ids;
+    int has_seed;   /* SUBMIT seed=<n>, vedi decode_batch.h */
+    unsigned long long seed;
     unsigned char *payload;
 } ColiServeCommand;
 
@@ -354,6 +356,8 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         if (strchr(fields[f], '=')) { positional = f; break; }
     command->logprobs = 0;
     command->pin = 0;
+    command->has_seed = 0;
+    command->seed = 0;
     int token_ids = 0;
     if (positional < nfields) {
         char ext[128]; size_t used = 0; ext[0] = 0;
@@ -370,6 +374,8 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
             if (!coli_submit_ext(ext, &tmp)) { free(line); return COLI_SERVE_READ_BAD_REQUEST; }
             command->logprobs = tmp.logprobs;
             command->pin = tmp.pin;
+            command->has_seed = tmp.has_seed;
+            command->seed = tmp.seed;
             token_ids = tmp.tok_ids;
         }
     }

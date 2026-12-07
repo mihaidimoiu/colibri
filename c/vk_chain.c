@@ -233,6 +233,17 @@ static const char *kc_kind_name(int kind) { return kind == VKC_UP ? "host-writte
 #define VKC_BLOCK ((uint64_t)64 << 20)
 static int pool_grow(VkcPool *P, uint64_t need) {
     uint64_t cap = vka_block_size_for(&P->p, need);
+    if (P == &KC.pool[VKC_DEV]) {   /* do not ask the driver for more than its budget (#2975) */
+        double used = 0, bud = 0;
+        if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
+            uint64_t free_b = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
+            if (cap > free_b) {
+                uint64_t min_cap = (need + 4095) & ~(uint64_t)4095;
+                if (min_cap > free_b) return 0;
+                cap = min_cap;
+            }
+        }
+    }
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = cap, .memoryTypeIndex = P->memtype};
 #ifdef VK_EXT_memory_priority
@@ -369,8 +380,14 @@ void vkc_free(VkcBuf *b) {   /* on the device that made it, whichever is current
 int vkc_reserve(VkcBuf **b, size_t bytes, int kind) {
     if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
     size_t want = bytes;
+    /* Freeing a buffer the open frame has used submits that frame and waits for it (vkc_free_here). The caller is
+     * in the middle of recording and goes on with its next op, so the frame is opened again: without it every
+     * record after this returned 0 with the device alive and nothing refused, and the chain stopped (#2793: a
+     * prompt chunk whose expert step needs bigger scratch at a later layer than the frame's first). */
+    const int was_open = KC.cur >= 0;
     if (*b) { want = (*b)->bytes + (*b)->bytes / 2; if (want < bytes) want = bytes; vkc_free(*b); }
     *b = vkc_buf(want, kind);
+    if (was_open && KC.cur < 0 && !KC.lost && !vkc_begin()) return 0;
     return *b != NULL;
 }
 void *vkc_ptr(const VkcBuf *b) { return b ? b->ptr : NULL; }
@@ -390,6 +407,11 @@ VkcBuf *vkc_buf_addr(size_t bytes, uint64_t *addr) {
     if (vkCreateBuffer(KC.dev, &bi, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(KC.dev, b->buf, &req);
+    double used = 0, bud = 0;
+    if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
+        uint64_t free_b = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
+        if (req.size > free_b) { vkDestroyBuffer(KC.dev, b->buf, NULL); free(b); return NULL; }
+    }
     VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl,
@@ -860,15 +882,18 @@ static long chain_spin_us(void) {
  * from there on. The chain's work a submission had fixed sizes: the attention's slices
  * (COLI_VK_ATTN_SLICE), a frame every few layers (COLI_VK_CHAIN_SPLIT), set on fast GPUs. Each
  * frame's time on the device is now read from two timestamps when it comes back: past
- * COLI_VK_FRAME_MS (400; 0 = off) the next frames are made smaller, a level a time (the
+ * COLI_VK_FRAME_MS (1500; 0 = off) the next frames are made smaller, a level a time (the
  * attention's budget halved, a frame every 2 layers, then every one), and after 64 frames under
- * a quarter of it one level back. The same ops in the same order cut at other places: the
+ * half of it one level back. 1500 ms is three quarters of Windows' TDR: at 400 and back only
+ * under a quarter (100 ms), a Quadro P5200's prompt frames (0.9-2.1 s at any level) took the
+ * governor to its smallest frames on the first 14K-token prompt and kept it there, Qwen3.6's
+ * prompt 184 -> 130 tok/s against v2.2.0 (#3247), with no timeout at 1500. The same ops in the same order cut at other places: the
  * bytes do not move. A frame past the limit says so on stderr and in the event log, with what it
  * held, so that a run that comes close to a driver's timeout leaves a line saying which. */
 #define FRAME_GOV_LEVELS 6
 static double frame_gov_ms(void) {
     const char *e = getenv("COLI_VK_FRAME_MS");
-    double v = e && *e ? atof(e) : 400.0;
+    double v = e && *e ? atof(e) : 1500.0;
     return v < 0 ? 0 : v;
 }
 static void frame_gov(const VkcFrame *f, double ms) {
@@ -895,7 +920,7 @@ static void frame_gov(const VkcFrame *f, double ms) {
                            "smallest frames; a driver's timeout is near (COLI_VK_CHAIN_ROWS lowers the prompt's chunk)",
                            ms, f->nops, f->nattn, f->ncopy, f->copy_mb);
         }
-    } else if (ms < KC.gov_ms / 4 && KC.gov_shrink > 0 && ++KC.gov_fast >= 64) {
+    } else if (ms < KC.gov_ms / 2 && KC.gov_shrink > 0 && ++KC.gov_fast >= 64) {
         KC.gov_shrink--; KC.gov_fast = 0;
     }
 }
@@ -2372,9 +2397,6 @@ static int attn_part_rec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const Vkc
         KC.st.attn_blocked += ok;
     }
     return ok;
-}
-int vkc_attn_part(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off) {
-    return attn_part_rec(q, kc, vc, o, p, blk, anchor, st_off, 0, 1, 0, 0);
 }
 int vkc_attn_part_chunks(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off,
                          int ch, int nz, int o_z, int st_z) {
