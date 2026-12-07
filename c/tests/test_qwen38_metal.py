@@ -32,9 +32,16 @@ Qwen38MetalTest runs when the engine was built with Metal and says `[qwen38-meta
 (COLI_METAL=0 turns that path off; at exit it says `[qwen38-metal] decode steps on the GPU: <n> (declined:
 <m>)`). Its exact mode (QWEN36_METAL_EXACT=1) against the CPU (COLI_METAL=0), both in the exact settings
 (EXACT): the same greedy tokens and text, the logits within 1e-4 of the largest |logit| (the Vulkan
-chain's gate, tests/vulkan_engines.sh chain_gate), n > 0 decode steps on the GPU; under the budget, across
-it while decoding and past it from the prompt on (where a GPU path without the indexer's selection declines
-the steps and the CPU takes them: the text must still be the CPU's). Its fast kernels (EXACT without
+chain's gate, tests/vulkan_engines.sh chain_gate), every decode step on the GPU (the prompt is the CPU's: one
+step declined); under the budget, across it while decoding and past it from the prompt on, where QSA's
+selection runs on the GPU (the `QSA's selection on the GPU: <n> layer steps` exit line). Past the budget
+Q38_METAL_QSA_CHECK=1 recomputes every selection on the host with the CPU's code from the GPU's indexer rows:
+none may differ, nor a score's or a block key's bits (DROP_NEW tokens after LONG: up to DROP_BLOCKS blocks of
+which a step keeps IDX_BUDGET / IDX_RATIO). ReLU's scores tie at 0 where every index head's product is
+negative; write_fixture(ties=True) makes the index queries the negated index key (every head), so most blocks
+score 0 and the cut often falls among them: q38_block_desc's rule (equal scores, the lower block) decides
+which, on the GPU as on the CPU. The KV rows are the host's own, wrapped by the GPU; Q38_METAL_KV_WRAP=0 mirrors
+them in buffers of the GPU's own (the hand-over path). Its fast kernels (EXACT without
 QWEN36_METAL_EXACT) against the same CPU run: the first FAST_FIRST_TOKENS tokens equal and the logits up to
 the first different token within FAST_TOL; the default settings within DEFAULT_TOL (see there). The routed
 experts run on the GPU at every layer of its steps (the `routed experts of <n> layers on the GPU` exit line),
@@ -168,8 +175,9 @@ def expert_types(layer):
     return ("Q4_K" if layer < LAYERS * 6 // 10 else "Q5_K"), ("Q5_K" if layer < LAYERS * 4 // 10 else "Q6_K")
 
 
-def write_fixture(folder):
-    """model.gguf in folder, then the model folder around it as tools/gguf_link.py makes one."""
+def write_fixture(folder, ties=False):
+    """model.gguf in folder, then the model folder around it as tools/gguf_link.py makes one. ties: the indexer's
+    query rows the negated key rows (each head), the rest as without (the same random draws)."""
     rng = random.Random(1)
     tensors = []
 
@@ -276,6 +284,13 @@ def write_fixture(folder):
         ("tokenizer.ggml.add_bos_token", BOOL, False), ("tokenizer.ggml.add_eos_token", BOOL, False),
         ("general.quantization_version", U32, 2),
     ]
+    if ties:   # BF16: the sign bit is the high byte's top bit
+        keys = {name: data for name, _, _, data in tensors if name.endswith("indexer.k_proj.weight")}
+        for j, (name, ne, kind, data) in enumerate(tensors):
+            if name.endswith("indexer.q_proj.weight"):
+                k = keys[name.replace("q_proj", "k_proj")]
+                neg = bytes(b ^ 0x80 if i % 2 else b for i, b in enumerate(k))
+                tensors[j] = (name, ne, kind, neg * IDX_HEADS)
     write_gguf(os.path.join(folder, "model.gguf"), metadata, tensors)
     p = subprocess.run([sys.executable, str(LINK_TOOL), folder], capture_output=True, text=True, timeout=300)
     if p.returncode:
@@ -296,9 +311,19 @@ GPU_EXACT = {"QWEN36_METAL_EXACT": "1"}
 SHORT, N_SHORT = "Colibri flies at dawn.", 8
 CROSS, N_CROSS = "The hummingbird sat on the red flower.", 16
 LONG, N_LONG = "Once upon a time, a small bird flew over the hills and the rivers, singing to the trees.", 8
+# LONG then DROP_NEW tokens: the last step sees DROP_BLOCKS complete blocks and keeps IDX_BUDGET / IDX_RATIO (8)
+DROP_NEW = 40
+DROP_BLOCKS = (57 + DROP_NEW - 1) // IDX_RATIO
 STEPS = re.compile(r"\[qwen38-metal\] decode steps on the GPU: (\d+) \(declined: (\d+)\)")
 PROMPT_TOKENS = re.compile(r"\[enc\] prompt tokens: (\d+)")
 MOE = re.compile(r"\[qwen38-metal\] routed experts of (\d+) layers on the GPU, (\d+) on the CPU")
+QSA = re.compile(r"\[qwen38-metal\] QSA's selection on the GPU: (\d+) layer steps")
+CHECK = re.compile(r"\[qwen38-metal\] QSA check: (\d+) selections, (\d+) differ from the CPU's, (\d+) cut through "
+                   r"equal scores; scores: (\d+) of (\d+) differ in bits; block keys: (\d+) of (\d+); index queries: "
+                   r"(\d+) layers differ")
+KV_ROWS = re.compile(r"\[qwen38-metal\] KV rows on the GPU: ([\d.]+) MiB the host's own \(wrapped\), ([\d.]+) MiB "
+                     r"mirrored")
+CHECK_ON = {"Q38_METAL_QSA_CHECK": "1"}
 # a cache of SMALL_CACHE experts a layer, of EXPERTS: a decode step reads experts from the file into slots the
 # GPU reads, and evicts others
 SMALL_CACHE = 10
@@ -306,8 +331,8 @@ SMALL_CACHE = 10
 _fixture = {}
 
 
-def fixture():
-    """The model folder, written once for the module."""
+def fixture(ties=False):
+    """The model folder (ties: write_fixture's ties variant), written once for the module."""
     if "snap" not in _fixture:
         d = tempfile.mkdtemp(prefix="qwen38-metal-")
         unittest.addModuleCleanup(shutil.rmtree, d, True)
@@ -315,7 +340,12 @@ def fixture():
         os.mkdir(snap)
         write_fixture(snap)
         _fixture.update(dir=d, snap=snap, runs=0)
-    return _fixture["snap"]
+    if ties and "ties" not in _fixture:
+        snap = os.path.join(_fixture["dir"], "ties")
+        os.mkdir(snap)
+        write_fixture(snap, ties=True)
+        _fixture["ties"] = snap
+    return _fixture["ties" if ties else "snap"]
 
 
 def floats_of(path):
@@ -325,12 +355,14 @@ def floats_of(path):
     return data
 
 
-def run_engine(prompt, n_new, *envs, cap=None):
+def run_engine(prompt, n_new, *envs, cap=None, ties=False):
     """A run on the prompt's text: its exit code, text (stdout), stderr, logits rows (DUMP) and their argmax
     (the greedy tokens), the prompt's token count, the GPU's decode steps (None without the line) and the
-    layers whose routed experts ran on the GPU and on the CPU (None without the line). cap: the expert cache's
-    slots a layer (every expert by default)."""
-    snap = fixture()
+    layers whose routed experts ran on the GPU and on the CPU (None without the line), the layer steps of QSA's
+    selection on the GPU (0 without the line), Q38_METAL_QSA_CHECK's counts (None without the line) and the KV rows'
+    MiB wrapped and mirrored (None without the line). cap: the expert cache's slots a layer (every expert by
+    default); ties: write_fixture's ties variant."""
+    snap = fixture(ties)
     _fixture["runs"] += 1
     out = os.path.join(_fixture["dir"], f"run{_fixture['runs']}")
     os.mkdir(out)
@@ -349,11 +381,15 @@ def run_engine(prompt, n_new, *envs, cap=None):
     rows = [logits[r * VOCAB:(r + 1) * VOCAB] for r in range(len(logits) // VOCAB)]
     tokens = [max(range(VOCAB), key=lambda i, row=row: (row[i], -i)) for row in rows]   # the first largest
     m = PROMPT_TOKENS.search(err)
-    steps, moe = STEPS.findall(err), MOE.findall(err)
+    steps, moe, qsa, check, kv = STEPS.findall(err), MOE.findall(err), QSA.findall(err), CHECK.findall(err), \
+        KV_ROWS.findall(err)
     return {"code": p.returncode, "text": p.stdout, "stderr": err, "rows": rows,
             "tokens": tokens, "n_new": n_new, "prompt_tokens": int(m.group(1)) if m else None,
             "gpu_steps": tuple(map(int, steps[-1])) if steps else None,
-            "moe_layers": tuple(map(int, moe[-1])) if moe else None}
+            "moe_layers": tuple(map(int, moe[-1])) if moe else None,
+            "qsa_layers": int(qsa[-1]) if qsa else 0,
+            "check": tuple(map(int, check[-1])) if check else None,
+            "kv_mib": tuple(map(float, kv[-1])) if kv else None}
 
 
 def max_gap(a, b):
@@ -500,25 +536,30 @@ class Qwen38MetalTest(Runs):
                                     "not a METAL=1 engine (make -C c clean, then make -C c qwen38 METAL=1)"))
         cls.cpu = {}
 
-    def cpu_exact(self, prompt, n_new):
-        key = (prompt, n_new)
+    def cpu_exact(self, prompt, n_new, ties=False):
+        key = (prompt, n_new, ties)
         if key not in self.cpu:
-            run = run_engine(prompt, n_new, CPU, EXACT)
+            run = run_engine(prompt, n_new, CPU, EXACT, ties=ties)
             self.assert_ran(run)
             self.assertNotIn("graph ready", run["stderr"], "COLI_METAL=0 leaves the Metal path off")
             self.cpu[key] = run
         return self.cpu[key]
 
-    def gpu_run(self, prompt, n_new, *envs, cap=None):
-        run = run_engine(prompt, n_new, *envs, cap=cap)
+    def gpu_run(self, prompt, n_new, *envs, cap=None, ties=False):
+        run = run_engine(prompt, n_new, *envs, cap=cap, ties=ties)
         self.assert_ran(run)
         self.assertIn("[qwen38-metal] graph ready", run["stderr"])
         self.assertIsNotNone(run["gpu_steps"], STEPS_LINE + "\n" + run["stderr"][-3000:])
         return run
 
-    def assert_exact(self, prompt, n_new, want_gpu_steps, *envs, cpu=None, cap=None):
-        cpu = cpu or self.cpu_exact(prompt, n_new)
-        gpu = self.gpu_run(prompt, n_new, EXACT, GPU_EXACT, *envs, cap=cap)
+    def assert_every_step(self, run, what):
+        """Every decode step on the GPU: the prompt's step is the CPU's, the n_new - 1 after it the GPU's."""
+        self.assertEqual(run["gpu_steps"], (run["n_new"] - 1, 1), what + "\n" + run["stderr"][-3000:])
+
+    def assert_exact(self, prompt, n_new, every_step, *envs, cpu=None, cap=None, ties=False):
+        """every_step: all decode steps on the GPU (assert_every_step), else some."""
+        cpu = cpu or self.cpu_exact(prompt, n_new, ties)
+        gpu = self.gpu_run(prompt, n_new, EXACT, GPU_EXACT, *envs, cap=cap, ties=ties)
         n, declined = gpu["gpu_steps"]
         what = f"{prompt!r}: {n} decode steps on the GPU, {declined} declined"
         self.assert_same(cpu, gpu, what)
@@ -527,19 +568,69 @@ class Qwen38MetalTest(Runs):
         last_gap, last_top = max_gap(cpu["rows"][-1:], gpu["rows"][-1:])
         self.assertLessEqual(last_gap, 1e-4 * last_top,
                              f"{what}: the last logits differ by {last_gap:.3g} of {last_top:.3g}")
-        if want_gpu_steps:
+        if every_step:
+            self.assert_every_step(gpu, what)
+        else:
             self.assertGreater(n, 0, what)
         return gpu
 
+    def assert_checked(self, gpu, what):
+        """Q38_METAL_QSA_CHECK's counts: a selection checked for every layer step that selected, none differing
+        from the CPU's, no score, block key or index query with other bits. The counts."""
+        self.assertIsNotNone(gpu["check"], what + ": no QSA check line\n" + gpu["stderr"][-3000:])
+        layers, differ, ties, scores, n_scores, keys, n_keys, queries = gpu["check"]
+        self.assertEqual(layers, gpu["qsa_layers"], what)
+        self.assertGreater(layers, 0, what)
+        self.assertEqual((differ, scores, keys, queries), (0, 0, 0, 0), f"{what}: {gpu['check']}")
+        self.assertGreater(n_scores, 0, what)
+        return gpu["check"]
+
     def test_exact_matches_the_cpu_within_the_budget(self):
-        self.assert_exact(SHORT, N_SHORT, True)
+        gpu = self.assert_exact(SHORT, N_SHORT, True)
+        self.assertEqual(gpu["qsa_layers"], 0, "every block kept: no selection")
 
     def test_exact_matches_the_cpu_across_the_budget(self):
-        """Steps on the GPU, then past the budget: whatever runs the later steps, the CPU's text."""
-        self.assert_exact(CROSS, N_CROSS, True)
+        """Steps on the GPU, then past the budget: QSA's selection on the GPU from the step that needs it."""
+        gpu = self.assert_exact(CROSS, N_CROSS, True)
+        self.assertGreater(gpu["qsa_layers"], 0)
+        self.assertLess(gpu["qsa_layers"], gpu["gpu_steps"][0] * len(ATTN))
 
     def test_exact_matches_the_cpu_past_the_budget(self):
-        self.assert_exact(LONG, N_LONG, False)
+        gpu = self.assert_exact(LONG, N_LONG, True)
+        self.assertEqual(gpu["qsa_layers"], gpu["gpu_steps"][0] * len(ATTN), "every attention layer selects")
+
+    def test_selection_drops_blocks(self):
+        """DROP_NEW tokens past LONG: up to DROP_BLOCKS blocks of which each step keeps IDX_BUDGET / IDX_RATIO; the
+        selection the CPU's (Q38_METAL_QSA_CHECK), the KV rows the host's own (wrapped), the text the CPU's."""
+        self.assertGreater(DROP_BLOCKS, 2 * IDX_BUDGET // IDX_RATIO)
+        gpu = self.assert_exact(LONG, DROP_NEW, True, CHECK_ON)
+        self.assertEqual(gpu["qsa_layers"], gpu["gpu_steps"][0] * len(ATTN))
+        self.assert_checked(gpu, "QSA past the budget")
+        self.assertIsNotNone(gpu["kv_mib"], gpu["stderr"][-3000:])
+        self.assertGreater(gpu["kv_mib"][0], 0)
+        self.assertEqual(gpu["kv_mib"][1], 0)
+
+    def test_selection_with_mirrored_kv(self):
+        """Q38_METAL_KV_WRAP=0: the KV rows in the GPU's own buffers, the host's uploaded and written back."""
+        gpu = self.assert_exact(LONG, DROP_NEW, True, CHECK_ON, {"Q38_METAL_KV_WRAP": "0"})
+        self.assert_checked(gpu, "QSA with mirrored KV rows")
+        self.assertEqual(gpu["kv_mib"][0], 0)
+        self.assertGreater(gpu["kv_mib"][1], 0)
+
+    def test_selection_ties(self):
+        """write_fixture(ties=True): most blocks score 0 and the cut falls among equal scores; the lower blocks
+        are kept, on the GPU as on the CPU."""
+        gpu = self.assert_exact(LONG, DROP_NEW, True, CHECK_ON, ties=True)
+        layers, _, ties, *_ = self.assert_checked(gpu, "QSA through equal scores")
+        self.assertGreater(ties, layers // 4, f"{ties} of {layers} selections cut through equal scores")
+
+    def test_selection_with_cpu_steps_between(self):
+        """Every third step on the CPU past the budget (Q38_METAL_DECLINE_EVERY=3): the block keys of the rows the
+        CPU wrote made again, the KV rows handed over both ways (mirrored and wrapped)."""
+        for env in ({}, {"Q38_METAL_KV_WRAP": "0"}):
+            gpu = self.assert_exact(LONG, DROP_NEW, False, CHECK_ON, {"Q38_METAL_DECLINE_EVERY": "3"}, env)
+            self.assertGreater(gpu["gpu_steps"][1], 1, env)
+            self.assert_checked(gpu, f"QSA with CPU steps between {env}")
 
     def test_routed_experts_on_the_gpu(self):
         """Every layer of every GPU step computes its routed experts on the GPU (the CPU picks and loads them)."""
@@ -561,7 +652,7 @@ class Qwen38MetalTest(Runs):
 
     def test_exact_with_cpu_steps_between(self):
         """Every third step on the CPU (Q38_METAL_DECLINE_EVERY=3): the slots both read, the state handed over."""
-        self.assert_exact(CROSS, N_CROSS, True, {"Q38_METAL_DECLINE_EVERY": "3"}, cap=SMALL_CACHE,
+        self.assert_exact(CROSS, N_CROSS, False, {"Q38_METAL_DECLINE_EVERY": "3"}, cap=SMALL_CACHE,
                           cpu=self.cpu_small_cache())
 
     def cpu_small_cache(self):
@@ -578,15 +669,21 @@ class Qwen38MetalTest(Runs):
 
     def test_fast_kernels_close_to_the_cpu(self):
         cpu, gpu = self.cpu_exact(SHORT, N_SHORT), self.gpu_run(SHORT, N_SHORT, EXACT)
-        self.assertGreater(gpu["gpu_steps"][0], 0)
+        self.assert_every_step(gpu, "fast kernels")
         self.assertEqual(gpu["tokens"][:FAST_FIRST_TOKENS], cpu["tokens"][:FAST_FIRST_TOKENS])
         self.assert_near(cpu, gpu, FAST_TOL, "the GPU's fast kernels")
 
+    def test_fast_kernels_past_the_budget(self):
+        """The fast kernels with QSA's selection on the GPU: within FAST_TOL while the tokens are the CPU's."""
+        cpu, gpu = self.cpu_exact(LONG, DROP_NEW), self.gpu_run(LONG, DROP_NEW, EXACT)
+        self.assert_every_step(gpu, "fast kernels past the budget")
+        self.assertEqual(gpu["qsa_layers"], gpu["gpu_steps"][0] * len(ATTN))
+        self.assert_near(cpu, gpu, FAST_TOL, "the GPU's fast kernels past the budget")
+
     def test_default_settings_close_to_the_cpu(self):
-        for prompt, n_new, want_gpu_steps in ((SHORT, N_SHORT, True), (CROSS, N_CROSS, True), (LONG, N_LONG, False)):
+        for prompt, n_new in ((SHORT, N_SHORT), (CROSS, N_CROSS), (LONG, N_LONG)):
             cpu, gpu = self.cpu_exact(prompt, n_new), self.gpu_run(prompt, n_new)
-            if want_gpu_steps:
-                self.assertGreater(gpu["gpu_steps"][0], 0, prompt)
+            self.assert_every_step(gpu, f"{prompt!r}: the default settings")
             self.assert_near(cpu, gpu, DEFAULT_TOL, f"{prompt!r}: the default settings")
 
 

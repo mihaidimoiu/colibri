@@ -1,4 +1,4 @@
-/* qwen38_metal.h -- Qwen3.8 / Qwen4's decode steps on a Mac's GPU (Metal), phase 2.
+/* qwen38_metal.h -- Qwen3.8 / Qwen4's decode steps on a Mac's GPU (Metal), phase 3.
  *
  * Included by qwen38_core.h in a `make qwen38 METAL=1` build (QWEN38_METAL_GRAPH). It reuses the
  * qwen36 engine's Metal library (qwen36_gpu.h, qwen36_metal.m, metal/qwen36.metal) unchanged, and
@@ -12,9 +12,8 @@
  *         own), and the chosen experts in the expert cache (q38_expert_get_batch: a miss is read
  *         from the GGUF as on the CPU);
  *   GPU:  every layer's HC reads and applies, the PLE gate and convolution, DeltaNet (its state
- *         and convolution rings stay on the GPU), the attention (the KV rows on the GPU, full
- *         causal: while pos + 1 <= the indexer's budget QSA keeps every block), the router's
- *         logits, the shared expert and its gate, the routed experts (q36_expert_gate_up_gq and
+ *         and convolution rings stay on the GPU), the attention with QSA's selection (below),
+ *         the router's logits, the shared expert and its gate, the routed experts (q36_expert_gate_up_gq and
  *         q36_expert_down_gq on the cache's slots, their gated sum in the HC apply), the final HC
  *         read and lm_head.
  *   One wait a layer: the GPU stops after the router's logits; while the CPU picks and loads the
@@ -26,14 +25,32 @@
  * kernels do not take) leaves the routed experts to the CPU as in phase 1 (q38_moe_ex,
  * routed_only = 1).
  * Declined (0: the CPU runs the step, the GPU's state synced back first): prompts and verifies
- * (S > 1), pos + 1 past the indexer's budget, several conversations (KV_SLOTS), pictures, and
+ * (S > 1), several conversations (KV_SLOTS), pictures, a row past the host's KV rows, and
  * Q38_METAL_DECLINE_EVERY's steps (a test of the hand-off). The host is the truth after a CPU
  * step: the next GPU step uploads the DeltaNet and PLE state and the KV rows it lacks.
  *
+ * The attention (q38_attention, one row at pos): while the row sees every block (pos + 1 <
+ * budget + R: blocks <= budget / R) it attends to rows 0 .. pos (q38_attn_decode in position
+ * order). Past that, QSA's selection on the GPU: the index key of the row goes into the index-key
+ * cache (q38_idx_prep, with the index queries normed and turned); every complete block's key (the
+ * mean of its R index keys, normed, turned at its first position) is made once, when a step
+ * completes the block, and kept (bk, pk_valid[i] blocks made: q38_qsa_pool); the blocks' scores
+ * (q38_qsa_score: the CPU's q38_dot8, its ReLU sum and its division, in its order, so its bits),
+ * the budget / R best blocks by q38_block_desc's rule, equal scores the lower block
+ * (q38_qsa_select: a radix select), their positions and the tail's listed for q38_attn_decode.
+ * Q38_METAL_QSA_CHECK=1 recomputes every selection on the host with the CPU's code from the GPU's
+ * index rows and counts what differs (the exit line).
+ *
+ * The KV rows: ensure_kv allocates the host's K, V and index-key rows page aligned in this build
+ * (q38_kv_falloc) and the GPU wraps them (q36_tensor_wrap): one copy, written by whichever runs the
+ * step, as large as the context the engine was started with. Rows the host allocated otherwise
+ * are mirrored in Metal buffers of the same shape instead, kv_valid[i] saying how many of layer i's
+ * rows the GPU holds as the host does: the host's are written at the end of every GPU step, the
+ * GPU's uploaded before one.
+ *
  * State between the two: dn_where says where the newest DeltaNet/PLE state is (as the Vulkan
- * chain's), kv_valid[i] how many of layer i's KV rows the GPU holds as the host does. The host's
- * K, V and index-key rows are written at the end of every GPU step (the CPU's QSA reads them past
- * the budget). The weights the GPU reads are the host's own bytes moved into Metal buffers once
+ * chain's), kv_valid[i] the KV rows (above), pk_valid[i] the block keys made from rows the host
+ * still holds. The weights the GPU reads are the host's own bytes moved into Metal buffers once
  * (q38m_adopt): no second copy, and the CPU keeps using them. */
 #ifndef QWEN38_METAL_H
 #define QWEN38_METAL_H
@@ -47,7 +64,15 @@ typedef struct { q36_tensor *norm; Q38mW down, up, inject; } Q38mGr;
 typedef struct {
     Q38mGr ag, mg;
     Q38mW q, k, v, o, ik;                     /* attention; ik: the indexer's key rows of idx_qk */
-    q36_tensor *qn, *kn, *kc, *vc, *ikrow;     /* norms, the KV caches [kv][cap][dim], the index key */
+    q36_tensor *qn, *kn, *iqn, *ikn;          /* norms: query, key, index query, index key */
+    /* the KV rows ([kv][cap][dim]) and the index keys ([cap][idx_dim]): the host's wrapped, or a
+     * mirror (wrapped 0); hk, hv, hik and hcap: the host's arrays they stand for */
+    q36_tensor *kc, *vc, *ikc;
+    const float *hk, *hv, *hik;
+    int hcap, wrapped;
+    /* QSA: bk: the block keys [cap / R][idx_dim], the indexer's rows of the step ((IQ + 1) x idx_dim),
+     * the index queries normed and turned (IQ x idx_dim), the blocks' scores, the list of positions */
+    q36_tensor *bk, *ip, *iq, *sc, *sel;
     Q38mW qkv, z, b, a, out;                   /* DeltaNet */
     q36_tensor *conv, *alog, *dt, *norm, *state, *ring, *ab_b, *ab_a;
     Q38mW router, sg, su, sd, sgate;           /* the MoE's dense part; sgate: the shared gate, 1 x H */
@@ -57,15 +82,23 @@ typedef struct {
 
 typedef struct {
     int on, failed;
-    int cap;                                   /* KV rows on the GPU: the indexer's budget */
     int dn_where, host_zero;
-    int *kv_valid;
+    int *kv_valid, *pk_valid;
+    q36_tensor *rotb;                          /* (cos, sin) of every block's first position */
+    int rotb_n, rotb_cap;                      /* blocks of rotb filled, its capacity */
+    float **own;                               /* [3 layers]: the K, V, IK rows q38_kv_falloc made */
+    int own_cap;                               /* their rows a layer */
+    unsigned long long qsa_layers, check_layers, check_sel, check_scores, check_scores_n, check_keys,
+                       check_keys_n, check_queries, check_ties;   /* layer steps with QSA's selection; Q38_METAL_QSA_CHECK */
+    int check, no_wrap;                        /* Q38_METAL_QSA_CHECK=1; Q38_METAL_KV_WRAP=0: mirrors */
+    double kv_bytes[2];                        /* the KV rows bound last: wrapped, mirrored */
     Q38mLayer *L;
     Q38mGr fg;
     Q38mW head;
     q36_tensor *hyper, *hn, *low, *mix, *mixed, *inja, *injm, *blk, *q, *k, *v, *qo, *heads;
     q36_tensor *qkv, *z, *ab, *convo, *dny, *lg, *sgv, *suv, *shv, *ds, *sgd, *routed;
-    q36_tensor *emb, *keys, *val, *gated, *normv, *pkn, *pqn, *pring, *rot, *logits, *ikrows;
+    q36_tensor *emb, *keys, *val, *gated, *normv, *pkn, *pqn, *pring, *rot, *logits;
+    q36_tensor *att_sc, *att_part;             /* q38k_attn_decode's scratch: the scores, the chunks' sums */
     float *host_routed;
     /* the routed experts on the GPU (experts_on): the pairs (choice k -> its slot), gate-up's rows
      * (K x inter), down's (K x hidden), the gates (K); the three types of every layer */
@@ -81,6 +114,8 @@ typedef struct {
     int profile;              /* seconds: GPU steps, waiting on the GPU, the CPU's routed experts (with
                                * experts_on: their choice and loads) */
     double gpu_bytes;
+    float *step_ms;                            /* QWEN38_METAL_PROFILE: every GPU step's time */
+    int step_n, step_cap;
 } Q38Metal;
 static Q38Metal g_q38m;
 
@@ -186,6 +221,24 @@ static void q38m_report(void) {
                 (double)g_q38m.expert_bytes / 1073741824.0);
     if (g_q38m.steps && g_q38m.profile)
         fprintf(stderr, "[qwen38-metal] the GPU's own time a step: %.1f ms\n", g_q38m.gpu_ms / g_q38m.steps);
+    if (g_q38m.step_n >= 4) {   /* the first steps against the rest (a prompt's state and slots taken up) */
+        int n = g_q38m.step_n, h = n / 2;
+        double late = 0;
+        for (int i = h; i < n; i++) late += g_q38m.step_ms[i];
+        fprintf(stderr, "[qwen38-metal] GPU steps: the first three %.1f, %.1f and %.1f ms; the last %d %.1f ms each\n",
+                g_q38m.step_ms[0], g_q38m.step_ms[1], g_q38m.step_ms[2], n - h, late / (n - h));
+    }
+    if (g_q38m.qsa_layers)
+        fprintf(stderr, "[qwen38-metal] QSA's selection on the GPU: %llu layer steps\n", g_q38m.qsa_layers);
+    if (g_q38m.check)
+        fprintf(stderr, "[qwen38-metal] QSA check: %llu selections, %llu differ from the CPU's, %llu cut through equal "
+                        "scores; scores: %llu of %llu differ in bits; block keys: %llu of %llu; index queries: %llu "
+                        "layers differ\n",
+                g_q38m.check_layers, g_q38m.check_sel, g_q38m.check_ties, g_q38m.check_scores, g_q38m.check_scores_n,
+                g_q38m.check_keys, g_q38m.check_keys_n, g_q38m.check_queries);
+    if (g_q38m.kv_bytes[0] + g_q38m.kv_bytes[1] > 0)
+        fprintf(stderr, "[qwen38-metal] KV rows on the GPU: %.1f MiB the host's own (wrapped), %.1f MiB mirrored\n",
+                g_q38m.kv_bytes[0] / 1048576.0, g_q38m.kv_bytes[1] / 1048576.0);
 }
 
 /* ---- the routed experts on the GPU ------------------------------------------------------ */
@@ -325,19 +378,21 @@ static void q38m_start(Model *m) {
     const char *why = NULL;
     if (m->range_begin != 0 || m->range_end != c->layers) why = "a part of the layers";
     else if (g_q38_mux_slots > 1) why = "KV_SLOTS > 1 (several conversations)";
-    else if (W != C * H || D > 512 || c->rotary_dim > D || c->q_heads % c->kv_heads) why = "attention or stream shape";
+    else if (W != C * H || D > 512 || c->rotary_dim > D || c->q_heads % c->kv_heads || c->q_heads / c->kv_heads > 16)
+        why = "attention or stream shape";
     else if (c->dn_kdim > 512 || c->dn_vdim > 512 || (c->dn_vdim & (c->dn_vdim - 1)) ||
              c->dn_vheads % c->dn_kheads) why = "DeltaNet shape";
     else if (c->ple_layer >= 0 && c->ple_dim != c->ngram_heads * c->ngram_head_dim) why = "PLE shape";
-    else if (c->idx_budget < 1) why = "no indexer budget";
+    else if (c->idx_budget < 1 || c->idx_ratio < 1 || c->idx_kheads != 1 || c->idx_dim > 512 ||
+             c->idx_qheads * c->idx_dim > 4096 || c->rotary_dim > c->idx_dim) why = "indexer shape";
     else if (!q36_gpu_init()) why = "no usable Metal device";
     if (why) { fprintf(stderr, "[qwen38-metal] off: %s\n", why); return; }
     double t0 = now_s();
-    g->cap = c->idx_budget < 2048 ? c->idx_budget : 2048;   /* the attention kernel's rows */
     g->L = (Q38mLayer *)calloc((size_t)c->layers, sizeof(Q38mLayer));
     g->kv_valid = (int *)calloc((size_t)c->layers, sizeof(int));
+    g->pk_valid = (int *)calloc((size_t)c->layers, sizeof(int));
     g->host_routed = falloc(H);
-    int ok = g->L && g->kv_valid;
+    int ok = g->L && g->kv_valid && g->pk_valid;
     int V = c->dn_vheads * c->dn_vdim, CD = c->dn_conv_dim, KVD = c->kv_heads * D, QD = c->q_heads * D;
     int IQ = c->idx_qheads, ID = c->idx_dim, SL = (c->ple_convk - 1) * c->ngram_size;
     for (int i = 0; ok && i < c->layers; i++) {
@@ -346,14 +401,14 @@ static void q38m_start(Model *m) {
              q38m_weight(&L->router, &l->router, 0, 0, &why) && q38m_weight(&L->sg, &l->sh_g, 0, 0, &why) &&
              q38m_weight(&L->su, &l->sh_u, 0, 0, &why) && q38m_weight(&L->sd, &l->sh_d, 0, 0, &why) &&
              q38m_rowvec(&L->sgate, l->sh_gate, H);
-        if (ok && c->is_attn[i]) {
-            size_t kv = (size_t)c->kv_heads * g->cap * D * sizeof(float);
+        if (ok && c->is_attn[i]) {   /* the KV rows come with the host's (q38m_kv_bind) */
             ok = q38m_weight(&L->q, &l->q, 0, 0, &why) && q38m_weight(&L->k, &l->k, 0, 0, &why) &&
                  q38m_weight(&L->v, &l->v, 0, 0, &why) && q38m_weight(&L->o, &l->o, 0, 0, &why) &&
-                 q38m_weight(&L->ik, &l->idx_qk, IQ * ID, ID, &why) &&
+                 q38m_weight(&L->ik, &l->idx_qk, 0, 0, &why) &&
                  (L->qn = q38m_vec(l->qn, (size_t)D)) && (L->kn = q38m_vec(l->kn, (size_t)D)) &&
-                 (L->kc = q36_tensor_new(kv)) && (L->vc = q36_tensor_new(kv));
-            g->gpu_bytes += 2.0 * kv;
+                 (L->iqn = q38m_vec(l->idx_qn, (size_t)ID)) && (L->ikn = q38m_vec(l->idx_kn, (size_t)ID)) &&
+                 (L->ip = q36_tensor_new((size_t)(IQ + 1) * ID * 4)) && (L->iq = q36_tensor_new((size_t)IQ * ID * 4)) &&
+                 (L->sel = q36_tensor_new((size_t)(c->idx_budget + c->idx_ratio) * 4));
         } else if (ok) {
             size_t ns = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nr = (size_t)CD * (c->dn_convk - 1);
             ok = q38m_weight(&L->qkv, &l->dn_qkv, 0, 0, &why) && q38m_weight(&L->z, &l->dn_z, 0, 0, &why) &&
@@ -383,13 +438,14 @@ static void q38m_start(Model *m) {
     Q38M_T(emb, c->ple_dim > 0 ? c->ple_dim : 1); Q38M_T(keys, W); Q38M_T(val, H); Q38M_T(gated, W);
     Q38M_T(normv, W); Q38M_T(pkn, W); Q38M_T(pqn, W); Q38M_T(pring, (size_t)W * (SL > 0 ? SL : 1));
     Q38M_T(rot, c->rotary_dim > 0 ? c->rotary_dim : 2); Q38M_T(logits, c->vocab);
-    Q38M_T(ikrows, (size_t)c->layers * ID);
+    Q38M_T(att_sc, (size_t)c->q_heads * Q38_ATTN_ROWS);
+    Q38M_T(att_part, (size_t)(Q38_ATTN_ROWS / Q38_ATTN_CHUNK) * QD);
 #undef Q38M_T
     for (int i = 0; ok && i < c->layers; i++) {
         Q38mLayer *L = &g->L[i];
-        if (c->is_attn[i]) ok = (L->ikrow = q36_tensor_view(g->ikrows, (size_t)i * ID * 4, (size_t)ID * 4)) != NULL;
-        else ok = (L->ab_b = q36_tensor_view(g->ab, 0, (size_t)c->dn_vheads * 4)) &&
-                  (L->ab_a = q36_tensor_view(g->ab, (size_t)c->dn_vheads * 4, (size_t)c->dn_vheads * 4));
+        if (!c->is_attn[i])
+            ok = (L->ab_b = q36_tensor_view(g->ab, 0, (size_t)c->dn_vheads * 4)) &&
+                 (L->ab_a = q36_tensor_view(g->ab, (size_t)c->dn_vheads * 4, (size_t)c->dn_vheads * 4));
     }
     if (!ok) {
         /* the weights moved into Metal buffers stay valid for the CPU: only the path is off */
@@ -401,14 +457,19 @@ static void q38m_start(Model *m) {
     g->decline_every = de && *de ? atoi(de) : 0;
     const char *pf = getenv("Q38_METAL_PROFILE");
     g->profile = pf && *pf == '1';
+    const char *qc = getenv("Q38_METAL_QSA_CHECK");
+    g->check = qc && *qc == '1';
+    const char *kw = getenv("Q38_METAL_KV_WRAP");
+    g->no_wrap = kw && *kw && !atoi(kw);
     g->on = 1;
     g->dn_where = Q38M_HOST; g->host_zero = 1;
     atexit(q38m_report);
     fprintf(stderr, "[qwen38-metal] graph ready on %s: %d layers, the final mixer and lm_head on the GPU, the routed "
                     "experts on the %s; %.2f GiB in Metal buffers (the weights shared with the CPU), %s kernels, "
-                    "decode steps up to position %d, in %.1fs (COLI_METAL=0: the CPU)\n",
+                    "QSA's selection on the GPU past %d positions, in %.1fs (COLI_METAL=0: the CPU)\n",
             q36_gpu_device_name(), c->layers, g->experts_on ? "GPU (the CPU picks and loads them)" : "CPU",
-            g->gpu_bytes / 1073741824.0, q36_gpu_is_exact() ? "exact" : "fast", g->cap, now_s() - t0);
+            g->gpu_bytes / 1073741824.0, q36_gpu_is_exact() ? "exact" : "fast",
+            c->idx_budget + c->idx_ratio - 1, now_s() - t0);
 }
 
 /* ---- state between the host and the GPU ------------------------------------------------- */
@@ -436,12 +497,22 @@ static void q38m_host_wrote(Model *m, int zero) {
     if (!g_q38m.on) return;
     g_q38m.dn_where = Q38M_HOST; g_q38m.host_zero = zero;
 }
-/* `len` positions stand (a rejected draft, a restore): the GPU's KV rows past them go up again. slot
+/* Rows from `len` on are stale on the GPU: its KV mirror's from there go up again, and the block
+ * keys of the blocks they touch are made again. */
+static void q38m_stale_from(Model *m, int len) {
+    Q38Metal *g = &g_q38m;
+    int nb = len / m->c.idx_ratio;
+    for (int i = 0; i < m->c.layers; i++) {
+        if (g->kv_valid[i] > len) g->kv_valid[i] = len;
+        if (g->pk_valid[i] > nb) g->pk_valid[i] = nb;
+    }
+}
+/* `len` positions stand (a rejected draft, a restore): the GPU's rows past them are stale. slot
  * >= 0: the host swapped in a verify's copy of its state (the verify ran on the CPU). */
 static void q38m_rollback(Model *m, int slot, int len) {
     Q38Metal *g = &g_q38m;
     if (!g->on) return;
-    for (int i = 0; i < m->c.layers; i++) if (g->kv_valid[i] > len) g->kv_valid[i] = len;
+    q38m_stale_from(m, len);
     if (slot >= 0) g->dn_where = Q38M_HOST, g->host_zero = 0;
 }
 /* The CPU runs the step at pos_base: its state current first, the GPU's rows from pos_base on stale. */
@@ -450,13 +521,106 @@ static void q38m_cpu_step(Model *m, int pos_base) {
     if (!g->on) return;
     q38m_sync_host(m);
     g->dn_where = Q38M_HOST; g->host_zero = 0;
-    for (int i = 0; i < m->c.layers; i++) if (g->kv_valid[i] > pos_base) g->kv_valid[i] = pos_base;
+    q38m_stale_from(m, pos_base);
 }
-/* Before a GPU step at pos: the host's state up if it is newer, the KV rows the GPU lacks. */
+
+/* ---- the KV rows ------------------------------------------------------------------------ */
+/* ensure_kv's allocator for the K, V and index-key rows in this build: page aligned and a whole
+ * number of pages (16 KiB, a multiple of 4 KiB too), so the GPU can wrap them (q38m_kv_bind). */
+#define Q38M_PAGE ((size_t)16384)
+static size_t q38m_kv_bytes(int64_t n) { return ((size_t)n * sizeof(float) + Q38M_PAGE - 1) / Q38M_PAGE * Q38M_PAGE; }
+static float *q38_kv_falloc(int64_t n) {
+    if (n < 0 || (uint64_t)n > (SIZE_MAX - Q38M_PAGE) / sizeof(float)) { fprintf(stderr, "falloc: n=%lld is out of range\n", (long long)n); exit(1); }
+    void *p = NULL;
+    if (posix_memalign(&p, Q38M_PAGE, q38m_kv_bytes(n ? n : 1))) { fprintf(stderr, "OOM allocating %lld floats\n", (long long)n); exit(1); }
+    return (float *)p;
+}
+static void q38m_kv_drop(Q38mLayer *L) {
+    q36_tensor_free(L->kc); q36_tensor_free(L->vc); q36_tensor_free(L->ikc);
+    q36_tensor_free(L->bk); q36_tensor_free(L->sc);
+    L->kc = L->vc = L->ikc = L->bk = L->sc = NULL;
+    L->hk = L->hv = L->hik = NULL; L->hcap = 0; L->wrapped = 0;
+}
+/* ensure_kv, before it frees the host's rows: the GPU's tensors of them go first. */
+static void q38m_kv_release(Model *m) {
+    Q38Metal *g = &g_q38m;
+    if (!g->L) return;
+    for (int i = 0; i < m->c.layers; i++) if (m->c.is_attn[i]) q38m_kv_drop(&g->L[i]);
+}
+/* ensure_kv, after it allocated the host's rows with q38_kv_falloc: the arrays the GPU may wrap. */
+static void q38m_kv_new(Model *m) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    if (!g->own) g->own = (float **)calloc((size_t)3 * c->layers, sizeof(float *));
+    if (!g->own) return;
+    for (int i = 0; i < c->layers; i++) {
+        g->own[3 * i] = m->K[i]; g->own[3 * i + 1] = m->V[i]; g->own[3 * i + 2] = m->IK[i];
+    }
+    g->own_cap = m->kv_cap;
+}
+/* Layer i's tensors for the host's rows as they are now (the host may have reallocated them): its
+ * K, V and index keys wrapped where q38_kv_falloc made them, else mirrored (all of them stale), the
+ * block keys and scores for its capacity. 0 when out of GPU memory. */
+static int q38m_kv_bind(Model *m, int i) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c; Q38mLayer *L = &g->L[i];
+    if (L->kc && L->hk == m->K[i] && L->hv == m->V[i] && L->hik == m->IK[i] && L->hcap == m->kv_cap) return 1;
+    q38m_kv_drop(L);
+    int64_t cap = m->kv_cap, nkv = (int64_t)c->kv_heads * cap * c->head_dim, nik = cap * c->idx_dim;
+    int64_t nb = cap / c->idx_ratio > 0 ? cap / c->idx_ratio : 1;
+    if (!g->no_wrap && g->own && g->own_cap == m->kv_cap && g->own[3 * i] == m->K[i] && g->own[3 * i + 1] == m->V[i] &&
+        g->own[3 * i + 2] == m->IK[i]) {
+        L->kc = q36_tensor_wrap(m->K[i], q38m_kv_bytes(nkv));
+        L->vc = q36_tensor_wrap(m->V[i], q38m_kv_bytes(nkv));
+        L->ikc = q36_tensor_wrap(m->IK[i], q38m_kv_bytes(nik));
+        L->wrapped = L->kc && L->vc && L->ikc;
+    }
+    if (!L->wrapped) {
+        q36_tensor_free(L->kc); q36_tensor_free(L->vc); q36_tensor_free(L->ikc);
+        L->kc = q36_tensor_new((size_t)nkv * 4); L->vc = q36_tensor_new((size_t)nkv * 4);
+        L->ikc = q36_tensor_new((size_t)nik * 4);
+    }
+    L->bk = q36_tensor_new((size_t)nb * c->idx_dim * 4);
+    L->sc = q36_tensor_new((size_t)nb * 4);
+    g->kv_valid[i] = 0; g->pk_valid[i] = 0;
+    if (!L->kc || !L->vc || !L->ikc || !L->bk || !L->sc) { q38m_kv_drop(L); return 0; }
+    L->hk = m->K[i]; L->hv = m->V[i]; L->hik = m->IK[i]; L->hcap = m->kv_cap;
+    return 1;
+}
+/* Every attention layer's tensors (q38m_kv_bind), and the blocks' angles up to `blocks`: the
+ * (cos, sin) of q38_rope at each block's first position, as the host computes the row's. */
+static int q38m_bind(Model *m, int blocks) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    g->kv_bytes[0] = g->kv_bytes[1] = 0;
+    for (int i = 0; i < c->layers; i++) {
+        if (!c->is_attn[i]) continue;
+        if (!q38m_kv_bind(m, i)) return 0;
+        Q38mLayer *L = &g->L[i];
+        g->kv_bytes[!L->wrapped] += (double)q36_tensor_bytes(L->kc) + q36_tensor_bytes(L->vc) + q36_tensor_bytes(L->ikc);
+    }
+    int half = c->rotary_dim / 2, R = c->idx_ratio;
+    if (!half || blocks <= g->rotb_n) return 1;
+    if (blocks > g->rotb_cap) {
+        int cap = m->kv_cap / R > blocks ? m->kv_cap / R : blocks;
+        q36_tensor *t = q36_tensor_new((size_t)cap * 2 * half * 4);
+        if (!t) return 0;
+        if (g->rotb) memcpy(q36_tensor_data(t), q36_tensor_data(g->rotb), (size_t)g->rotb_n * 2 * half * 4);
+        q36_tensor_free(g->rotb);
+        g->rotb = t; g->rotb_cap = cap;
+    }
+    float *rb = q36_tensor_data(g->rotb);
+    for (int b = g->rotb_n; b < blocks; b++)
+        for (int k = 0; k < half; k++) {
+            float ang = (float)(b * R) / powf(c->theta, (float)(2 * k) / c->rotary_dim);
+            rb[((size_t)b * half + k) * 2] = cosf(ang); rb[((size_t)b * half + k) * 2 + 1] = sinf(ang);
+        }
+    g->rotb_n = blocks;
+    return 1;
+}
+
+/* Before a GPU step at pos: the host's state up if it is newer, the KV rows a mirror lacks. */
 static void q38m_push(Model *m, int pos) {
     Q38Metal *g = &g_q38m;
     Cfg *c = &m->c;
-    int D = c->head_dim;
+    int D = c->head_dim, ID = c->idx_dim;
     if (g->dn_where == Q38M_HOST) {
         for (int i = 0; i < c->layers; i++) {
             if (c->is_attn[i]) continue;
@@ -471,14 +635,66 @@ static void q38m_push(Model *m, int pos) {
     }
     for (int i = 0; i < c->layers; i++) {
         if (!c->is_attn[i] || g->kv_valid[i] >= pos) continue;
-        int t0 = g->kv_valid[i], n = pos - t0;
-        float *kc = q36_tensor_data(g->L[i].kc), *vc = q36_tensor_data(g->L[i].vc);
-        for (int h = 0; h < c->kv_heads; h++) {
-            memcpy(kc + ((size_t)h * g->cap + t0) * D, m->K[i] + ((size_t)h * m->kv_cap + t0) * D, (size_t)n * D * 4);
-            memcpy(vc + ((size_t)h * g->cap + t0) * D, m->V[i] + ((size_t)h * m->kv_cap + t0) * D, (size_t)n * D * 4);
+        Q38mLayer *L = &g->L[i];
+        if (!L->wrapped) {
+            int t0 = g->kv_valid[i], n = pos - t0;
+            size_t cap = (size_t)m->kv_cap;
+            float *kc = q36_tensor_data(L->kc), *vc = q36_tensor_data(L->vc), *ikc = q36_tensor_data(L->ikc);
+            for (int h = 0; h < c->kv_heads; h++) {
+                memcpy(kc + ((size_t)h * cap + t0) * D, m->K[i] + ((size_t)h * cap + t0) * D, (size_t)n * D * 4);
+                memcpy(vc + ((size_t)h * cap + t0) * D, m->V[i] + ((size_t)h * cap + t0) * D, (size_t)n * D * 4);
+            }
+            memcpy(ikc + (size_t)t0 * ID, m->IK[i] + (size_t)t0 * ID, (size_t)n * ID * 4);
         }
         g->kv_valid[i] = pos;
     }
+}
+
+/* Q38_METAL_QSA_CHECK=1, after a step whose layer i selected blocks at pos: q38_attention's phases
+ * A and B on the host, with the CPU's code, from the GPU's indexer rows (ip) and the host's index
+ * keys, against what the GPU made: the index queries, the block keys and scores (bits) and the
+ * selection (the set of blocks). */
+static void q38m_qsa_check(Model *m, int i, int pos) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c; Q38mLayer *L = &g->L[i]; Layer *l = &m->L[i];
+    int IQ = c->idx_qheads, ID = c->idx_dim, R = c->idx_ratio, nb = (pos + 1) / R, take = c->idx_budget / R;
+    const float *ip = q36_tensor_data(L->ip), *giq = q36_tensor_data(L->iq), *gpk = q36_tensor_data(L->bk);
+    const float *gsc = q36_tensor_data(L->sc);
+    const int *gsel = q36_tensor_data(L->sel);
+    float *q = falloc((int64_t)IQ * ID), *pool = falloc(ID);
+    Q38Block *rk = (Q38Block *)malloc((size_t)nb * sizeof(Q38Block));
+    unsigned char *mine = (unsigned char *)calloc((size_t)nb, 1);
+    if (!rk || !mine) { fprintf(stderr, "OOM QSA check\n"); exit(1); }
+    int qdiff = 0;
+    for (int h = 0; h < IQ; h++) {
+        float *qh = q + (size_t)h * ID;
+        memcpy(qh, ip + (size_t)h * ID, (size_t)ID * 4);
+        q38_rms0(qh, qh, l->idx_qn, ID, c->eps); q38_rope_pos(m, qh, ID, c->rotary_dim, pos, c->theta);
+    }
+    if (memcmp(q, giq, (size_t)IQ * ID * 4)) qdiff = 1;
+    const float *IKl = m->IK[i];
+    for (int b = 0; b < nb; b++) {
+        memset(pool, 0, (size_t)ID * 4);
+        for (int r = 0; r < R; r++) { const float *raw = IKl + (int64_t)(b * R + r) * ID; for (int d = 0; d < ID; d++) pool[d] += raw[d] / R; }
+        q38_rms0(pool, pool, l->idx_kn, ID, c->eps); q38_rope_pos(m, pool, ID, c->rotary_dim, b * R, c->theta);
+        if (memcmp(pool, gpk + (size_t)b * ID, (size_t)ID * 4)) g->check_keys++;
+        float score = 0.f;
+        for (int h = 0; h < IQ; h++) { float a = q38_dot8(q + (int64_t)h * ID, pool, ID); if (a > 0.f) score += a; }
+        rk[b] = (Q38Block){score / sqrtf((float)ID), b};
+        if (memcmp(&rk[b].score, gsc + b, 4)) g->check_scores++;
+    }
+    g->check_keys_n += (unsigned long long)nb; g->check_scores_n += (unsigned long long)nb;
+    qsort(rk, (size_t)nb, sizeof(Q38Block), q38_block_desc);
+    if (take < nb && rk[take - 1].score == rk[take].score) g->check_ties++;   /* the rule decides */
+    for (int z = 0; z < take; z++) mine[rk[z].block] = 1;
+    int differ = 0;
+    for (int z = 0; z < take; z++) {
+        int p0 = gsel[z * R], b = p0 / R;
+        if (p0 % R || b >= nb || !mine[b]) differ = 1;
+        else mine[b] = 0;   /* each block once */
+    }
+    for (int t = nb * R; t <= pos; t++) if (gsel[take * R + t - nb * R] != t) differ = 1;
+    g->check_layers++; g->check_sel += differ; g->check_queries += qdiff;
+    free(q); free(pool); free(rk); free(mine);
 }
 
 /* The n-gram rows of one token as q38_ple reads them, the history moved on (q38c_ple_rows). */
@@ -527,12 +743,21 @@ static int q38m_forward(Model *m, const int *ids, int S, int pos_base, int nlogi
     Q38Metal *g = &g_q38m;
     if (!g->on) return 0;
     Cfg *c = &m->c;
-    int decline = S != 1 || nlogits != 1 || g->failed || pos_base + 1 > g->cap || pos_base + 1 > m->kv_cap ||
+    /* the row's attention: every row 0 .. pos while it sees every block, else QSA's selection of
+     * take blocks and the tail (q38_attention's take, selected and visible) */
+    int R = c->idx_ratio, visible = pos_base + 1, blocks = visible / R, take = c->idx_budget / R;
+    int qsa = blocks > take, rows = qsa ? take * R + visible - blocks * R : visible;
+    int decline = S != 1 || nlogits != 1 || g->failed || pos_base + 1 > m->kv_cap || rows > Q38_ATTN_ROWS ||
                   m->mux_rows || m->mpos || m->vis_map || m->snap_rows > 0;
     if (!decline && g->decline_every > 0 && ++g->decode_asked % (unsigned)g->decline_every == 0) decline = 1;
+    if (!decline && !q38m_bind(m, blocks)) {
+        fprintf(stderr, "[qwen38-metal] out of GPU memory for the KV rows at position %d: the CPU runs the step\n", pos_base);
+        decline = 1;
+    }
     if (decline) { g->declined++; return 0; }
     int H = c->hidden, W = c->hc_width, C = c->hc_count, pos = pos_base, half = c->rotary_dim / 2;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, SI = c->shared_inter, ID = c->idx_dim;
+    int IQ = c->idx_qheads, cap = m->kv_cap;
     double t0 = now_s();
     q38m_push(m, pos);
     memcpy(q36_tensor_data(g->hyper), hyper_h, (size_t)W * sizeof(float));
@@ -556,14 +781,26 @@ static int q38m_forward(Model *m, const int *ids, int S, int pos_base, int nlogi
                                C, H, c->eps) &&
                  q38k_ple_conv(g->hyper, g->pring, g->gated, g->normv, L->pconv, W, c->ple_convk, c->ngram_size);
         ok = ok && q38m_gr_read(m, &L->ag, g->inja);
-        if (ok && c->is_attn[i])
+        if (ok && c->is_attn[i]) {
             ok = q38m_mm(g->q, g->mixed, &L->q) && q38m_mm(g->k, g->mixed, &L->k) && q38m_mm(g->v, g->mixed, &L->v) &&
-                 q38m_mm(L->ikrow, g->mixed, &L->ik) &&
+                 q38m_mm(L->ip, g->mixed, &L->ik) &&
+                 q38k_idx_prep(L->iq, L->ikc, L->ip, L->iqn, g->rot, IQ, ID, half, pos, cap, !qsa, c->eps);
+            if (ok && qsa) {   /* the blocks this step completed (or all, after the CPU's steps), scored, the best kept */
+                int made = g->pk_valid[i];
+                ok = (made >= blocks ||
+                      q38k_qsa_pool(L->bk, L->ikc, L->ikn, g->rotb, ID, half, R, made, blocks - made, c->eps)) &&
+                     q38k_qsa_score(L->sc, L->iq, L->bk, IQ, ID, blocks, sqrtf((float)ID)) &&
+                     q38k_qsa_select(L->sel, L->sc, blocks, take, R, pos);
+                g->pk_valid[i] = blocks;
+                g->qsa_layers++;
+            }
+            ok = ok &&
                  q38k_attn_prep(g->qo, L->kc, L->vc, g->q, g->k, g->v, L->qn, L->kn, g->rot, QH, KVH, D, half, pos,
-                                g->cap, q38_kv16(), c->eps) &&
-                 q38k_attn_decode(g->heads, g->qo, g->q, L->kc, L->vc, QH, KVH, D, pos + 1, g->cap) &&
+                                cap, q38_kv16(), c->eps) &&
+                 q38k_attn_decode(g->heads, g->qo, g->q, L->kc, L->vc, qsa ? L->sel : NULL, g->att_sc, g->att_part, QH,
+                                  KVH, D, rows, cap) &&
                  q38m_mm(g->blk, g->heads, &L->o);
-        else if (ok)
+        } else if (ok)
             ok = q38m_mm(g->qkv, g->mixed, &L->qkv) && q38m_mm(g->z, g->mixed, &L->z) &&
                  q38m_mm(L->ab_b, g->mixed, &L->b) && q38m_mm(L->ab_a, g->mixed, &L->a) &&
                  q38k_dn_conv(g->convo, L->ring, g->qkv, L->conv, c->dn_conv_dim, c->dn_convk) &&
@@ -610,20 +847,33 @@ static int q38m_forward(Model *m, const int *ids, int S, int pos_base, int nlogi
     }
     memcpy(logit, q36_tensor_data(g->logits), (size_t)c->vocab * sizeof(float));
     if (want_streams) memcpy(hyper_h, q36_tensor_data(g->hyper), (size_t)W * sizeof(float));
-    /* the host's K, V and index-key rows: the CPU's attention reads them on its next steps */
+    /* a mirror's row to the host's K, V and index keys (wrapped: the GPU wrote the host's): the CPU's
+     * attention reads them on its next steps */
     for (int i = 0; i < c->layers; i++) {
         if (!c->is_attn[i]) continue;
-        const float *kc = q36_tensor_data(g->L[i].kc), *vc = q36_tensor_data(g->L[i].vc);
-        for (int h = 0; h < KVH; h++) {
-            memcpy(m->K[i] + ((size_t)h * m->kv_cap + pos) * D, kc + ((size_t)h * g->cap + pos) * D, (size_t)D * 4);
-            memcpy(m->V[i] + ((size_t)h * m->kv_cap + pos) * D, vc + ((size_t)h * g->cap + pos) * D, (size_t)D * 4);
+        Q38mLayer *L = &g->L[i];
+        if (!L->wrapped) {
+            const float *kc = q36_tensor_data(L->kc), *vc = q36_tensor_data(L->vc);
+            for (int h = 0; h < KVH; h++) {
+                memcpy(m->K[i] + ((size_t)h * cap + pos) * D, kc + ((size_t)h * cap + pos) * D, (size_t)D * 4);
+                memcpy(m->V[i] + ((size_t)h * cap + pos) * D, vc + ((size_t)h * cap + pos) * D, (size_t)D * 4);
+            }
+            memcpy(m->IK[i] + (size_t)pos * ID, (const float *)q36_tensor_data(L->ikc) + (size_t)pos * ID, (size_t)ID * 4);
         }
-        memcpy(m->IK[i] + (size_t)pos * ID, q36_tensor_data(g->L[i].ikrow), (size_t)ID * 4);
         g->kv_valid[i] = pos + 1;
+        if (qsa && g->check) q38m_qsa_check(m, i, pos);
     }
     g->dn_where = Q38M_DEV; g->host_zero = 0;
     g->steps++;
     g->t_step += now_s() - t0;
+    if (g->profile) {
+        if (g->step_n == g->step_cap) {
+            int cap = g->step_cap ? 2 * g->step_cap : 256;
+            float *t = (float *)realloc(g->step_ms, (size_t)cap * sizeof(float));
+            if (t) g->step_ms = t, g->step_cap = cap;
+        }
+        if (g->step_n < g->step_cap) g->step_ms[g->step_n++] = (float)(1e3 * (now_s() - t0));
+    }
     return 1;
 }
 #endif

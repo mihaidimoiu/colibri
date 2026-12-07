@@ -6122,13 +6122,23 @@ static void reset_recurrent(Model *m) {
 static void ensure_kv(Model *m) {
     Cfg *c=&m->c;if(m->max_t<=m->kv_cap&&m->K)return;
     int rows=q38_layer_rows(m);
+#ifdef QWEN38_METAL_GRAPH
+    q38m_kv_release(m);   /* the GPU's tensors of the old rows first */
+#define Q38_KV_FALLOC q38_kv_falloc   /* page aligned: the GPU's step reads and writes them in place */
+#else
+#define Q38_KV_FALLOC falloc
+#endif
     if(m->K){for(int i=0;i<rows;i++){free(m->K[i]);free(m->V[i]);free(m->IK[i]);}free(m->K);free(m->V);free(m->IK);}
     /* +1: the MTP head's attention rows at index c.layers */
     m->K=(float**)calloc((size_t)c->layers+1,sizeof(float*));m->V=(float**)calloc((size_t)c->layers+1,sizeof(float*));m->IK=(float**)calloc((size_t)c->layers+1,sizeof(float*));
     for(int i=0;i<rows;i++)if(i==c->layers||c->is_attn[i]){
-        m->K[i]=falloc((int64_t)c->kv_heads*m->max_t*c->head_dim);m->V[i]=falloc((int64_t)c->kv_heads*m->max_t*c->head_dim);m->IK[i]=falloc((int64_t)m->max_t*c->idx_dim);
+        m->K[i]=Q38_KV_FALLOC((int64_t)c->kv_heads*m->max_t*c->head_dim);m->V[i]=Q38_KV_FALLOC((int64_t)c->kv_heads*m->max_t*c->head_dim);m->IK[i]=Q38_KV_FALLOC((int64_t)m->max_t*c->idx_dim);
     }
+#undef Q38_KV_FALLOC
     m->kv_cap=m->max_t;
+#ifdef QWEN38_METAL_GRAPH
+    q38m_kv_new(m);
+#endif
     kv_prefix_alloc(&m->kvp,m->kv_cap); /* ensure_kv discards the old rows */
     m->mtp_len=0;m->mtp_pend_n=0;
 }

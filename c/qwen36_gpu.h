@@ -44,6 +44,9 @@ void q36_tensor_free(q36_tensor *t);
 void *q36_tensor_data(q36_tensor *t);
 size_t q36_tensor_bytes(const q36_tensor *t);
 q36_tensor *q36_tensor_upload(const void *data, size_t bytes);   /* new + copy */
+/* The host's own memory as a tensor, no copy: data page aligned, bytes a whole number of pages
+ * (NULL otherwise). The memory must outlive the tensor; the CPU and the GPU see the same bytes. */
+q36_tensor *q36_tensor_wrap(void *data, size_t bytes);
 
 /* Read-only file mapping (page aligned), seen by the GPU without a copy.
  * Views are served from reusable windows of 64 MiB, and a view larger than that
@@ -260,9 +263,27 @@ int q38k_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int in, int out);
 int q38k_attn_prep(q36_tensor *qo, q36_tensor *kc, q36_tensor *vc, q36_tensor *q, q36_tensor *k, q36_tensor *v,
                    q36_tensor *qn, q36_tensor *kn, q36_tensor *rot, int heads, int kv, int dim, int half, int pos,
                    int cap, int kv16, float eps);
-/* the gated attention of one row over cache rows 0 .. n-1 (n <= 2048) */
-int q38k_attn_decode(q36_tensor *out, q36_tensor *qo, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, int heads,
-                     int kv, int dim, int n, int cap);
+/* the gated attention of one row over cache rows 0 .. n-1, or (sel non-NULL) over the n rows sel
+ * lists (QSA's selection); n <= Q38_ATTN_ROWS, heads / kv <= 16. scores: heads x Q38_ATTN_ROWS
+ * floats, part: ceil(n / Q38_ATTN_CHUNK) x heads x dim floats of scratch. */
+#define Q38_ATTN_ROWS 4096
+#define Q38_ATTN_CHUNK 16
+int q38k_attn_decode(q36_tensor *out, q36_tensor *qo, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36_tensor *sel,
+                     q36_tensor *scores, q36_tensor *part, int heads, int kv, int dim, int n, int cap);
+/* QSA's indexer for one decode row (q38_attention's phases A and B). ip: the indexer's projection,
+ * heads query rows then the key row, dim each. q38k_idx_prep: the query heads normed (w) and turned
+ * (rot) into iq, the raw key into the key cache ik ([cap][dim]) at pos; key_only: the key only. */
+int q38k_idx_prep(q36_tensor *iq, q36_tensor *ik, q36_tensor *ip, q36_tensor *w, q36_tensor *rot, int heads, int dim,
+                  int half, int pos, int cap, int key_only, float eps);
+/* blocks [first, first + blocks)'s keys into pk ([blocks][dim]): the mean of their ratio rows of ik,
+ * normed (w) and turned at the block's first position (rot: half (cos, sin) pairs a block) */
+int q38k_qsa_pool(q36_tensor *pk, q36_tensor *ik, q36_tensor *w, q36_tensor *rot, int dim, int half, int ratio,
+                  int first, int blocks, float eps);
+/* the scores of blocks 0 .. blocks-1: sum over the heads of max(0, iq_h . pk_b) / scale, into sc */
+int q38k_qsa_score(q36_tensor *sc, q36_tensor *iq, q36_tensor *pk, int heads, int dim, int blocks, float scale);
+/* the take < blocks best blocks (higher score first, ties the lower block), their positions in
+ * block order then the tail's (blocks ratio .. pos), into sel: take ratio + pos + 1 - blocks ratio */
+int q38k_qsa_select(q36_tensor *sel, q36_tensor *sc, int blocks, int take, int ratio, int pos);
 /* q38_deltanet's convolution of one row (ring: [channels][kernel - 1]) and its recurrence and
  * gated norm (state: [vheads][kdim][vdim]; ab: b then a) */
 int q38k_dn_conv(q36_tensor *y, q36_tensor *ring, q36_tensor *x, q36_tensor *w, int channels, int kernel);

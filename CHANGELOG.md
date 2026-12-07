@@ -11,9 +11,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   the qwen36 Metal library; `coli setup` builds it so on Apple silicon). A decode step's layers and
   its routed experts run on the GPU: the CPU engine's expert cache slots are cut from Metal heaps,
   so the CPU picks and loads experts and the GPU multiplies them (`Q38_METAL_EXPERTS=0` keeps them on
-  the CPU). Prompts, verifies and contexts past 2,048 positions run on the CPU, which takes the state
-  over and hands it back. Exact mode within 3.87e-6 of the CPU engine with the same text; 12.8
-  against 8.3 tok/s on a 32 GB M1 Max (the experts on the CPU: 9.8). `COLI_METAL=0` runs the CPU.
+  the CPU). Decode steps at every position of the context run on the GPU: past the indexer's budget
+  (2,048 positions) QSA's block keys, scores and top-k selection run there too, the scores with the
+  CPU's arithmetic in its order (on a 3,852-token prompt 630 selections, every one the CPU's; the
+  same text, within 3.2e-5 of the largest logit), and the GPU reads and writes the host's own K/V
+  rows (`Q38_METAL_KV_WRAP=0` mirrors them; `Q38_METAL_QSA_CHECK=1` checks every selection against
+  the CPU's code). Prompts and verifies run on the CPU, which takes the state over and hands it back.
+  Exact mode within 3.87e-6 of the CPU engine with the same text on a short prompt; 12.8 against 8.3
+  tok/s on a 32 GB M1 Max (the experts on the CPU: 9.8); at 3.9k positions 12.1 against 6.3 tok/s
+  of decoding (22.6 once the first step after the prompt is past). `COLI_METAL=0` runs the CPU.
   `make -C c test-qwen38-metal` checks it on a tiny Qwen4 GGUF it writes
   ([the research](docs/research/qwen4-on-metal.md)).
 - **A decode step of Qwen3.6's Metal graph ahead of its routers, on by default

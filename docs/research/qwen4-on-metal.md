@@ -198,6 +198,66 @@ What remains: the GPU idles while the CPU reads a layer's misses (19 ms a step):
 (the qwen36 graph's decode ahead: slot tables and `_tab` kernels, the gate at buffer 30) is the
 lever; then QSA past 2,048 positions, prompts on the GPU, the MTP head.
 
+## Route A, phase 3 (2026-12-07): QSA's selection on the GPU, decode steps at any position
+
+Past the indexer's budget a decode step no longer declines. `q38_attention`'s phases A and B, one
+row, are kernels of the qwen36 library: `q38_idx_prep` (the index queries normed and turned at the
+row's position, the raw index key into the index-key cache), `q38_qsa_pool` (a block's key: the mean
+of its R index keys, normed, turned at its first position; made once, when a step completes the
+block, and kept, `pk_valid` blocks a layer), `q38_qsa_score` (sum of ReLU(q_h . key) over the index
+heads, over sqrtf(ID): the CPU's `q38_dot8` lanes and tree, its additions in its order, so its
+bits) and `q38_qsa_select` (the budget / R best blocks by `q38_block_desc`'s rule, equal scores the
+lower block: a radix select a byte at a time and prefix sums, `chain_qsa.comp`'s mode 2), whose
+positions, then the tail's, the attention reads. While a row sees every block (pos + 1 < budget +
+R) the attention reads rows 0 .. pos as before. The attention is four dispatches now (scores a
+thread per row and head; softmax a group per head; the values a group per KV head and 16 rows, the
+heads of a group sharing the V reads; their sum per head, times the gate): the single kernel had 16
+threadgroups and summed the softmax's denominator on one thread. The order of the CPU's sums is its
+selection's (blocks by score), which no GPU list keeps; the GPU's is the positions', in both modes.
+
+The KV rows: `ensure_kv` allocates the host's K, V and index-key rows page aligned in a METAL=1
+build (`q38_kv_falloc`) and the GPU wraps them (`q36_tensor_wrap`, `newBufferWithBytesNoCopy`):
+one copy as long as the context the engine was started with (10 layers x 2 KV heads x 256 x 2 +
+128 floats: 45 KiB a position; 172 MiB at 3,916), written by whichever side runs the step. Rows the
+host allocated otherwise are mirrored (`Q38_METAL_KV_WRAP=0` forces it), as phase 1's were.
+`Q38_METAL_QSA_CHECK=1` recomputes every selection on the host with the CPU's code from the GPU's
+indexer rows and counts what differs.
+
+Measured on the UD-Q4_K_XL, cache 165 a layer, a prompt of the first 12 KB of `docs/qwen38.md`
+and a request for a summary (3,852 tokens; the prompt is the CPU's in every run, 172 to 176 s):
+
+| | |
+|---|---|
+| exact (as phase 1; GPU with `COLI_LOOKUP=0`), 64 tokens | the same text; within 3.2e-5 of the largest logit (worst row); argmax equal on 64 of 64; 63 of 63 decode steps on the GPU |
+| `Q38_METAL_QSA_CHECK=1` on that run | 630 selections, none differing from the CPU's code; 611,490 block scores and keys, none differing in a bit; no index query differs |
+| default, 128 tokens, `COLI_LOOKUP=0` | CPU 6.3 tok/s of decoding (127 tokens in 20.3 s); GPU 12.1 (10.5 s), of which the first step 4.7 s, the last 64 steps 44.3 ms each (22.6 tok/s) |
+| default, 64 tokens, lookup on (the default) | CPU 5.6 tok/s of decoding (2.10 tokens a forward: the text copies the document); GPU 7.0, 44 steps on the GPU and 16 declined (the prompt and 15 verifies) |
+| default text | the CPU's for 18 tokens, then another continuation of the document (fast kernels, the CPU's int8 activations; the exact run is the CPU's) |
+| GPU's own time a step at 3.9k | 30.2 ms (short prompt 30.1): the attention and QSA are not what the long context costs |
+| the France question, 128 tokens, default | 14.4 tok/s (phase 2: 12.8); a step 52.9 ms |
+
+The first GPU step after the 3,852-token prompt waits 4.7 s (after a 21-token prompt: 168 ms) while
+the GPU's own time stays 30 ms a step: the prompt filled the expert cache (12.84 GiB of slots in
+the heaps against 9.1 GiB after the short prompt) on a machine already in swap, and the heaps are
+taken up again for the GPU. With the KV rows mirrored instead of wrapped it is the same, so it is
+not the wrap.
+
+The attention kernel, on its own (a microbenchmark of 16 heads over 2 KV heads of 256, 10 calls a
+batch): 490 and 997 µs a layer at 1,000 and 2,048 rows before (the kernel stopped at 2,048); 145
+µs at 2,048, 148 at 2,051 (the most QSA keeps), 269 at 4,096 after. At position 4,098 the indexer
+adds 6 µs (`q38_idx_prep`), 8 (a block's key), 26 (1,024 scores) and 19 (the selection) a layer.
+
+The fixture's tests: every decode step on the GPU under, across and past the budget; QSA past it
+with `Q38_METAL_QSA_CHECK` (no selection, score, key or query differing); the KV rows mirrored; CPU
+steps between (the block keys of the rows the CPU wrote made again); the fast kernels past the
+budget; and `write_fixture(ties=True)` (the index queries the negated index key: most blocks score
+0, 44 of 78 selections cut through equal scores), which fails when the GPU keeps the higher of
+equal blocks.
+
+What remains: prompts and verifies on the GPU (the 172 s prompt and lookup's verifies are the
+CPU's), the residency wait of the first step after a long prompt, and a context past the
+attention's 4,096 rows needs a budget above 4,093 (Qwen4's is 2,048: never).
+
 ## Recommendation as first written
 
 

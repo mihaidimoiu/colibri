@@ -69,8 +69,10 @@ enum {
     K_EXPERT_GATE_UP_GQ_VEC_TAB, K_EXPERT_GATE_UP_GQ_VEC32_TAB, K_EXPERT_DOWN_GQ_VEC_TAB, K_EXPERT_DOWN_GQ_VEC16_TAB,
     K_EXPERT_DOWN_GQ_VEC32_TAB,
     /* qwen38's decode step (qwen38_metal.h) */
-    K_Q38_RMSNORM, K_Q38_EW, K_Q38_HC_MIX, K_Q38_HC_APPLY, K_Q38_DOT_F32_SEQ, K_Q38_ATTN_PREP, K_Q38_ATTN_DECODE,
-    K_Q38_DN_CONV, K_Q38_DN_REC, K_Q38_PLE_GATE, K_Q38_PLE_CONV, K_COUNT
+    K_Q38_RMSNORM, K_Q38_EW, K_Q38_HC_MIX, K_Q38_HC_APPLY, K_Q38_DOT_F32_SEQ, K_Q38_ATTN_PREP, K_Q38_ATTN_SCORES,
+    K_Q38_ATTN_SOFTMAX, K_Q38_ATTN_VALUES, K_Q38_ATTN_COMBINE,
+    K_Q38_DN_CONV, K_Q38_DN_REC, K_Q38_PLE_GATE, K_Q38_PLE_CONV, K_Q38_IDX_PREP, K_Q38_QSA_POOL, K_Q38_QSA_SCORE,
+    K_Q38_QSA_SELECT, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -101,8 +103,10 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_expert_gate_up_tab", "q36_expert_down_tab", "q36_expert_gate_up_gq_tab", "q36_expert_down_gq_tab",
     "q36_expert_gate_up_gq_vec_tab", "q36_expert_gate_up_gq_vec32_tab", "q36_expert_down_gq_vec_tab",
     "q36_expert_down_gq_vec16_tab", "q36_expert_down_gq_vec32_tab",
-    "q38_rmsnorm", "q38_ew", "q38_hc_mix", "q38_hc_apply", "q38_dot_f32_seq", "q38_attn_prep", "q38_attn_decode",
-    "q38_dn_conv", "q38_dn_rec", "q38_ple_gate", "q38_ple_conv",
+    "q38_rmsnorm", "q38_ew", "q38_hc_mix", "q38_hc_apply", "q38_dot_f32_seq", "q38_attn_prep", "q38_attn_scores",
+    "q38_attn_softmax", "q38_attn_values", "q38_attn_combine",
+    "q38_dn_conv", "q38_dn_rec", "q38_ple_gate", "q38_ple_conv", "q38_idx_prep", "q38_qsa_pool", "q38_qsa_score",
+    "q38_qsa_select",
 };
 
 static id<MTLDevice> g_device;
@@ -345,6 +349,17 @@ q36_tensor *q36_tensor_new_pooled(size_t bytes) {
         if (grown && g_slot_residency) q36_slot_table_commit();    /* the new heap resident with the others */
         if (!buffer) return q36_tensor_new(bytes);   /* no heap to be had: a buffer of its own */
         memset(buffer.contents, 0, bytes);
+        return q36_tensor_make(buffer, 0, bytes);
+    }
+}
+
+q36_tensor *q36_tensor_wrap(void *data, size_t bytes) {
+    size_t page = (size_t)getpagesize();
+    if (!g_device || !data || !bytes || (uintptr_t)data % page || bytes % page) return NULL;
+    @autoreleasepool {
+        id<MTLBuffer> buffer = [g_device newBufferWithBytesNoCopy:data length:bytes
+                                                          options:MTLResourceStorageModeShared deallocator:nil];
+        if (!buffer) return NULL;
         return q36_tensor_make(buffer, 0, bytes);
     }
 }
@@ -2143,21 +2158,102 @@ int q38k_attn_prep(q36_tensor *qo, q36_tensor *kc, q36_tensor *vc, q36_tensor *q
     return 1;
 }
 
-int q38k_attn_decode(q36_tensor *out, q36_tensor *qo, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, int heads,
-                     int kv, int dim, int n, int cap) {
-    uint64_t D = (uint64_t)dim;
-    if (heads < 1 || kv < 1 || heads % kv || dim < 1 || n < 1 || n > 2048 || n > cap ||
-        !q36_fits(qo, heads * D * F4) || !q36_fits(q, heads * 2 * D * F4) ||
+int q38k_attn_decode(q36_tensor *out, q36_tensor *qo, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36_tensor *sel,
+                     q36_tensor *scores, q36_tensor *part, int heads, int kv, int dim, int n, int cap) {
+    uint64_t D = (uint64_t)dim, QH = (uint64_t)heads, chunks = ((uint64_t)n + Q38_ATTN_CHUNK - 1) / Q38_ATTN_CHUNK;
+    if (heads < 1 || kv < 1 || heads % kv || heads / kv > 16 || dim < 1 || n < 1 || n > Q38_ATTN_ROWS ||
+        (!sel && n > cap) || !q36_fits(qo, QH * D * F4) || !q36_fits(q, QH * 2 * D * F4) ||
         !q36_fits(kc, kv * (uint64_t)cap * D * F4) || !q36_fits(vc, kv * (uint64_t)cap * D * F4) ||
-        !q36_fits(out, heads * D * F4)) return 0;
+        !q36_fits(out, QH * D * F4) || (sel && !q36_fits(sel, (uint64_t)n * 4)) ||
+        !q36_fits(scores, QH * Q38_ATTN_ROWS * F4) || !q36_fits(part, chunks * QH * D * F4)) return 0;
     @autoreleasepool {
         q38_args a = {0};
         a.heads = (uint32_t)heads; a.kv = (uint32_t)kv; a.dim = (uint32_t)dim; a.n = (uint32_t)n;
-        a.cap = (uint32_t)cap;
-        id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_ATTN_DECODE);
-        q36_bind(e, qo, 0); q36_bind(e, q, 1); q36_bind(e, kc, 2); q36_bind(e, vc, 3); q36_bind(e, out, 4);
+        a.cap = (uint32_t)cap; a.flags = sel ? 2u : 0u; a.k0 = Q38_ATTN_ROWS; a.k1 = Q38_ATTN_CHUNK;
+        a.k2 = (uint32_t)chunks;
+        q36_tensor *list = sel ? sel : scores;
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_ATTN_SCORES);
+        q36_bind(e, qo, 0); q36_bind(e, kc, 1); q36_bind(e, list, 2); q36_bind(e, scores, 3);
+        [e setBytes:&a length:sizeof(a) atIndex:4];
+        q38_tg(e, ((uint64_t)n * QH + 255) / 256, 256);
+        e = q36_encoder(K_Q38_ATTN_SOFTMAX);
+        q36_bind(e, scores, 0);
+        [e setBytes:&a length:sizeof(a) atIndex:1];
+        q38_tg(e, QH, 256);
+        e = q36_encoder(K_Q38_ATTN_VALUES);
+        q36_bind(e, scores, 0); q36_bind(e, vc, 1); q36_bind(e, list, 2); q36_bind(e, part, 3);
+        [e setBytes:&a length:sizeof(a) atIndex:4];
+        q38_tg(e, (uint64_t)kv * chunks, 256);
+        e = q36_encoder(K_Q38_ATTN_COMBINE);
+        q36_bind(e, part, 0); q36_bind(e, q, 1); q36_bind(e, out, 2);
+        [e setBytes:&a length:sizeof(a) atIndex:3];
+        q38_tg(e, (QH * D + 255) / 256, 256);
+    }
+    return 1;
+}
+
+int q38k_idx_prep(q36_tensor *iq, q36_tensor *ik, q36_tensor *ip, q36_tensor *w, q36_tensor *rot, int heads, int dim,
+                  int half, int pos, int cap, int key_only, float eps) {
+    uint64_t D = (uint64_t)dim;
+    if (heads < 1 || dim < 1 || dim > 512 || half < 0 || 2 * half > dim || pos < 0 || pos >= cap ||
+        !q36_fits(ip, (heads + 1) * D * F4) || !q36_fits(w, D * F4) || (half && !q36_fits(rot, 2 * (uint64_t)half * F4)) ||
+        !q36_fits(iq, heads * D * F4) || !q36_fits(ik, (uint64_t)cap * D * F4)) return 0;
+    @autoreleasepool {
+        q38_args a = {0};
+        a.dim = (uint32_t)dim; a.rhalf = (uint32_t)half; a.pos = (uint32_t)pos; a.k0 = (uint32_t)heads;
+        a.k1 = key_only ? (uint32_t)heads : 0u; a.eps = eps;
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_IDX_PREP);
+        q36_bind(e, ip, 0); q36_bind(e, w, 1); q36_bind(e, half ? rot : w, 2); q36_bind(e, iq, 3); q36_bind(e, ik, 4);
         [e setBytes:&a length:sizeof(a) atIndex:5];
-        q38_tg(e, (uint64_t)heads, 256);
+        q38_tg(e, key_only ? 1 : (uint64_t)heads + 1, 256);
+    }
+    return 1;
+}
+
+int q38k_qsa_pool(q36_tensor *pk, q36_tensor *ik, q36_tensor *w, q36_tensor *rot, int dim, int half, int ratio,
+                  int first, int blocks, float eps) {
+    uint64_t D = (uint64_t)dim, end = (uint64_t)first + (uint64_t)blocks;
+    if (dim < 1 || dim > 512 || half < 0 || 2 * half > dim || ratio < 1 || first < 0 || blocks < 1 ||
+        !q36_fits(ik, end * ratio * D * F4) || !q36_fits(w, D * F4) ||
+        (half && !q36_fits(rot, end * 2 * (uint64_t)half * F4)) || !q36_fits(pk, end * D * F4)) return 0;
+    @autoreleasepool {
+        q38_args a = {0};
+        a.dim = (uint32_t)dim; a.rhalf = (uint32_t)half; a.k0 = (uint32_t)ratio; a.k1 = (uint32_t)first; a.eps = eps;
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_QSA_POOL);
+        q36_bind(e, ik, 0); q36_bind(e, w, 1); q36_bind(e, half ? rot : w, 2); q36_bind(e, pk, 3);
+        [e setBytes:&a length:sizeof(a) atIndex:4];
+        q38_tg(e, (uint64_t)blocks, 256);
+    }
+    return 1;
+}
+
+int q38k_qsa_score(q36_tensor *sc, q36_tensor *iq, q36_tensor *pk, int heads, int dim, int blocks, float scale) {
+    uint64_t D = (uint64_t)dim;
+    if (heads < 1 || dim < 1 || (uint64_t)heads * D > 4096 || blocks < 1 || !q36_fits(iq, heads * D * F4) ||
+        !q36_fits(pk, (uint64_t)blocks * D * F4) || !q36_fits(sc, (uint64_t)blocks * F4)) return 0;
+    @autoreleasepool {
+        q38_args a = {0};
+        a.dim = (uint32_t)dim; a.k0 = (uint32_t)heads; a.n = (uint32_t)blocks; a.c0 = scale;
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_QSA_SCORE);
+        q36_bind(e, iq, 0); q36_bind(e, pk, 1); q36_bind(e, sc, 2);
+        [e setBytes:&a length:sizeof(a) atIndex:3];
+        q38_tg(e, ((uint64_t)blocks + 255) / 256, 256);
+    }
+    return 1;
+}
+
+int q38k_qsa_select(q36_tensor *sel, q36_tensor *sc, int blocks, int take, int ratio, int pos) {
+    uint64_t visible = (uint64_t)pos + 1;
+    if (blocks < 1 || take < 1 || take >= blocks || ratio < 1 || pos < 0 || (uint64_t)blocks * ratio > visible ||
+        visible - (uint64_t)blocks * ratio >= (uint64_t)ratio || !q36_fits(sc, (uint64_t)blocks * F4) ||
+        !q36_fits(sel, ((uint64_t)take * ratio + visible - (uint64_t)blocks * ratio) * 4)) return 0;
+    @autoreleasepool {
+        q38_args a = {0};
+        a.n = (uint32_t)blocks; a.k0 = (uint32_t)take; a.k1 = (uint32_t)ratio; a.pos = (uint32_t)pos;
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_QSA_SELECT);
+        q36_bind(e, sc, 0); q36_bind(e, sel, 1);
+        [e setBytes:&a length:sizeof(a) atIndex:2];
+        q38_tg(e, 1, 256);
     }
     return 1;
 }
