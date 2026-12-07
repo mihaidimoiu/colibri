@@ -3805,17 +3805,26 @@ kernel void q38_hc_mix(device const float *mix [[buffer(0)]],
 // q38_gr_apply: hyper[b H + d] += inject[b] * block[d] (contracted). mode 1 first makes the
 // MoE's block as q38_moe_ex leaves it, block = routed + sigmoid(gate) * shared, routed in
 // `block` and the shared gate's dot in g[0]. n = H, k0 = C.
+// mode bit 1: block is the routed experts' outputs (k1 rows of n, y) and their gates (w), summed in rank
+// order as the CPU's MoE sums them (ys = 0, then ys += w_k y_k contracted)
 kernel void q38_hc_apply(device float *hyper [[buffer(0)]],
                          device const float *inject [[buffer(1)]],
                          device const float *block [[buffer(2)]],
                          device const float *shared [[buffer(3)]],
                          device const float *g [[buffer(4)]],
                          constant q38_args &p [[buffer(5)]],
+                         device const float *w [[buffer(6)]],
                          uint i [[thread_position_in_grid]]) {
     if (i >= p.n * p.k0) return;
     uint b = i / p.n, d = i % p.n;
-    float blk = block[d];
-    if (p.mode == 1) blk = fma(q38_sigmoid(g[0]), shared[d], blk);
+    float blk;
+    if (p.mode & 2u) {
+        blk = 0.f;
+        for (uint k = 0; k < p.k1; k++) blk = fma(w[k], block[ulong(k) * p.n + d], blk);
+    } else {
+        blk = block[d];
+    }
+    if (p.mode & 1u) blk = fma(q38_sigmoid(g[0]), shared[d], blk);
     hyper[i] = fma(inject[b], blk, hyper[i]);
 }
 

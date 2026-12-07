@@ -2078,23 +2078,32 @@ int q38k_hc_mix(q36_tensor *mixed, q36_tensor *mix, q36_tensor *norm, int stream
     return 1;
 }
 
-int q38k_hc_apply(q36_tensor *hyper, q36_tensor *inject, q36_tensor *block, q36_tensor *shared, q36_tensor *gate,
-                  int streams, int hidden) {
+int q38k_hc_apply_moe(q36_tensor *hyper, q36_tensor *inject, q36_tensor *y, q36_tensor *weights, int topk,
+                      q36_tensor *shared, q36_tensor *gate, int streams, int hidden) {
     uint64_t W = (uint64_t)streams * hidden;
-    int combine = shared != NULL;
+    int combine = shared != NULL, routed = weights != NULL;
     if (streams < 1 || hidden < 1 || !q36_fits(hyper, W * F4) || !q36_fits(inject, streams * F4) ||
-        !q36_fits(block, hidden * F4) || (combine && (!q36_fits(shared, hidden * F4) || !q36_fits(gate, F4))))
+        (routed && (topk < 1 || !q36_fits(y, (uint64_t)topk * hidden * F4) || !q36_fits(weights, topk * F4))) ||
+        (!routed && !q36_fits(y, hidden * F4)) ||
+        (combine && (!q36_fits(shared, hidden * F4) || !q36_fits(gate, F4))))
         return 0;
     @autoreleasepool {
         q38_args a = {0};
-        a.n = (uint32_t)hidden; a.k0 = (uint32_t)streams; a.mode = combine ? 1u : 0u;
+        a.n = (uint32_t)hidden; a.k0 = (uint32_t)streams; a.k1 = routed ? (uint32_t)topk : 0u;
+        a.mode = (combine ? 1u : 0u) | (routed ? 2u : 0u);
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_HC_APPLY);
-        q36_bind(e, hyper, 0); q36_bind(e, inject, 1); q36_bind(e, block, 2);
-        q36_bind(e, combine ? shared : block, 3); q36_bind(e, combine ? gate : block, 4);
+        q36_bind(e, hyper, 0); q36_bind(e, inject, 1); q36_bind(e, y, 2);
+        q36_bind(e, combine ? shared : y, 3); q36_bind(e, combine ? gate : y, 4);
         [e setBytes:&a length:sizeof(a) atIndex:5];
+        q36_bind(e, routed ? weights : y, 6);
         q36_threads(e, W);
     }
     return 1;
+}
+
+int q38k_hc_apply(q36_tensor *hyper, q36_tensor *inject, q36_tensor *block, q36_tensor *shared, q36_tensor *gate,
+                  int streams, int hidden) {
+    return q38k_hc_apply_moe(hyper, inject, block, NULL, 0, shared, gate, streams, hidden);
 }
 
 int q38k_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int in, int out) {

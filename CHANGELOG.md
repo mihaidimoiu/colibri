@@ -8,10 +8,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ### Added
 
 - **Qwen4-35B-A3B decodes on a Mac's GPU** (`qwen38` built with `METAL=1`, `c/qwen38_metal.h` on
-  the qwen36 Metal library; `coli setup` builds it so on Apple silicon). A decode step's layers run
-  on the GPU and the routed experts on the CPU; prompts, verifies and contexts past 2,048 positions
-  run on the CPU, which takes the state over and hands it back. Exact mode within 3.82e-6 of the CPU
-  engine with the same text; 9.8 against 8.2 tok/s on a 32 GB M1 Max. `COLI_METAL=0` runs the CPU.
+  the qwen36 Metal library; `coli setup` builds it so on Apple silicon). A decode step's layers and
+  its routed experts run on the GPU: the CPU engine's expert cache slots are cut from Metal heaps,
+  so the CPU picks and loads experts and the GPU multiplies them (`Q38_METAL_EXPERTS=0` keeps them on
+  the CPU). Prompts, verifies and contexts past 2,048 positions run on the CPU, which takes the state
+  over and hands it back. Exact mode within 3.87e-6 of the CPU engine with the same text; 12.8
+  against 8.3 tok/s on a 32 GB M1 Max (the experts on the CPU: 9.8). `COLI_METAL=0` runs the CPU.
   `make -C c test-qwen38-metal` checks it on a tiny Qwen4 GGUF it writes
   ([the research](docs/research/qwen4-on-metal.md)).
 - **A decode step of Qwen3.6's Metal graph ahead of its routers, on by default

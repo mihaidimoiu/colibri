@@ -1,4 +1,4 @@
-/* qwen38_metal.h -- Qwen3.8 / Qwen4's decode steps on a Mac's GPU (Metal), phase 1.
+/* qwen38_metal.h -- Qwen3.8 / Qwen4's decode steps on a Mac's GPU (Metal), phase 2.
  *
  * Included by qwen38_core.h in a `make qwen38 METAL=1` build (QWEN38_METAL_GRAPH). It reuses the
  * qwen36 engine's Metal library (qwen36_gpu.h, qwen36_metal.m, metal/qwen36.metal) unchanged, and
@@ -8,13 +8,23 @@
  * What runs where, per decode step (S == 1), q38m_forward:
  *   host: the token's embedding (the four streams), the RoPE angles of the position, the PLE's
  *         n-gram rows (q38m_ple_rows, as the Vulkan chain's q38c_ple_rows), and at every layer
- *         the routed experts (q38_moe_ex with routed_only = 1, the CPU's own code);
+ *         the routing: the softmax and top-k of the router's logits (q38_route_row, the CPU's
+ *         own), and the chosen experts in the expert cache (q38_expert_get_batch: a miss is read
+ *         from the GGUF as on the CPU);
  *   GPU:  every layer's HC reads and applies, the PLE gate and convolution, DeltaNet (its state
  *         and convolution rings stay on the GPU), the attention (the KV rows on the GPU, full
  *         causal: while pos + 1 <= the indexer's budget QSA keeps every block), the router's
- *         logits, the shared expert and its gate, the final HC read and lm_head.
- *   One wait a layer: the GPU stops after the router's logits; while the CPU computes the routed
- *   experts the GPU computes the shared expert; the next layer starts with their combination.
+ *         logits, the shared expert and its gate, the routed experts (q36_expert_gate_up_gq and
+ *         q36_expert_down_gq on the cache's slots, their gated sum in the HC apply), the final HC
+ *         read and lm_head.
+ *   One wait a layer: the GPU stops after the router's logits; while the CPU picks and loads the
+ *   experts the GPU computes the shared expert; the routed experts are encoded with the next
+ *   layer, which starts with the combination.
+ * The expert cache is the CPU engine's (a cache per layer, its LRU and its loader), its slots cut
+ * from the Metal heaps the qwen36 graph's cache uses (q38m_slot_storage): the file's blocks, read
+ * once, by the CPU's code and the GPU's kernels alike. Q38_METAL_EXPERTS=0 (or a model or cache the
+ * kernels do not take) leaves the routed experts to the CPU as in phase 1 (q38_moe_ex,
+ * routed_only = 1).
  * Declined (0: the CPU runs the step, the GPU's state synced back first): prompts and verifies
  * (S > 1), pos + 1 past the indexer's budget, several conversations (KV_SLOTS), pictures, and
  * Q38_METAL_DECLINE_EVERY's steps (a test of the hand-off). The host is the truth after a CPU
@@ -57,10 +67,19 @@ typedef struct {
     q36_tensor *qkv, *z, *ab, *convo, *dny, *lg, *sgv, *suv, *shv, *ds, *sgd, *routed;
     q36_tensor *emb, *keys, *val, *gated, *normv, *pkn, *pqn, *pring, *rot, *logits, *ikrows;
     float *host_routed;
+    /* the routed experts on the GPU (experts_on): the pairs (choice k -> its slot), gate-up's rows
+     * (K x inter), down's (K x hidden), the gates (K); the three types of every layer */
+    int experts_on;
+    q36_tensor *pairs, *eh, *ey, *ew;
+    q36_gq_experts *et;
+    float *lgh;                                /* the router's logits, routed on the host */
+    size_t expert_bytes;                       /* the slots cut from the Metal heaps */
+    unsigned long long moe_gpu, moe_cpu;       /* layers whose routed experts ran on the GPU, on the CPU */
     int decline_every;                         /* Q38_METAL_DECLINE_EVERY */
     unsigned long long steps, declined, decode_asked;
     double t_step, t_wait, t_moe, gpu_ms;     /* gpu_ms: the GPU's own time of the batches (QWEN38_METAL_PROFILE) */
-    int profile;              /* seconds: GPU steps, waiting on the GPU, the CPU's routed experts */
+    int profile;              /* seconds: GPU steps, waiting on the GPU, the CPU's routed experts (with
+                               * experts_on: their choice and loads) */
     double gpu_bytes;
 } Q38Metal;
 static Q38Metal g_q38m;
@@ -158,11 +177,141 @@ static void q38m_report(void) {
     if (!g_q38m.on && !g_q38m.steps && !g_q38m.declined) return;
     fprintf(stderr, "[qwen38-metal] decode steps on the GPU: %llu (declined: %llu)\n", g_q38m.steps, g_q38m.declined);
     if (g_q38m.steps)
-        fprintf(stderr, "[qwen38-metal] a GPU step: %.1f ms, of which %.1f ms waiting on the GPU and %.1f ms the CPU's routed "
-                        "experts\n", 1e3 * g_q38m.t_step / g_q38m.steps, 1e3 * g_q38m.t_wait / g_q38m.steps,
-                1e3 * g_q38m.t_moe / g_q38m.steps);
+        fprintf(stderr, "[qwen38-metal] a GPU step: %.1f ms, of which %.1f ms waiting on the GPU and %.1f ms the CPU's %s\n",
+                1e3 * g_q38m.t_step / g_q38m.steps, 1e3 * g_q38m.t_wait / g_q38m.steps, 1e3 * g_q38m.t_moe / g_q38m.steps,
+                g_q38m.experts_on ? "choice and loads of the routed experts" : "routed experts");
+    if (g_q38m.experts_on)
+        fprintf(stderr, "[qwen38-metal] routed experts of %llu layers on the GPU, %llu on the CPU; %.2f GiB of expert "
+                        "slots in Metal heaps\n", g_q38m.moe_gpu, g_q38m.moe_cpu,
+                (double)g_q38m.expert_bytes / 1073741824.0);
     if (g_q38m.steps && g_q38m.profile)
         fprintf(stderr, "[qwen38-metal] the GPU's own time a step: %.1f ms\n", g_q38m.gpu_ms / g_q38m.steps);
+}
+
+/* ---- the routed experts on the GPU ------------------------------------------------------ */
+/* The three types of a GGUF layer's expert tensors as the GPU kernels take them, 0 with why not. */
+static int q38m_expert_types(Model *m, int layer, q36_gq_experts *t, const char **why) {
+    const Cfg *c = &m->c;
+    const int os[3] = {c->inter, c->inter, c->hidden}, is[3] = {c->hidden, c->hidden, c->inter};
+    const gguf_tensor *gt[3];
+    q38_gg_expert_tensors(m, layer, gt);
+    int ty[3];
+    for (int k = 0; k < 3; k++) {
+        ty[k] = gt[k]->type;
+        if (q38_gg_held_type(ty[k], os[k], is[k]) != ty[k]) { *why = "experts held interleaved for the CPU"; return 0; }
+        uint64_t rb = q36_gq_row_bytes(ty[k], is[k]);
+        if (!rb || (int64_t)rb != gq_row_bytes(ty[k], is[k])) { *why = "an expert type the Metal kernels do not take"; return 0; }
+    }
+    memset(t, 0, sizeof *t);
+    t->gate = ty[0]; t->up = ty[1]; t->down = ty[2];
+    for (int k = 0; k < 8; k++) t->sg[k] = t->su[k] = t->sd[k] = 1.f;   /* no ".scale" companions in a GGUF */
+    return 1;
+}
+
+/* Whether the routed experts go to the GPU (experts_on), and their buffers; 0 when out of memory
+ * (the path stays off). Before the first expert is loaded: from then on every slot of the cache is
+ * cut from the Metal heaps (q38m_slot_storage). */
+static int q38m_experts_start(Model *m) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    int K = c->topk;
+    const char *ev = getenv("Q38_METAL_EXPERTS"), *why = NULL;
+    if (ev && *ev && !atoi(ev)) why = "Q38_METAL_EXPERTS=0";
+    else if (!g_q38_gguf) why = "not a GGUF's experts";
+    else if (K < 1 || K > 8) why = "more than 8 experts a token";
+    g->et = why ? NULL : (q36_gq_experts *)calloc((size_t)c->layers, sizeof(q36_gq_experts));
+    for (int i = 0; !why && i < c->layers; i++) {
+        if (!g->et) why = "out of memory";
+        else if (m->cache[i].cap < K) why = "an expert cache smaller than the experts of a token";
+        else q38m_expert_types(m, i, &g->et[i], &why);
+    }
+    if (why) {
+        free(g->et); g->et = NULL;
+        fprintf(stderr, "[qwen38-metal] the routed experts stay on the CPU: %s\n", why);
+        return 1;
+    }
+    g->pairs = q36_tensor_new((size_t)K * 4);
+    g->eh = q36_tensor_new((size_t)K * c->inter * sizeof(float));
+    g->ey = q36_tensor_new((size_t)K * c->hidden * sizeof(float));
+    g->ew = q36_tensor_new((size_t)K * sizeof(float));
+    g->lgh = falloc(c->experts);
+    if (!g->pairs || !g->eh || !g->ey || !g->ew) {
+        fprintf(stderr, "[qwen38-metal] off: out of GPU memory for the routed experts\n");
+        return 0;
+    }
+    g->experts_on = 1;
+    /* the heaps kept resident for the queue (QWEN36_SLOT_RESIDENCY, on unless 0): measured on the qwen36
+     * graph, without it macOS made them resident again for every batch under memory pressure */
+    q36_slot_residency();
+    return 1;
+}
+
+/* The loader's hook (q38_gg_read_expert, before an expert is read into slot s): with the routed experts
+ * on the GPU, a slot without storage gets gate | up | down as one buffer cut from the Metal heaps
+ * (q36_tensor_new_pooled), the three weights pointing into it, the file's blocks as they are (the
+ * layout q36_expert_*_gq read). A slot keeps it for good: an expert read into it later lands there.
+ * From a parallel batch too: the pool takes a lock, a slot is one job's. A slot that gets none stays
+ * on the host (mtl NULL), and its layer's experts run on the CPU while it is chosen. */
+static void q38m_slot_storage(Model *m, const gguf_tensor *const t[3], Slot *s) {
+    if (!g_q38m.experts_on || s->mtl) return;
+    const Cfg *c = &m->c;
+    const int os[3] = {c->inter, c->inter, c->hidden}, is[3] = {c->hidden, c->hidden, c->inter};
+    size_t bytes[3], total = 0;
+    for (int k = 0; k < 3; k++) {
+        if (q38_gg_held_type(t[k]->type, os[k], is[k]) != t[k]->type) return;
+        uint64_t rb = q36_gq_row_bytes(t[k]->type, is[k]);
+        if (!rb) return;
+        bytes[k] = (size_t)rb * os[k];
+        total += bytes[k];
+    }
+    q36_tensor *b = q36_tensor_new_pooled(total);
+    if (!b) return;
+    uint8_t *p = (uint8_t *)q36_tensor_data(b);
+    Q38Weight *dst[3] = {&s->gate, &s->up, &s->down};
+    for (int k = 0; k < 3; k++) {
+        Q38Weight *w = dst[k];
+        q38_weight_free(w);   /* zeroes it */
+        w->data = p; w->owns_data = 0;
+        w->kind = Q38_WEIGHT_GGML; w->gq_type = t[k]->type; w->rows = os[k]; w->cols = is[k];
+        w->elements = (int64_t)os[k] * is[k];
+        p += bytes[k];
+    }
+    s->mtl = b;
+    __atomic_fetch_add(&g_q38m.expert_bytes, total, __ATOMIC_RELAXED);
+}
+
+/* Layer `layer`'s routed experts after its router's logits are in (g->lg): routed on the host as the
+ * CPU routes a decode row, the chosen experts in the cache (a miss read from the file), and gate-up
+ * and down encoded on their slots; the gated sum follows in the next HC apply (q38k_hc_apply_moe).
+ * 1 done, 0 left to the CPU (a cache under the top-k, a slot on the host) with nothing encoded,
+ * -1 a kernel refused. */
+static int q38m_experts(Model *m, int layer) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    int H = c->hidden, I = c->inter, K = c->topk;
+    if (m->cache[layer].cap < K) return 0;   /* the RAM floor froze the cache under the top-k */
+    memcpy(g->lgh, q36_tensor_data(g->lg), (size_t)c->experts * sizeof(float));
+    int idx[8], at[8], uniq[8], nu = 0;
+    float gates[8];
+    q38_route_row(m, layer, g->lgh, idx, gates);
+    rt_route(layer, 0, idx, gates, K);
+    rt_trace_end();
+    for (int z = 0; z < K; z++) {
+        int j = 0;
+        while (j < nu && uniq[j] != idx[z]) j++;
+        if (j == nu) uniq[nu++] = idx[z];
+        at[z] = j;
+    }
+    Slot *slot[8];
+    if (nu < 2 || !q38_expert_get_batch(m, layer, uniq, nu, slot))
+        for (int j = 0; j < nu; j++) slot[j] = q38_expert_get(m, layer, uniq[j]);   /* cap >= K: none evicts another */
+    q36_tensor *bind[8] = {0};
+    for (int j = 0; j < nu; j++)
+        if (!(bind[j] = (q36_tensor *)slot[j]->mtl)) return 0;
+    uint32_t *pairs = (uint32_t *)q36_tensor_data(g->pairs);
+    float *w = (float *)q36_tensor_data(g->ew);
+    for (int z = 0; z < K; z++) { pairs[z] = ((uint32_t)at[z] << 28) | (uint32_t)z; w[z] = gates[z]; }
+    const q36_gq_experts *t = &g->et[layer];
+    return q36_expert_gate_up_gq(g->eh, g->mixed, g->pairs, 0, K, bind, 1, H, I, K, t) &&
+           q36_expert_down_gq(g->ey, g->eh, g->pairs, 0, K, bind, 1, H, I, K, t) ? 1 : -1;
 }
 
 /* The path on, or the reason it is not. Called once by qwen38.c's main after the weights are in
@@ -247,6 +396,7 @@ static void q38m_start(Model *m) {
         fprintf(stderr, "[qwen38-metal] off: %s\n", why ? why : "out of GPU memory");
         return;
     }
+    if (!q38m_experts_start(m)) return;
     const char *de = getenv("Q38_METAL_DECLINE_EVERY");
     g->decline_every = de && *de ? atoi(de) : 0;
     const char *pf = getenv("Q38_METAL_PROFILE");
@@ -255,10 +405,10 @@ static void q38m_start(Model *m) {
     g->dn_where = Q38M_HOST; g->host_zero = 1;
     atexit(q38m_report);
     fprintf(stderr, "[qwen38-metal] graph ready on %s: %d layers, the final mixer and lm_head on the GPU, the routed "
-                    "experts on the CPU; %.2f GiB in Metal buffers (the weights shared with the CPU), %s kernels, "
+                    "experts on the %s; %.2f GiB in Metal buffers (the weights shared with the CPU), %s kernels, "
                     "decode steps up to position %d, in %.1fs (COLI_METAL=0: the CPU)\n",
-            q36_gpu_device_name(), c->layers, g->gpu_bytes / 1073741824.0,
-            q36_gpu_is_exact() ? "exact" : "fast", g->cap, now_s() - t0);
+            q36_gpu_device_name(), c->layers, g->experts_on ? "GPU (the CPU picks and loads them)" : "CPU",
+            g->gpu_bytes / 1073741824.0, q36_gpu_is_exact() ? "exact" : "fast", g->cap, now_s() - t0);
 }
 
 /* ---- state between the host and the GPU ------------------------------------------------- */
@@ -360,6 +510,15 @@ static int q38m_gr_read(Model *m, const Q38mGr *r, q36_tensor *inj) {
     return ok;
 }
 
+/* The MoE's output (pending: 1 the CPU's routed sum in g->routed, 2 the GPU's experts in g->ey) plus the
+ * gated shared expert, applied to the streams */
+static int q38m_moe_apply(Model *m, int pending) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    if (pending == 2)
+        return q38k_hc_apply_moe(g->hyper, g->injm, g->ey, g->ew, c->topk, g->ds, g->sgd, c->hc_count, c->hidden);
+    return q38k_hc_apply(g->hyper, g->injm, g->routed, g->ds, g->sgd, c->hc_count, c->hidden);
+}
+
 /* The step of token ids[0] at pos_base on the GPU: 1 done (logits in logit, the final streams in
  * hyper_h with want_streams), 0 declined with nothing changed. hyper_h holds the embedding's
  * streams on entry. */
@@ -387,10 +546,10 @@ static int q38m_forward(Model *m, const int *ids, int S, int pos_base, int nlogi
     if (c->ple_layer >= 0) q38m_ple_rows(m, ids[0], q36_tensor_data(g->emb));
     /* no q36_gpu_keepalive: measured on an M1 Max, its dispatches beside these batches took the GPU's own
      * time of a step from 24 to 42 ms */
-    int ok = 1, pending = 0;
+    int ok = 1, pending = 0;   /* the last layer's routed experts: 1 in g->routed (the CPU's), 2 in g->ey (the GPU's) */
     for (int i = 0; i < c->layers && ok; i++) {
         Layer *l = &m->L[i]; Q38mLayer *L = &g->L[i];
-        if (pending) ok = q38k_hc_apply(g->hyper, g->injm, g->routed, g->ds, g->sgd, C, H);
+        if (pending) ok = q38m_moe_apply(m, pending);
         if (ok && i == c->ple_layer)
             ok = q38m_mm(g->keys, g->emb, &L->pk) && q38m_mm(g->val, g->emb, &L->pv) &&
                  q38k_ple_gate(g->gated, g->normv, g->pkn, g->pqn, g->keys, g->hyper, g->val, L->pnk, L->pnq, L->pncv,
@@ -424,14 +583,21 @@ static int q38m_forward(Model *m, const int *ids, int S, int pos_base, int nlogi
         double tm = now_s();
         g->t_wait += tm - tw;
         if (!ok) break;
-        q38_moe_ex(m, l, i, (const float *)q36_tensor_data(g->mixed), 1, g->host_routed,
-                   (const float *)q36_tensor_data(g->lg), 1);
+        int on_gpu = g->experts_on ? q38m_experts(m, i) : 0;
+        if (on_gpu < 0) { ok = 0; break; }
+        if (on_gpu) {
+            g->moe_gpu++;
+            pending = 2;
+        } else {
+            q38_moe_ex(m, l, i, (const float *)q36_tensor_data(g->mixed), 1, g->host_routed,
+                       (const float *)q36_tensor_data(g->lg), 1);
+            memcpy(q36_tensor_data(g->routed), g->host_routed, (size_t)H * sizeof(float));
+            if (g->experts_on) g->moe_cpu++;
+            pending = 1;
+        }
         g->t_moe += now_s() - tm;
-        memcpy(q36_tensor_data(g->routed), g->host_routed, (size_t)H * sizeof(float));
-        pending = 1;
     }
-    ok = ok && q38k_hc_apply(g->hyper, g->injm, g->routed, g->ds, g->sgd, C, H) && q38m_gr_read(m, &g->fg, NULL) &&
-         q38m_mm(g->logits, g->mixed, &g->head);
+    ok = ok && q38m_moe_apply(m, pending) && q38m_gr_read(m, &g->fg, NULL) && q38m_mm(g->logits, g->mixed, &g->head);
     if (ok && g->profile) ok = q36_gpu_flush_timed(&g->gpu_ms);
     double tw = now_s();
     ok = q36_gpu_sync() && ok;

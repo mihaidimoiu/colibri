@@ -160,6 +160,44 @@ Phase 2, in order: the routed experts on the GPU (an expert cache in GPU memory 
 kernels, `q36_expert_*_gq(_tab)`: the 47 ms), QSA's selection past 2,048 positions, prompts on the
 GPU, then the step ahead and the MTP head.
 
+## Route A, phase 2 (2026-12-07): the routed experts on the GPU
+
+The CPU engine's expert cache stays the cache (a cache per layer, its LRU, its parallel loader); its
+slots are cut from the Metal heaps the qwen36 graph's cache uses (`q36_tensor_new_pooled`, kept
+resident with `q36_slot_residency`), each slot gate | up | down as the file's blocks
+(`q38m_slot_storage`, the loader's hook), so the CPU's code and the GPU's kernels read the same
+bytes, read once. Reusing qwen36's global cache instead (`qwen36_global_cache.h`) would have meant a
+second cache beside the CPU's, or the CPU paths (prompts, declined steps) moved onto it. Per layer the
+GPU stops after the router's logits as before; the CPU routes them with the CPU's own function
+(`q38_route_row`, now shared by the CPU's decode paths: softmax, the first largest of a tie, the
+`norm_topk` gates), gets the chosen experts (`q38_expert_get_batch`, a miss read from the GGUF), and
+encodes `q36_expert_gate_up_gq` and `q36_expert_down_gq` on their slots ahead of the next layer; the
+next HC apply sums the eight outputs in rank order, contracted as the CPU's loop is, then adds the
+gated shared expert (`q38k_hc_apply_moe`). The per-layer types (Q4_K or Q5_K gate and up, Q6_K or
+Q5_K down) are the kernels' arguments. Measured on the UD-Q4_K_XL, the same question, the cache of
+the setup's plan (165 a layer):
+
+| | |
+|---|---|
+| exact (as phase 1), 32 tokens | the same text; within 3.87e-6 of the largest logit on every row; argmax equal on 32 of 32; the same hits and misses (8,947 / 3,516) |
+| default, 128 tokens, CPU / GPU alternated after a warm-up | CPU 8.22 and 8.32 tok/s (MTP on); GPU 13.36 and 13.12 (+60%; phase 1: 9.8) |
+| cache 128 a layer | CPU 8.31, GPU 12.82 |
+| a step | 57 ms: 38 waiting for the GPU (its own time 28.8 ms), 19 the CPU's routing and loads (the misses' reads, about 41 a step at an 88% hit rate) |
+| peak footprint (`/usr/bin/time -l`) | GPU 17.2 GB, CPU 16.7; resident 16.1 to 16.7 GB against 12.1 (the heaps are resident whole); swap unchanged (2.31 GB before and after every run) |
+| default text | the CPU's but one place: "museums located there" against "located in Paris"; the rest word for word (fast kernels, the CPU's int8 activations) |
+
+`Q38_METAL_EXPERTS=0` keeps phase 1's split. The fixture's tests add a cache of 10 slots a layer
+(misses and evictions during the GPU's steps, exact against the CPU with the same cache), a CPU step
+every third with that cache, and phase 1's split. Tried and dropped: the independent projections of a
+layer in concurrent encoders (`q36_gpu_concurrent`): the GPU's own time went from 29.2 to 30.8 ms
+(the encoder changes cost more than the overlap saves). Not done: folding the inject rows into the HC
+down product and the shared gate into the router (about 120 dependent dispatches a step, at 2.3 µs
+each well under a millisecond).
+
+What remains: the GPU idles while the CPU reads a layer's misses (19 ms a step): the step ahead
+(the qwen36 graph's decode ahead: slot tables and `_tab` kernels, the gate at buffer 30) is the
+lever; then QSA past 2,048 positions, prompts on the GPU, the MTP head.
+
 ## Recommendation as first written
 
 

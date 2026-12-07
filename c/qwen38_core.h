@@ -207,6 +207,8 @@ typedef struct {
     void *int4_slab;               /* one experts-int4g64/ record: codes, then scales */
     int64_t int4_slab_bytes;
     int8_t *t8; float *t8s;        /* GGUF mode, for the Vulkan tier: the expert as int8-g32 (fmt 13), only while the tier reads it */
+    void *mtl;                     /* METAL=1, GGUF mode: the q36_tensor holding gate | up | down, which the three
+                                    * weights point into (qwen38_metal.h's q38m_slot_storage; the GPU reads it too) */
 } Slot;
 typedef struct { Slot *slots; int *by_expert, n, cap; } LCache;
 
@@ -3151,13 +3153,16 @@ static void q38_gg_expert_tensors(Model *m,int layer,const gguf_tensor *t[3]) {
     }
 }
 
+#ifdef QWEN38_METAL_GRAPH
+static void q38m_slot_storage(Model *m,const gguf_tensor *const t[3],Slot *s);   /* qwen38_metal.h */
+#endif
 /* Expert eid's rows of tensor k (0 gate, 1 up, 2 down) into the slot: a pread, safe in parallel. */
 static void q38_gg_read_expert_k(Model *m,const gguf_tensor *const t[3],int eid,Slot *s,int k) {
     const Cfg *c=&m->c; const int H=c->hidden,I=c->inter;
     Q38Weight *dst[3]={&s->gate,&s->up,&s->down}; const int os[3]={I,I,H},is[3]={H,H,I};
     int64_t rb=gq_row_bytes(t[k]->type,is[k]),eb=rb*os[k];
     Q38Weight *w=dst[k]; const int st=q38_gg_held_type(t[k]->type,os[k],is[k]);
-    if(w->kind!=Q38_WEIGHT_GGML||w->gq_type!=st||w->rows!=os[k]||w->cols!=is[k]||!w->owns_data){
+    if(w->kind!=Q38_WEIGHT_GGML||w->gq_type!=st||w->rows!=os[k]||w->cols!=is[k]||(!w->owns_data&&!s->mtl)){
         q38_weight_free(w);
         w->data=malloc((size_t)(gq_row_bytes(st,is[k])*os[k])); if(!w->data){fprintf(stderr,"OOM GGUF expert\n");exit(1);}
         w->kind=Q38_WEIGHT_GGML;w->gq_type=st;w->rows=os[k];w->cols=is[k];w->elements=(int64_t)os[k]*is[k];w->owns_data=1;
@@ -3182,6 +3187,9 @@ static int q38_read_split(void) {
 }
 /* Expert eid's rows of the three tensors into the slot: preads only, safe in parallel. */
 static void q38_gg_read_expert(Model *m,const gguf_tensor *const t[3],int eid,Slot *s) {
+#ifdef QWEN38_METAL_GRAPH
+    q38m_slot_storage(m,t,s);   /* the routed experts on the GPU: the slot's three matrices in one GPU buffer */
+#endif
 #ifdef _OPENMP
     if(q38_read_split()&&!omp_in_parallel()){   /* the default team (#2592: no team of another size) */
         #pragma omp parallel for schedule(static)
@@ -3429,6 +3437,9 @@ static int q38_expert_get_batch(Model *m,int layer,const int *experts,int count,
         double started=now_s();
         /* the default team, whatever the jobs: one as large as the jobs changed size from
          * batch to batch, and libgomp ended and started threads at each change (#2592) */
+#ifdef QWEN38_METAL_GRAPH
+        if(gg)for(int job=0;job<job_count;job++)q38m_slot_storage(m,ggt,jobs[job].slot);   /* before a job a tensor */
+#endif
         if(gg&&q38_read_split()){   /* Q38_READ_SPLIT: a job a tensor */
             #pragma omp parallel for schedule(static)
             for(int jk=0;jk<3*job_count;jk++)q38_gg_read_expert_k(m,ggt,jobs[jk/3].expert,jobs[jk/3].slot,jk%3);
@@ -5437,6 +5448,18 @@ static Q38GroupedScratch *q38_grouped_scratch_get(Model *m, int S, int np, int E
     return gs;
 }
 
+/* A decode row's routing from its router logits: the softmax (lg becomes exp(lg - max), in place),
+ * the top K in rank order (the first largest wins a tie), and their gates, normalized over the K
+ * (norm_topk_prob) or over every expert. The CPU's decode paths and qwen38_metal.h's step share it. */
+static void q38_route_row(Model *m,int layer,float *lg,int *ix,float *gates) {
+    const Cfg *c=&m->c;const int E=c->experts,K=c->topk;
+    float mx=lg[0];for(int e=1;e<E;e++)if(lg[e]>mx)mx=lg[e];
+    double all=0;for(int e=0;e<E;e++){lg[e]=expf(lg[e]-mx);all+=lg[e];}
+    float val[Q38_MAX_TOPK];
+    for(int z=0;z<K;z++){int best=-1;float bv=-1.f;for(int e=0;e<E;e++){int used=0;for(int j=0;j<z;j++)if(ix[j]==e)used=1;if(!used&&lg[e]>bv){bv=lg[e];best=e;}}ix[z]=rt_router_pick(best,z,E,layer);val[z]=lg[ix[z]];}
+    double top=0;for(int z=0;z<K;z++)top+=val[z];double den=c->norm_topk?top:all;
+    for(int z=0;z<K;z++)gates[z]=(float)(val[z]/den);
+}
 static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int S,float *out,
                                   const float *logits_in,int routed_only,int row0,
                                   const int *idx_in,const float *gates_in,const uint8_t *dev_in) {
@@ -5466,13 +5489,8 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     else if(logits_in)memcpy(logits,logits_in,(size_t)S*E*sizeof(float));
     else q38_dense_matmul(m,logits,x,&l->router,S,H,E);
     for(int s=0;s<S&&!idx_in;s++){
-        float *lg=logits+(int64_t)s*E;
-        float mx=lg[0];for(int e=1;e<E;e++)if(lg[e]>mx)mx=lg[e];
-        double all=0;for(int e=0;e<E;e++){lg[e]=expf(lg[e]-mx);all+=lg[e];}
-        int *ix=idx+(int64_t)s*K;float val[Q38_MAX_TOPK];
-        for(int z=0;z<K;z++){int best=-1;float bv=-1.f;for(int e=0;e<E;e++){int used=0;for(int j=0;j<z;j++)if(ix[j]==e)used=1;if(!used&&lg[e]>bv){bv=lg[e];best=e;}}ix[z]=rt_router_pick(best,z,E,layer);val[z]=lg[ix[z]];}
-        double top=0;for(int z=0;z<K;z++)top+=val[z];double den=c->norm_topk?top:all;
-        for(int z=0;z<K;z++)gates[s*K+z]=(float)(val[z]/den);
+        int *ix=idx+(int64_t)s*K;
+        q38_route_row(m,layer,logits+(int64_t)s*E,ix,gates+(int64_t)s*K);
         rt_route(layer,row0+s,ix,gates+(int64_t)s*K,K);
     }
     /* the CUDA tier's residents of the row run on the device from here on (qt_take adds them
@@ -5653,13 +5671,8 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
         if(g_q38_cov)q38_cov_add(layer,xs,1);
         if(logits_in)memcpy(logits,logits_in+(int64_t)s*E,(size_t)E*sizeof(float));
         else q38_dense_matmul(m,logits,xs,&l->router,1,H,E);
-        float mx=logits[0];for(int e=1;e<E;e++)if(logits[e]>mx)mx=logits[e];
-        double all=0;for(int e=0;e<E;e++){logits[e]=expf(logits[e]-mx);all+=logits[e];}
-        int idx[Q38_MAX_TOPK];float val[Q38_MAX_TOPK];
-        for(int z=0;z<K;z++){int best=-1;float bv=-1.f;for(int e=0;e<E;e++){int used=0;for(int j=0;j<z;j++)if(idx[j]==e)used=1;if(!used&&logits[e]>bv){bv=logits[e];best=e;}}idx[z]=rt_router_pick(best,z,E,layer);val[z]=logits[idx[z]];}
-        double top=0;for(int z=0;z<K;z++)top+=val[z];double den=c->norm_topk?top:all;
-        float route_gates[Q38_MAX_TOPK];
-        for(int z=0;z<K;z++) route_gates[z]=(float)(val[z]/den);
+        int idx[Q38_MAX_TOPK];float route_gates[Q38_MAX_TOPK];
+        q38_route_row(m,layer,logits,idx,route_gates);
         rt_route(layer,s,idx,route_gates,K); /* shared counts + post-normalization trace */
         if(g_q38_dump)q38_dump_add(layer,xs,idx,route_gates,K,H);
         /* Resident experts run on the GPU from here on (asynchronously); the

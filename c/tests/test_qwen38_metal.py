@@ -36,7 +36,10 @@ chain's gate, tests/vulkan_engines.sh chain_gate), n > 0 decode steps on the GPU
 it while decoding and past it from the prompt on (where a GPU path without the indexer's selection declines
 the steps and the CPU takes them: the text must still be the CPU's). Its fast kernels (EXACT without
 QWEN36_METAL_EXACT) against the same CPU run: the first FAST_FIRST_TOKENS tokens equal and the logits up to
-the first different token within FAST_TOL; the default settings within DEFAULT_TOL (see there).
+the first different token within FAST_TOL; the default settings within DEFAULT_TOL (see there). The routed
+experts run on the GPU at every layer of its steps (the `routed experts of <n> layers on the GPU` exit line),
+exact with a cache of SMALL_CACHE slots a layer too (misses read and slots evicted during the GPU's steps), with
+CPU steps between, and with Q38_METAL_EXPERTS=0 (phase 1: the routed experts on the CPU).
 """
 import math
 import os
@@ -295,6 +298,10 @@ CROSS, N_CROSS = "The hummingbird sat on the red flower.", 16
 LONG, N_LONG = "Once upon a time, a small bird flew over the hills and the rivers, singing to the trees.", 8
 STEPS = re.compile(r"\[qwen38-metal\] decode steps on the GPU: (\d+) \(declined: (\d+)\)")
 PROMPT_TOKENS = re.compile(r"\[enc\] prompt tokens: (\d+)")
+MOE = re.compile(r"\[qwen38-metal\] routed experts of (\d+) layers on the GPU, (\d+) on the CPU")
+# a cache of SMALL_CACHE experts a layer, of EXPERTS: a decode step reads experts from the file into slots the
+# GPU reads, and evicts others
+SMALL_CACHE = 10
 
 _fixture = {}
 
@@ -318,9 +325,11 @@ def floats_of(path):
     return data
 
 
-def run_engine(prompt, n_new, *envs):
+def run_engine(prompt, n_new, *envs, cap=None):
     """A run on the prompt's text: its exit code, text (stdout), stderr, logits rows (DUMP) and their argmax
-    (the greedy tokens), the prompt's token count and the GPU's decode steps (None without the line)."""
+    (the greedy tokens), the prompt's token count, the GPU's decode steps (None without the line) and the
+    layers whose routed experts ran on the GPU and on the CPU (None without the line). cap: the expert cache's
+    slots a layer (every expert by default)."""
     snap = fixture()
     _fixture["runs"] += 1
     out = os.path.join(_fixture["dir"], f"run{_fixture['runs']}")
@@ -334,16 +343,17 @@ def run_engine(prompt, n_new, *envs):
     for e in envs:
         env.update(e)
     env = {k: v for k, v in env.items() if v is not None}   # None takes a variable out
-    p = subprocess.run([ENGINE, str(EXPERTS), "8", path], env=env, capture_output=True, timeout=600)
+    p = subprocess.run([ENGINE, str(cap or EXPERTS), "8", path], env=env, capture_output=True, timeout=600)
     err = p.stderr.decode(errors="replace")
     logits = floats_of(env["DUMP"]) if os.path.exists(env["DUMP"]) else array("f")
     rows = [logits[r * VOCAB:(r + 1) * VOCAB] for r in range(len(logits) // VOCAB)]
     tokens = [max(range(VOCAB), key=lambda i, row=row: (row[i], -i)) for row in rows]   # the first largest
     m = PROMPT_TOKENS.search(err)
-    steps = STEPS.findall(err)
+    steps, moe = STEPS.findall(err), MOE.findall(err)
     return {"code": p.returncode, "text": p.stdout, "stderr": err, "rows": rows,
             "tokens": tokens, "n_new": n_new, "prompt_tokens": int(m.group(1)) if m else None,
-            "gpu_steps": tuple(map(int, steps[-1])) if steps else None}
+            "gpu_steps": tuple(map(int, steps[-1])) if steps else None,
+            "moe_layers": tuple(map(int, moe[-1])) if moe else None}
 
 
 def max_gap(a, b):
@@ -499,15 +509,16 @@ class Qwen38MetalTest(Runs):
             self.cpu[key] = run
         return self.cpu[key]
 
-    def gpu_run(self, prompt, n_new, *envs):
-        run = run_engine(prompt, n_new, *envs)
+    def gpu_run(self, prompt, n_new, *envs, cap=None):
+        run = run_engine(prompt, n_new, *envs, cap=cap)
         self.assert_ran(run)
         self.assertIn("[qwen38-metal] graph ready", run["stderr"])
         self.assertIsNotNone(run["gpu_steps"], STEPS_LINE + "\n" + run["stderr"][-3000:])
         return run
 
-    def assert_exact(self, prompt, n_new, want_gpu_steps):
-        cpu, gpu = self.cpu_exact(prompt, n_new), self.gpu_run(prompt, n_new, EXACT, GPU_EXACT)
+    def assert_exact(self, prompt, n_new, want_gpu_steps, *envs, cpu=None, cap=None):
+        cpu = cpu or self.cpu_exact(prompt, n_new)
+        gpu = self.gpu_run(prompt, n_new, EXACT, GPU_EXACT, *envs, cap=cap)
         n, declined = gpu["gpu_steps"]
         what = f"{prompt!r}: {n} decode steps on the GPU, {declined} declined"
         self.assert_same(cpu, gpu, what)
@@ -518,6 +529,7 @@ class Qwen38MetalTest(Runs):
                              f"{what}: the last logits differ by {last_gap:.3g} of {last_top:.3g}")
         if want_gpu_steps:
             self.assertGreater(n, 0, what)
+        return gpu
 
     def test_exact_matches_the_cpu_within_the_budget(self):
         self.assert_exact(SHORT, N_SHORT, True)
@@ -528,6 +540,36 @@ class Qwen38MetalTest(Runs):
 
     def test_exact_matches_the_cpu_past_the_budget(self):
         self.assert_exact(LONG, N_LONG, False)
+
+    def test_routed_experts_on_the_gpu(self):
+        """Every layer of every GPU step computes its routed experts on the GPU (the CPU picks and loads them)."""
+        gpu = self.gpu_run(SHORT, N_SHORT, EXACT, GPU_EXACT)
+        self.assertIn("the routed experts on the GPU", gpu["stderr"])
+        self.assertEqual(gpu["moe_layers"], (gpu["gpu_steps"][0] * LAYERS, 0), gpu["stderr"][-3000:])
+
+    def test_exact_with_a_small_cache(self):
+        """SMALL_CACHE slots a layer: experts read from the file during the GPU's steps into slots it reads, others
+        evicted; the CPU's text and logits as with the same cache on the CPU."""
+        gpu = self.assert_exact(CROSS, N_CROSS, True, cpu=self.cpu_small_cache(), cap=SMALL_CACHE)
+        self.assertEqual(gpu["moe_layers"][1], 0, gpu["stderr"][-3000:])
+
+    def test_exact_with_the_experts_on_the_cpu(self):
+        """Q38_METAL_EXPERTS=0: phase 1's split, the routed experts on the CPU, the rest of the step on the GPU."""
+        gpu = self.assert_exact(SHORT, N_SHORT, True, {"Q38_METAL_EXPERTS": "0"})
+        self.assertIn("the routed experts stay on the CPU: Q38_METAL_EXPERTS=0", gpu["stderr"])
+        self.assertIsNone(gpu["moe_layers"])
+
+    def test_exact_with_cpu_steps_between(self):
+        """Every third step on the CPU (Q38_METAL_DECLINE_EVERY=3): the slots both read, the state handed over."""
+        self.assert_exact(CROSS, N_CROSS, True, {"Q38_METAL_DECLINE_EVERY": "3"}, cap=SMALL_CACHE,
+                          cpu=self.cpu_small_cache())
+
+    def cpu_small_cache(self):
+        if "small" not in self.cpu:
+            run = run_engine(CROSS, N_CROSS, CPU, EXACT, cap=SMALL_CACHE)
+            self.assert_ran(run)
+            self.cpu["small"] = run
+        return self.cpu["small"]
 
     def test_exact_is_deterministic(self):
         a, b = self.gpu_run(SHORT, N_SHORT, EXACT, GPU_EXACT), self.gpu_run(SHORT, N_SHORT, EXACT, GPU_EXACT)

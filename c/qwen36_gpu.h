@@ -247,6 +247,11 @@ int q38k_hc_mix(q36_tensor *mixed, q36_tensor *mix, q36_tensor *norm, int stream
  * first block + sigmoid(gate) shared, the MoE's output from its routed sum in block */
 int q38k_hc_apply(q36_tensor *hyper, q36_tensor *inject, q36_tensor *block, q36_tensor *shared, q36_tensor *gate,
                   int streams, int hidden);
+/* q38k_hc_apply with the routed experts' outputs as the block: y holds topk rows of hidden (as
+ * q36_expert_down_gq writes them for one row), weights their topk gates, summed in rank order as the
+ * CPU's MoE sums them; NULL weights: y is the block, q38k_hc_apply */
+int q38k_hc_apply_moe(q36_tensor *hyper, q36_tensor *inject, q36_tensor *y, q36_tensor *weights, int topk,
+                      q36_tensor *shared, q36_tensor *gate, int streams, int hidden);
 /* y = w x for a float matrix of out rows: exact mode q38_matmul's order, fast q36_dot_f32 */
 int q38k_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int in, int out);
 /* q38_attention's norms and rotation of the query heads (q: heads of 2 dim, query then gate)
