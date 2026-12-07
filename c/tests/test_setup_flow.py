@@ -898,8 +898,9 @@ class MetalEngineTable(unittest.TestCase):
         makefile = (C_DIR / "Makefile").read_text(encoding="utf-8")
         linked = set()
         for family in family_registry.FAMILIES:
-            match = re.search(rf"^{re.escape(family.engine_artifact)}\$\(EXE\):.*$", makefile, re.M)
-            if match and "$(METAL_OBJ)" in match.group(0):
+            match = re.search(rf"^{re.escape(family.engine_artifact)}\$\(EXE\):.*\n\t.*$", makefile, re.M)
+            # backend_metal.o, or the qwen36 Metal library with a graph built on it (qwen38)
+            if match and ("$(METAL_OBJ)" in match.group(0) or "_GRAPH_CFLAGS)" in match.group(0)):
                 linked.add(family.id)
         self.assertEqual(linked, set(setup_flow.METAL_ENGINES))
         self.assertLessEqual(setup_flow.METAL_MEASURED, setup_flow.METAL_ENGINES)
@@ -909,7 +910,7 @@ class MetalEngineTable(unittest.TestCase):
     def test_what_turns_each_metal_path_on(self):
         sources = {"glm": "colibri.c", "glm53": "glm53.c", "inkling": "inkling.c",
                    "kimi": "kimi_k3.c"}
-        self.assertEqual(set(sources) | {"qwen36"}, set(setup_flow.METAL_ENGINES))
+        self.assertEqual(set(sources) | {"qwen36", "qwen38"}, set(setup_flow.METAL_ENGINES))
         for family_id, name in sources.items():
             text = (C_DIR / name).read_text(encoding="utf-8")
             for variable in setup_flow.METAL_RUN_ENV[family_id]:
@@ -919,6 +920,12 @@ class MetalEngineTable(unittest.TestCase):
         qwen36 = (C_DIR / "qwen36.c").read_text(encoding="utf-8")
         self.assertIn("(!metal_option || atoi(metal_option))", qwen36)
         self.assertNotIn("qwen36", setup_flow.METAL_RUN_ENV)
+        # qwen38 likewise: its Metal build decodes on the GPU unless COLI_METAL=0
+        qwen38 = (C_DIR / "qwen38_metal.h").read_text(encoding="utf-8")
+        self.assertIn('getenv("COLI_METAL")', qwen38)
+        self.assertIn("(opt && !atoi(opt))", qwen38)
+        self.assertNotIn("qwen38", setup_flow.METAL_RUN_ENV)
+        self.assertEqual(setup_flow.METAL_OFF_ENV["qwen38"], {"COLI_METAL": "0"})
 
 
 class WindowsCudaPackage(unittest.TestCase):

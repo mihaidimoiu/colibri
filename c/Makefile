@@ -736,6 +736,7 @@ METAL_OBJ  =
 QWEN36_METAL_OBJ =
 QWEN36_GRAPH_CFLAGS =
 QWEN36_GRAPH_LDFLAGS =
+QWEN38_GRAPH_CFLAGS =
 METALXX    = clang++ -x objective-c++ -std=gnu++17 -fobjc-arc -O3
 ifeq ($(METAL),1)
 ifeq (,$(DARWIN))
@@ -747,6 +748,7 @@ METAL_OBJ = backend_metal.o
 QWEN36_METAL_OBJ = qwen36_metal.o
 QWEN36_GRAPH_CFLAGS = -DQWEN36_METAL
 QWEN36_GRAPH_LDFLAGS = -framework Accelerate
+QWEN38_GRAPH_CFLAGS = -DQWEN38_METAL
 endif
 
 # VK=1 adds an opt-in Vulkan compute backend (any Vulkan 1.2 driver, e.g. Mesa/RADV)
@@ -1297,6 +1299,14 @@ test-qwen36-graph: qwen36$(EXE) qwen36-canonical$(EXE)
 	$(if $(filter 1,$(METAL)),,$(error test-qwen36-graph needs METAL=1))
 	QWEN36_GRAPH_ENGINE=./qwen36$(EXE) QWEN36_CANONICAL_TOOL=./qwen36-canonical$(EXE) \
 		$(PYTHON) -m unittest -v tests.test_qwen36_graph
+
+# qwen38 on a tiny Qwen4 GGUF the test writes (no model needed): the CPU engine
+# loads and decodes it; with METAL=1 the Metal decode path is held to the CPU
+# engine (exact mode within 1e-4 of the largest logit, the same tokens). Without
+# METAL=1, or where the Metal path does not come up, that class skips.
+.PHONY: test-qwen38-metal
+test-qwen38-metal: qwen38$(EXE)
+	QWEN38_METAL_ENGINE=./qwen38$(EXE) $(PYTHON) -m unittest -v tests.test_qwen38_metal
 
 # GLM-5.3 Metal correctness oracles. These exercise the clamped SwiGLU
 
@@ -1873,8 +1883,10 @@ ifneq ($(EXE),)
 .PHONY: qwen38
 qwen38: qwen38$(EXE)
 endif
-qwen38$(EXE): qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(QWEN36_CFLAGS) qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS)
+# METAL=1 also builds qwen38's decode steps on the GPU (QWEN38_GRAPH_CFLAGS, qwen38_metal.h on the qwen36
+# Metal library, qwen36_metal.o); tests that include qwen38.c keep the CPU engine.
+qwen38$(EXE): qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(QWEN36_METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(QWEN36_CFLAGS) $(QWEN38_GRAPH_CFLAGS) qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(QWEN36_METAL_OBJ) $(VK_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS)
 
 .PHONY: qwen38-tiny-generate qwen38-tiny-check
 qwen38-tiny-generate:

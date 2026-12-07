@@ -230,6 +230,47 @@ int q36_gq_dequant(q36_tensor *y, q36_tensor *w, int type, int rows, int in);
 /* y[r][o] = sum_i w[o][i] * x[r][i] for a float matrix (a GGUF's F32 router), with the CPU's
  * arithmetic (matmul_f32.h's dot_f32_lanes) in both modes. */
 int q36_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, int out);
+
+/* ---- qwen38's decode step (qwen38_metal.h): one row, every float32 ------------------------
+ * The q38_ kernels of metal/qwen36.metal, each keeping the arithmetic of the qwen38_core.h
+ * function it names (operand order, the CPU compiler's contractions; its double sums of
+ * squares in two floats). The same kernels in exact and fast mode, but q38k_dot_f32. */
+/* q38_rms0 (plain 0: x r (1 + w)) or x r w (plain 1) over `rows` rows of n, x and y rows
+ * x_stride and y_stride apart, the weights w_stride apart (0: one weight row). y may be x. */
+int q38k_rmsnorm(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int n, int x_stride, int y_stride,
+                 int w_stride, int plain, float eps);
+/* mode 0: y = silu(x / c); 1: y = 2 sigmoid(x / c); 2: y = silu(x) z */
+int q38k_ew(q36_tensor *y, q36_tensor *x, q36_tensor *z, int n, int mode, float c);
+/* q38_gr_read's mix of the streams' norms into one row */
+int q38k_hc_mix(q36_tensor *mixed, q36_tensor *mix, q36_tensor *norm, int streams, int hidden);
+/* q38_gr_apply; with shared (and gate: the shared gate's dot product, one float) the block is
+ * first block + sigmoid(gate) shared, the MoE's output from its routed sum in block */
+int q38k_hc_apply(q36_tensor *hyper, q36_tensor *inject, q36_tensor *block, q36_tensor *shared, q36_tensor *gate,
+                  int streams, int hidden);
+/* y = w x for a float matrix of out rows: exact mode q38_matmul's order, fast q36_dot_f32 */
+int q38k_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int in, int out);
+/* q38_attention's norms and rotation of the query heads (q: heads of 2 dim, query then gate)
+ * into qo, and of the key heads, written with the values into the caches ([kv][cap][dim]) at
+ * pos, rounded to float16 with kv16. rot: half (cos, sin) pairs. */
+int q38k_attn_prep(q36_tensor *qo, q36_tensor *kc, q36_tensor *vc, q36_tensor *q, q36_tensor *k, q36_tensor *v,
+                   q36_tensor *qn, q36_tensor *kn, q36_tensor *rot, int heads, int kv, int dim, int half, int pos,
+                   int cap, int kv16, float eps);
+/* the gated attention of one row over cache rows 0 .. n-1 (n <= 2048) */
+int q38k_attn_decode(q36_tensor *out, q36_tensor *qo, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, int heads,
+                     int kv, int dim, int n, int cap);
+/* q38_deltanet's convolution of one row (ring: [channels][kernel - 1]) and its recurrence and
+ * gated norm (state: [vheads][kdim][vdim]; ab: b then a) */
+int q38k_dn_conv(q36_tensor *y, q36_tensor *ring, q36_tensor *x, q36_tensor *w, int channels, int kernel);
+int q38k_dn_rec(q36_tensor *out, q36_tensor *state, q36_tensor *x, q36_tensor *ab, q36_tensor *z, q36_tensor *alog,
+                q36_tensor *dt, q36_tensor *norm, int vheads, int kheads, int kdim, int vdim, int tiled, int a_direct,
+                float eps);
+/* q38_ple for one row: the gate (kn, qn: scratch of the streams' width, 16-byte aligned), then
+ * the convolution (ring: [width][(kernel - 1) ngram]) added to the streams */
+int q38k_ple_gate(q36_tensor *gated, q36_tensor *normv, q36_tensor *kn, q36_tensor *qn, q36_tensor *keys,
+                  q36_tensor *hyper, q36_tensor *value, q36_tensor *nk, q36_tensor *nq, q36_tensor *ncv, int streams,
+                  int hidden, float eps);
+int q38k_ple_conv(q36_tensor *hyper, q36_tensor *ring, q36_tensor *gated, q36_tensor *normv, q36_tensor *conv,
+                  int width, int kernel, int ngram);
 /* A GGUF layer's routed experts, bound and paired as for q36_expert_gate_up and q36_expert_down. A
  * slot holds gate (inter rows of hidden), up (the same) and down (hidden rows of inter) as the
  * file's rows, of the types of the layer's three tensors; sg, su and sd are the slots' ".scale"

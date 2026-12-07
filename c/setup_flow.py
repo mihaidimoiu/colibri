@@ -513,20 +513,24 @@ CUDA_ENGINES = {
 #: The engines whose Makefile rule links the Metal backend under METAL=1 (macOS on
 #: Apple silicon; tests/test_setup_flow.py, MetalEngineTable, reads the same from the
 #: Makefile): backend_metal.o for all five, and qwen36_metal.o too for qwen36, whose
-#: whole forward then runs as one Metal graph (qwen36_graph.h).
-METAL_ENGINES = frozenset({"qwen36", "glm", "glm53", "inkling", "kimi"})
+#: whole forward then runs as one Metal graph (qwen36_graph.h), and for qwen38, whose decode
+#: steps run on it (qwen38_metal.h, QWEN38_GRAPH_CFLAGS).
+METAL_ENGINES = frozenset({"qwen36", "qwen38", "glm", "glm53", "inkling", "kimi"})
 
 #: The engines the setup builds with Metal on its own, as VULKAN_IGPU_MEASURED does for
 #: an integrated GPU: those measured faster there than on the CPU. Qwen3.6's graph wrote
 #: at 9.2 tok/s against 1.85 and read a prompt at 111 against 3.1 on an 8 GB M1
-#: (docs/experiments/qwen36-metal-graph-2026-10-05). The others stay on the CPU unless
+#: (docs/experiments/qwen36-metal-graph-2026-10-05). Qwen4-35B-A3B's decode on qwen38's
+#: Metal path, its routed experts still on the CPU, measured faster than the CPU on a 32 GB
+#: M1 Max (docs/research/qwen4-on-metal.md). The others stay on the CPU unless
 #: asked (--backend metal): GLM-5.2's defaults ran slower on Metal than its tuned run
 #: (docs/METAL-M5MAX-PERF-REPORT.md), Kimi K3's decode lands close to the CPU's
 #: (docs/kimi_k3_metal_tuning.md), and Inkling and GLM-5.3-Flash have no Mac figure.
-METAL_MEASURED = frozenset({"qwen36"})
+METAL_MEASURED = frozenset({"qwen36", "qwen38"})
 
-#: What a Metal build of each engine reads to use the GPU (run_environment). Qwen3.6
-#: needs nothing: its Metal build runs the graph unless COLI_METAL=0 (qwen36.c).
+#: What a Metal build of each engine reads to use the GPU (run_environment). Qwen3.6 and
+#: qwen38 need nothing: their Metal builds use the GPU unless COLI_METAL=0 (qwen36.c,
+#: qwen38_metal.h).
 METAL_RUN_ENV = {"glm": {"COLI_METAL": "1"}, "glm53": {"COLI_METAL": "1"},
                  "inkling": {"COLI_METAL": "1", "INK2_METAL": "1"},
                  "kimi": {"K3_METAL": "1"}}
@@ -535,7 +539,7 @@ METAL_RUN_ENV = {"glm": {"COLI_METAL": "1"}, "glm53": {"COLI_METAL": "1"},
 #: A CPU run on such a binary sets it (run_environment): the engine a `--backend cpu`
 #: setup keeps can be the Metal build of an earlier one, and without this the run
 #: recorded as CPU was the graph, with no images, prompt logprobs or embeddings.
-METAL_OFF_ENV = {"qwen36": {"COLI_METAL": "0"}}
+METAL_OFF_ENV = {"qwen36": {"COLI_METAL": "0"}, "qwen38": {"COLI_METAL": "0"}}
 
 #: The engines the release's macos-arm64 archive builds with Metal (release.yml, the
 #: matrix's `metal`: colibri inkling kimi_k3).

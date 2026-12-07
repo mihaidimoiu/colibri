@@ -27,6 +27,12 @@
 #include "vq1_g64.h"     /* the vq1 routed experts: 16-dim vector codes at ~1.3 bits (experts-vq1g64/) */
 #include "gguf.h"         /* SNAP = a tools/gguf_import.py directory: llama.cpp's qwen4exp GGUF, read in place */
 #include <pthread.h>   /* q38_ehit_mark publishes the lazy HITS table under a lock */
+/* `make qwen38 METAL=1` (QWEN38_METAL): decode steps on a Mac's GPU (qwen38_metal.h). The CUDA and
+ * Vulkan builds, and the Segment and Edge adapters, keep their own paths. */
+#if defined(COLI_METAL) && defined(QWEN38_METAL) && !defined(COLI_CUDA) && !defined(COLI_VULKAN) && \
+    !defined(COLI_SEGMENT_ADAPTER) && !defined(COLI_EDGE_ADAPTER)
+#define QWEN38_METAL_GRAPH 1
+#endif
 #ifdef COLI_VULKAN
 #include "backend_vulkan.h" /* COLI_VULKAN=1: the int8 trunk on a Vulkan device */
 static int g_vk_ready = 0;
@@ -6075,6 +6081,9 @@ static void q38_embed_row(Model *m,int id,int abs_pos,float *out);   /* below; t
 static DfDrafter g_q38_df;
 #include "qwen38_cuda_chain.h"  /* COLI_CUDA_CHAIN: every layer's dense chain on the CUDA device */
 #endif
+#ifdef QWEN38_METAL_GRAPH
+#include "qwen38_metal.h"  /* METAL=1: the decode steps on the GPU, the routed experts on the CPU */
+#endif
 
 static void reset_recurrent(Model *m) {
     kv_prefix_clear(&m->kvp);
@@ -6091,6 +6100,9 @@ static void reset_recurrent(Model *m) {
 #endif
 #ifdef COLI_CUDA
     q38cc_host_wrote(m,1);
+#endif
+#ifdef QWEN38_METAL_GRAPH
+    q38m_host_wrote(m,1);
 #endif
 }
 
@@ -6253,6 +6265,19 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
                 q38_embed_row(m,ids[s],pos_base+s,e);
                 for(int b=1;b<C;b++)memcpy(e+(int64_t)b*H,e,(size_t)H*sizeof(float));
             }
+        }
+    }
+#endif
+#ifdef QWEN38_METAL_GRAPH
+    /* METAL=1: a decode step on the GPU (qwen38_metal.h); a step it declines runs below, the
+     * GPU's state synced back first */
+    if(g_q38m.on&&!chain_logit){
+        chain_logit=falloc((int64_t)nlogits*c->vocab);
+        if(q38m_forward(m,ids,S,pos_base,nlogits,hyper,streams!=NULL,chain_logit)){
+            free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;   /* consumed, as q38_layer_forward does */
+        } else {
+            free(chain_logit); chain_logit=NULL;
+            q38m_cpu_step(m,pos_base);
         }
     }
 #endif
@@ -6812,6 +6837,9 @@ static void q38_spec_rollback(Model *m,int len,int keep) {
 #endif
 #ifdef COLI_CUDA
     q38cc_rollback(m,slot,len);
+#endif
+#ifdef QWEN38_METAL_GRAPH
+    q38m_rollback(m,slot,len);
 #endif
     for(int i=0;i<c->layers;i++)if(!c->is_attn[i]){
         float *t=m->DN_rec[i];m->DN_rec[i]=m->snap_rec[slot][i];m->snap_rec[slot][i]=t;

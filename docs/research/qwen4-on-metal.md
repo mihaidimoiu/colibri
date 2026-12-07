@@ -126,6 +126,40 @@ after a warm-up, nothing else running:
 Route 0 is closed. A Mac's GPU for Qwen4 means route A: a Metal path inside `qwen38` on the qwen36
 Metal library, in phases, each against the CPU oracle.
 
+## Route A, phase 1 (2026-12-07): decode steps on the GPU, routed experts on the CPU
+
+`make -C c qwen38 METAL=1` builds `c/qwen38_metal.h` (prefix `q38m_`) into `qwen38` on the qwen36
+Metal library. A decode step (one row, within the indexer's budget of 2,048 positions, where QSA is
+plain causal attention) runs every layer's hyper-connection reads and applies, DeltaNet with its
+state, attention with its KV rows, the shared expert, the router, the PLE projections, gate and
+convolution, the final read and the LM head on the GPU. Once a layer the CPU computes the routed
+experts with the engine's own `q38_moe_ex` (`routed_only`), as the Vulkan chain's host step does,
+and the GPU combines them. The n-gram rows are looked up on the CPU. Everything else declines to the
+CPU after the GPU's state is copied back: prompts and verifies (more than one row), past the budget,
+`KV_SLOTS>1`, pictures. The CPU and the GPU hand the state over both ways (the Vulkan chain's hooks:
+sync, host wrote, rollback). On by default in a Metal build; `COLI_METAL=0` runs the CPU. MTP is
+turned off with it (its verifies are prompts), unless `Q38_MTP=1`.
+
+Measured on the real UD-Q4_K_XL, the 20-word question:
+
+| | |
+|---|---|
+| exact (`QWEN36_METAL_EXACT=1`, the CPU's `GQ_EXACT=1 Q38_KV=f32 Q38_NATIVE_BF16=0 Q38_TRUNK_CPU_INT8=0 Q38_MTP=0`), 32 tokens | the same text; logits within 3.82e-6 of the largest on every row; the same argmax on 32 of 32 |
+| default, 128 tokens, CPU / GPU alternated | CPU 8.27 and 8.04 tok/s (MTP on); GPU 9.85 and 9.75 (+20%) |
+| default text | the same for 42 tokens, then "a historic monument in central Paris" against "in Paris" (fast arithmetic and the CPU's int8 activations) |
+| a CPU step every third (`Q38_METAL_DECLINE_EVERY=3`, exact) | the same text, within 3.82e-6 |
+| peak footprint | 15.6 GB against 15.5 |
+
+A step is 85 ms: 36 waiting for the GPU (24 its own time, the rest 40 round trips) and 47 of routed
+experts on the CPU, about 22 of them reading experts from the SSD. `c/tests/test_qwen38_metal.py`
+(`make -C c test-qwen38-metal METAL=1`) writes a tiny Qwen4 GGUF with the real file's tensor types
+and holds the GPU to the CPU: exact within 1e-4 (measured 6 to 9e-7), past the budget the CPU's
+text.
+
+Phase 2, in order: the routed experts on the GPU (an expert cache in GPU memory and the GGUF expert
+kernels, `q36_expert_*_gq(_tab)`: the 47 ms), QSA's selection past 2,048 positions, prompts on the
+GPU, then the step ahead and the MTP head.
+
 ## Recommendation as first written
 
 

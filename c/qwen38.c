@@ -1698,6 +1698,9 @@ static int q38_pin_state_copy(Model *m, Q38PinState **slot, int to_state){
 #ifdef COLI_CUDA
     if (to_state) q38cc_sync_host(m);
 #endif
+#ifdef QWEN38_METAL_GRAPH
+    if (to_state) q38m_sync_host(m);
+#endif
     if (!q38_prefix_geometry(m, &rec, &conv, &ple)) return 0;
     Q38PinState *st = *slot;
     if (st && st->n_layers != c->layers){ q38_pin_state_free(st); st = NULL; }
@@ -1753,6 +1756,9 @@ static int q38_pin_state_copy(Model *m, Q38PinState **slot, int to_state){
 #endif
 #ifdef COLI_CUDA
     if (!to_state) q38cc_host_wrote(m, 0);
+#endif
+#ifdef QWEN38_METAL_GRAPH
+    if (!to_state) q38m_host_wrote(m, 0);
 #endif
     return 1;
 }
@@ -1880,6 +1886,10 @@ static void q38_prefix_copy_state(Model *m,int to_cache){
 #ifdef COLI_CUDA
     if(to_cache)q38cc_sync_host(m);
     else q38cc_host_wrote(m,0);
+#endif
+#ifdef QWEN38_METAL_GRAPH
+    if(to_cache)q38m_sync_host(m);
+    else q38m_host_wrote(m,0);
 #endif
     }
     for(int i=0;i<m->c.layers&&!dev;i++)if(!m->c.is_attn[i]){
@@ -2296,6 +2306,9 @@ static void q38_unpark(Model *m){
     q38cc_rollback(m,-1,0);
     q38cc_mtp_host(m,0);
 #endif
+#ifdef QWEN38_METAL_GRAPH
+    q38m_rollback(m,-1,0);
+#endif
     if(getenv("COLI_PREFIX_LOG"))fprintf(stderr,"[PREFIX] the %d-token conversation is back\n",g_q38_park.len);
     q38_park_free_rows();
 }
@@ -2436,6 +2449,9 @@ static int q38_ps_take_ram(Model *m,const int *ids,int np,int held,int floor){
 #ifdef COLI_CUDA
     q38cc_rollback(m,-1,keep);
     q38cc_mtp_host(m,keep);
+#endif
+#ifdef QWEN38_METAL_GRAPH
+    q38m_rollback(m,-1,keep);
 #endif
     if(getenv("COLI_PREFIX_LOG")){
         fprintf(stderr,"[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint, %d rows in place; the slot held %d)\n",
@@ -2872,6 +2888,9 @@ static int q38_psd_restore(Model *m,const char *path,const int *ids,int P,int np
 #ifdef COLI_CUDA
     q38cc_rollback(m,-1,0);
     q38cc_mtp_host(m,0);
+#endif
+#ifdef QWEN38_METAL_GRAPH
+    q38m_rollback(m,-1,0);
 #endif
     rc=ok?P:-1;
 out:
@@ -4015,6 +4034,17 @@ int main(int argc, char **argv) {
         m.mtp = 0;
         fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (its routed experts did not reach the card; "
                         "Q38_MTP=1 drafts anyway)\n");
+    }
+#endif
+#ifdef QWEN38_METAL_GRAPH
+    /* METAL=1: the decode steps on the GPU (qwen38_metal.h), its weights the host's bytes moved into
+     * Metal buffers. A verify (the MTP head's drafts) runs on the CPU, so the head would leave the
+     * GPU nothing to do: unset, Q38_MTP leaves it off beside the GPU, as beside the chains. */
+    q38m_start(&m);
+    if (g_q38m.on && m.mtp && !(getenv("Q38_MTP") && *getenv("Q38_MTP"))) {
+        m.mtp = 0;
+        fprintf(stderr, "[qwen38-metal] speculative decoding with the MTP head: off (its verifies would run on the CPU; "
+                        "Q38_MTP=1 drafts anyway, COLI_METAL=0 runs everything on the CPU)\n");
     }
 #endif
     if(m.mtp&&getenv("Q38_MTP_DUMP")&&*getenv("Q38_MTP_DUMP")){

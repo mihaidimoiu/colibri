@@ -1,0 +1,552 @@
+"""qwen38 on a tiny Qwen4 GGUF this test writes: the CPU engine, and its Metal decode path against it.
+
+Runs with `make -C c test-qwen38-metal` (it sets QWEN38_METAL_ENGINE; `METAL=1` builds the engine with
+Metal); `make check` skips it. Standard library only.
+
+The fixture (write_fixture) is a random but fixed (seed 1) qwen4exp GGUF in the shape of unsloth's
+Qwen4-35B-A3B UD-Q4_K_XL file, made a model folder as the setup makes one (tools/gguf_link.py, which runs
+tools/gguf_import.py in link mode): config.json, generation_config.json, gguf.json, tokenizer.json and
+tokenizer_config.json next to model.gguf. Its geometry is within the shared Metal library's limits:
+
+  8 layers, DeltaNet x3 then QSA (attention) x1, twice; hidden 256, four hyper-connection streams of rank 256;
+  4 query heads on 2 KV heads of 128, rotary 32; an indexer of 4 heads of 64 with a budget of 32 positions
+  in blocks of 4 (small, so a prompt can pass it); DeltaNet 2 key heads and 4 value heads of 128;
+  32 routed experts of 256, 8 a token, a shared expert of 256; the n-gram embedding (PLE) at layer 1
+  (ple.layers [1], 16 heads of 32); a byte-level vocabulary of 320 with the chat tokens; no MTP head.
+
+Each tensor class has the real file's ggml type: the dense matrices Q8_0 (hyper-connections, DeltaNet,
+attention, shared expert, the output hyper-connection), the routers, norms and DeltaNet vectors F32, the
+indexer and the PLE projections BF16, the PLE convolution F16, token_embd and per_layer_token_embd IQ4_NL,
+output Q6_K, and the routed experts as the real file varies them by depth: gate and up Q4_K in the first
+five layers and Q5_K after, down Q5_K in the first three and Q6_K after. Like the real file (newer
+llama.cpp converters), down and inject of a hyper-connection are one tensor (hc_*_down_inject), DeltaNet's
+qkv and z one (attn_qkv_gate), its beta and alpha one (ssm_beta_alpha); norms are stored as 1 + w, A as
+-exp(A_log).
+
+Qwen38CpuTest needs only `make -C c qwen38`: the engine loads the folder with every tensor used
+(GGUF_STRICT=1), generates greedily, the same tokens, text and logits bits twice, finite logits, in the
+default and the exact settings, within, across and past the indexer budget; and the footing of the Metal
+class's checks (the prompts' lengths, SHORT's decisive first tokens, the CPU's default-vs-exact gap).
+
+Qwen38MetalTest runs when the engine was built with Metal and says `[qwen38-metal] graph ready`
+(COLI_METAL=0 turns that path off; at exit it says `[qwen38-metal] decode steps on the GPU: <n> (declined:
+<m>)`). Its exact mode (QWEN36_METAL_EXACT=1) against the CPU (COLI_METAL=0), both in the exact settings
+(EXACT): the same greedy tokens and text, the logits within 1e-4 of the largest |logit| (the Vulkan
+chain's gate, tests/vulkan_engines.sh chain_gate), n > 0 decode steps on the GPU; under the budget, across
+it while decoding and past it from the prompt on (where a GPU path without the indexer's selection declines
+the steps and the CPU takes them: the text must still be the CPU's). Its fast kernels (EXACT without
+QWEN36_METAL_EXACT) against the same CPU run: the first FAST_FIRST_TOKENS tokens equal and the logits up to
+the first different token within FAST_TOL; the default settings within DEFAULT_TOL (see there).
+"""
+import math
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from array import array
+from pathlib import Path
+
+ENGINE = os.environ.get("QWEN38_METAL_ENGINE")
+C_DIR = Path(__file__).resolve().parent.parent
+LINK_TOOL = C_DIR / "tools" / "gguf_link.py"
+
+# ---------------------------------------------------------------- the fixture's geometry
+LAYERS, INTERVAL = 8, 4                     # attention (QSA) at layers 3 and 7
+HIDDEN, HC, HC_RANK = 256, 4, 256
+WIDTH = HC * HIDDEN                         # the hyper-connections' four streams
+Q_HEADS, KV_HEADS, HEAD_DIM, ROPE_DIM = 4, 2, 128, 32
+IDX_HEADS, IDX_DIM, IDX_BUDGET, IDX_RATIO = 4, 64, 32, 4
+EXPERTS, TOPK, INTER, SHARED = 32, 8, 256, 256
+DN_KHEADS, DN_VHEADS, DN_KDIM, DN_VDIM, DN_CONVK = 2, 4, 128, 128, 4
+DN_CONV = 2 * DN_KHEADS * DN_KDIM + DN_VHEADS * DN_VDIM
+PLE_LAYER, NGRAM, PER_NGRAM, PLE_ROW, PLE_CONVK = 1, 3, 8, 32, 4
+PLE_HEADS = (NGRAM - 1) * PER_NGRAM
+PLE_DIM = PLE_ROW * PLE_HEADS
+# the hash constants: the real file's multipliers, small prime vocabularies per head
+PLE_MULTIPLIERS = [23703573157769, 20109073645365, 8052911324071]
+PLE_VOCABS = [97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173]
+PLE_OFFSETS = [sum(PLE_VOCABS[:h]) for h in range(PLE_HEADS)]
+ATTN = [i for i in range(LAYERS) if (i + 1) % INTERVAL == 0]
+
+# ---------------------------------------------------------------- the tokenizer: byte-level BPE
+SPECIALS = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
+BIGRAMS = ("th he in er an re on at en nd ti es or te of ed is it al ar st to nt ng se ha as ou io le ve co me de "
+           "hi").split()
+
+
+def byte_symbols():
+    """GPT-2's bytes_to_unicode: the printable symbol of each byte."""
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    cs, n = bs[:], 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    table = dict(zip(bs, cs))
+    return [chr(table[b]) for b in range(256)]
+
+
+def vocabulary():
+    """(tokens, token types, merges): the 256 bytes, a space before each letter and some bigrams, then the chat
+    tokens (type 3, control)."""
+    pieces = byte_symbols()
+    merges = ["Ġ " + chr(c) for c in range(ord("a"), ord("z") + 1)] + [f"{a} {b}" for a, b in BIGRAMS]
+    tokens = pieces + [m.replace(" ", "") for m in merges] + SPECIALS
+    assert len(set(tokens)) == len(tokens)
+    return tokens, [1] * (len(tokens) - len(SPECIALS)) + [3] * len(SPECIALS), merges
+
+
+TOKENS, TOKEN_TYPES, MERGES = vocabulary()
+VOCAB = len(TOKENS)                         # 320
+EOT, IM_START, IM_END = (TOKENS.index(s) for s in SPECIALS)
+
+# ---------------------------------------------------------------- GGUF
+U32, I32, F32_KV, BOOL, STR, ARR, U64, I64 = 4, 5, 6, 7, 8, 9, 10, 11
+# a ggml type's id, weights and bytes per block, and the deviation of its weights for a block scale of 1 with
+# random codes and sub-block scales (tests/test_qwen36_graph.py's GGML)
+GGML = {"F32": (0, 1, 4, 1.0), "F16": (1, 1, 2, 1.0), "Q8_0": (8, 32, 34, 73.9), "Q4_K": (12, 256, 144, 258.3),
+        "Q5_K": (13, 256, 176, 526.9), "Q6_K": (14, 256, 210, 1365.7), "IQ4_NL": (20, 32, 18, 67.2),
+        "BF16": (30, 1, 2, 1.0)}
+
+
+def gguf_value(kind, value):
+    if kind == ARR:
+        atype, items = value
+        return struct.pack("<IQ", atype, len(items)) + b"".join(gguf_value(atype, v) for v in items)
+    if kind == STR:
+        data = value.encode()
+        return struct.pack("<Q", len(data)) + data
+    return struct.pack({U32: "<I", I32: "<i", F32_KV: "<f", BOOL: "<?", U64: "<Q", I64: "<q"}[kind], value)
+
+
+def write_gguf(path, metadata, tensors):
+    """GGUF v3: metadata (key, type, value; an array's value is (item type, items)), tensors (name, dimensions
+    from the row's, ggml type name, bytes), the data aligned to 32 bytes."""
+    out, offset = [b"GGUF", struct.pack("<IQQ", 3, len(tensors), len(metadata))], 0
+    for key, kind, value in metadata:
+        out.append(gguf_value(STR, key) + struct.pack("<I", kind) + gguf_value(kind, value))
+    for name, ne, kind, data in tensors:
+        _, per, size, _ = GGML[kind]
+        n = math.prod(ne)
+        assert ne[0] % per == 0 and len(data) == n // per * size, (name, ne, kind, len(data))
+        out.append(gguf_value(STR, name) + struct.pack(f"<I{len(ne)}QIQ", len(ne), *ne, GGML[kind][0], offset))
+        offset += -(-len(data) // 32) * 32
+    head = b"".join(out)
+    with open(path, "wb") as f:
+        f.write(head + b"\0" * (-len(head) % 32))
+        for *_, data in tensors:
+            f.write(data + b"\0" * (-len(data) % 32))
+
+
+def blocks(rng, kind, n, sd):
+    """n weights of a block type as random codes, with block scales that give them about this deviation."""
+    _, per, size, unit = GGML[kind]
+    data = bytearray(rng.randbytes(n // per * size))
+    for o in range(0, len(data), size):
+        d = sd / unit * (0.5 + rng.random())
+        if kind in ("Q4_K", "Q5_K"):
+            data[o:o + 4] = struct.pack("<ee", d, d * (7.5 if kind == "Q4_K" else 15.5))
+        elif kind == "Q6_K":
+            data[o + 208:o + 210] = struct.pack("<e", d)
+        else:
+            data[o:o + 2] = struct.pack("<e", d)
+    return bytes(data)
+
+
+def expert_types(layer):
+    """(gate and up, down) of a layer's routed experts, as the real file varies them by depth (Q4_K for the first
+    60% of the layers and Q5_K after; Q5_K for the first 40% and Q6_K after)."""
+    return ("Q4_K" if layer < LAYERS * 6 // 10 else "Q5_K"), ("Q5_K" if layer < LAYERS * 4 // 10 else "Q6_K")
+
+
+def write_fixture(folder):
+    """model.gguf in folder, then the model folder around it as tools/gguf_link.py makes one."""
+    rng = random.Random(1)
+    tensors = []
+
+    def floats(n, scale, center=0.0):
+        return [center + (rng.random() * 2 - 1) * 3 ** 0.5 * scale for _ in range(n)]
+
+    def raw(name, ne, kind, values):
+        if kind == "F32":
+            data = array("f", values).tobytes()
+        elif kind == "F16":
+            data = struct.pack(f"<{len(values)}e", *values)
+        else:   # BF16, rounded to nearest even
+            bits = array("I", array("f", values).tobytes())
+            data = array("H", [(u + 0x7FFF + ((u >> 16) & 1)) >> 16 for u in bits]).tobytes()
+        tensors.append((name, ne, kind, data))
+
+    def matrix(name, ne, sd, kind="Q8_0"):
+        if kind in ("F32", "F16", "BF16"):
+            raw(name, ne, kind, floats(math.prod(ne), sd))
+        else:
+            tensors.append((name, ne, kind, blocks(rng, kind, math.prod(ne), sd)))
+
+    def norm(name, n):   # stored as 1 + w
+        raw(name, [n], "F32", floats(n, 0.1, 1.0))
+
+    matrix("token_embd.weight", [HIDDEN, VOCAB], 1.0, "IQ4_NL")
+    matrix("output.weight", [HIDDEN, VOCAB], 0.25, "Q6_K")
+    norm("output_hc_norm.weight", WIDTH)
+    matrix("output_hc_down.weight", [WIDTH, HC_RANK], WIDTH ** -0.5)
+    matrix("output_hc_up.weight", [HC_RANK, WIDTH], HC_RANK ** -0.5)
+    matrix("per_layer_token_embd.weight", [PLE_ROW, sum(PLE_VOCABS)], 1.0, "IQ4_NL")
+    for i in range(LAYERS):
+        p = f"blk.{i}."
+        for hc in ("attn", "ffn"):   # down (rank rows) and inject (a row per stream), one tensor
+            norm(p + f"hc_{hc}_norm.weight", WIDTH)
+            matrix(p + f"hc_{hc}_down_inject.weight", [WIDTH, HC_RANK + HC], WIDTH ** -0.5)
+            matrix(p + f"hc_{hc}_up.weight", [HC_RANK, WIDTH], HC_RANK ** -0.5)
+        if i in ATTN:
+            norm(p + "attn_q_norm.weight", HEAD_DIM)
+            norm(p + "attn_k_norm.weight", HEAD_DIM)
+            matrix(p + "attn_q.weight", [HIDDEN, Q_HEADS * HEAD_DIM * 2], HIDDEN ** -0.5)   # query and gate
+            matrix(p + "attn_k.weight", [HIDDEN, KV_HEADS * HEAD_DIM], HIDDEN ** -0.5)
+            matrix(p + "attn_v.weight", [HIDDEN, KV_HEADS * HEAD_DIM], HIDDEN ** -0.5)
+            matrix(p + "attn_output.weight", [Q_HEADS * HEAD_DIM, HIDDEN], (Q_HEADS * HEAD_DIM) ** -0.5)
+            matrix(p + "indexer.q_proj.weight", [HIDDEN, IDX_HEADS * IDX_DIM], HIDDEN ** -0.5, "BF16")
+            matrix(p + "indexer.k_proj.weight", [HIDDEN, IDX_DIM], HIDDEN ** -0.5, "BF16")
+            norm(p + "indexer.q_norm.weight", IDX_DIM)
+            norm(p + "indexer.k_norm.weight", IDX_DIM)
+        else:
+            matrix(p + "attn_qkv_gate.weight", [HIDDEN, DN_CONV + DN_VHEADS * DN_VDIM], HIDDEN ** -0.5)
+            matrix(p + "ssm_beta_alpha.weight", [HIDDEN, 2 * DN_VHEADS], HIDDEN ** -0.5)
+            raw(p + "ssm_a", [DN_VHEADS], "F32", [-math.exp(0.5 + 1.5 * rng.random()) for _ in range(DN_VHEADS)])
+            raw(p + "ssm_conv1d.weight", [DN_CONVK, DN_CONV], "F32", floats(DN_CONVK * DN_CONV, 0.5))
+            raw(p + "ssm_dt.bias", [DN_VHEADS], "F32", [rng.random() - 0.5 for _ in range(DN_VHEADS)])
+            raw(p + "ssm_norm.weight", [DN_VDIM], "F32", floats(DN_VDIM, 0.1, 1.0))   # the one norm kept as w
+            matrix(p + "ssm_out.weight", [DN_VHEADS * DN_VDIM, HIDDEN], (DN_VHEADS * DN_VDIM) ** -0.5)
+        if i == PLE_LAYER:
+            matrix(p + "ple_key.weight", [PLE_DIM, WIDTH], PLE_DIM ** -0.5, "BF16")
+            matrix(p + "ple_value.weight", [PLE_DIM, HIDDEN], PLE_DIM ** -0.5, "BF16")
+            matrix(p + "ple_conv1d.weight", [PLE_CONVK, WIDTH], 0.5, "F16")
+            for part in ("conv", "key", "query"):
+                norm(p + f"ple_norm_{part}.weight", WIDTH)
+        matrix(p + "ffn_gate_inp.weight", [HIDDEN, EXPERTS], 3 * HIDDEN ** -0.5, "F32")
+        raw(p + "ffn_gate_inp_shexp.weight", [HIDDEN], "F32", floats(HIDDEN, HIDDEN ** -0.5))
+        matrix(p + "ffn_gate_shexp.weight", [HIDDEN, SHARED], HIDDEN ** -0.5)
+        matrix(p + "ffn_up_shexp.weight", [HIDDEN, SHARED], HIDDEN ** -0.5)
+        matrix(p + "ffn_down_shexp.weight", [SHARED, HIDDEN], SHARED ** -0.5)
+        gate_up, down = expert_types(i)
+        matrix(p + "ffn_gate_exps.weight", [HIDDEN, INTER, EXPERTS], HIDDEN ** -0.5, gate_up)
+        matrix(p + "ffn_up_exps.weight", [HIDDEN, INTER, EXPERTS], HIDDEN ** -0.5, gate_up)
+        matrix(p + "ffn_down_exps.weight", [INTER, HIDDEN, EXPERTS], INTER ** -0.5, down)
+    a = "qwen4exp."
+    recurrent = [i not in ATTN for i in range(LAYERS)]
+    metadata = [
+        ("general.architecture", STR, "qwen4exp"), ("general.type", STR, "model"),
+        ("general.name", STR, "Qwen4-Tiny-Test"), ("general.size_label", STR, f"{EXPERTS}x0.01B"),
+        (a + "block_count", U32, LAYERS), (a + "context_length", U32, 1048576),
+        (a + "embedding_length", U32, HIDDEN), (a + "attention.head_count", U32, Q_HEADS),
+        (a + "attention.head_count_kv", U32, KV_HEADS), (a + "rope.dimension_sections", ARR, (I32, [6, 5, 5, 0])),
+        (a + "rope.freq_base", F32_KV, 10000000.0), (a + "attention.layer_norm_rms_epsilon", F32_KV, 1e-6),
+        (a + "expert_count", U32, EXPERTS), (a + "expert_used_count", U32, TOPK),
+        (a + "attention.key_length", U32, HEAD_DIM), (a + "attention.value_length", U32, HEAD_DIM),
+        (a + "expert_feed_forward_length", U32, INTER), (a + "expert_shared_feed_forward_length", U32, SHARED),
+        (a + "nextn_predict_layers", U32, 0),
+        (a + "ssm.conv_kernel", U32, DN_CONVK), (a + "ssm.state_size", U32, DN_KDIM),
+        (a + "ssm.group_count", U32, DN_KHEADS), (a + "ssm.time_step_rank", U32, DN_VHEADS),
+        (a + "ssm.inner_size", U32, DN_VHEADS * DN_VDIM),
+        (a + "attention.recurrent_layers", ARR, (BOOL, recurrent)), (a + "full_attention_interval", U32, INTERVAL),
+        (a + "rope.dimension_count", U32, ROPE_DIM),
+        (a + "hyper_connection.count", U32, HC), (a + "hyper_connection.low_rank", U32, HC_RANK),
+        (a + "attention.indexer.head_count", U32, IDX_HEADS), (a + "attention.indexer.key_length", U32, IDX_DIM),
+        (a + "attention.indexer.top_k", U32, IDX_BUDGET),
+        (a + "attention.compress_ratios", ARR, (I32, [0 if r else IDX_RATIO for r in recurrent])),
+        (a + "ple.layers", ARR, (I32, [PLE_LAYER])), (a + "ple.ngram_size", U32, NGRAM),
+        (a + "ple.heads_per_ngram", U32, PER_NGRAM), (a + "ple.conv_kernel", U32, PLE_CONVK),
+        (a + "ple.eos_token_id", U32, EOT), (a + "ple.image_token_id", U32, IM_START),
+        (a + "embedding_length_per_layer_input", U32, PLE_ROW),
+        (a + "ple.layer_multipliers", ARR, (I64, PLE_MULTIPLIERS)),
+        (a + "ple.head_offsets", ARR, (I64, PLE_OFFSETS)), (a + "ple.head_vocab_sizes", ARR, (I64, PLE_VOCABS)),
+        ("tokenizer.ggml.model", STR, "gpt2"), ("tokenizer.ggml.pre", STR, "qwen4"),
+        ("tokenizer.ggml.tokens", ARR, (STR, TOKENS)), ("tokenizer.ggml.token_type", ARR, (I32, TOKEN_TYPES)),
+        ("tokenizer.ggml.merges", ARR, (STR, MERGES)),
+        ("tokenizer.ggml.eos_token_id", U32, IM_END), ("tokenizer.ggml.padding_token_id", U32, EOT),
+        ("tokenizer.ggml.add_bos_token", BOOL, False), ("tokenizer.ggml.add_eos_token", BOOL, False),
+        ("general.quantization_version", U32, 2),
+    ]
+    write_gguf(os.path.join(folder, "model.gguf"), metadata, tensors)
+    p = subprocess.run([sys.executable, str(LINK_TOOL), folder], capture_output=True, text=True, timeout=300)
+    if p.returncode:
+        raise AssertionError(f"gguf_link.py failed:\n{p.stdout}\n{p.stderr}")
+
+
+# ---------------------------------------------------------------- runs
+# The exact settings: the matrices' blocks with the reference dot products, the KV cache and the BF16 weights
+# in f32, the trunk's rows unquantized (the oracle's settings, tests/qwen4_moe_oracle.py)
+EXACT = {"GQ_EXACT": "1", "Q38_KV": "f32", "Q38_NATIVE_BF16": "0", "Q38_TRUNK_CPU_INT8": "0"}
+CPU = {"COLI_METAL": "0"}
+GPU_EXACT = {"QWEN36_METAL_EXACT": "1"}
+# Prompts, their token counts checked (Qwen38CpuTest.test_prompt_lengths): SHORT (18 tokens) decodes N_SHORT
+# tokens within the indexer's budget (every block kept, QSA is causal attention), CROSS (26) passes it while
+# decoding, LONG (57) from the prompt on. A position sees every block while its visible rows are fewer than
+# IDX_BUDGET + IDX_RATIO (36). SHORT's first tokens are decisive (test_short_prompt_is_decisive), so the fast
+# mode's token check does not hang on a near tie.
+SHORT, N_SHORT = "Colibri flies at dawn.", 8
+CROSS, N_CROSS = "The hummingbird sat on the red flower.", 16
+LONG, N_LONG = "Once upon a time, a small bird flew over the hills and the rivers, singing to the trees.", 8
+STEPS = re.compile(r"\[qwen38-metal\] decode steps on the GPU: (\d+) \(declined: (\d+)\)")
+PROMPT_TOKENS = re.compile(r"\[enc\] prompt tokens: (\d+)")
+
+_fixture = {}
+
+
+def fixture():
+    """The model folder, written once for the module."""
+    if "snap" not in _fixture:
+        d = tempfile.mkdtemp(prefix="qwen38-metal-")
+        unittest.addModuleCleanup(shutil.rmtree, d, True)
+        snap = os.path.join(d, "snap")
+        os.mkdir(snap)
+        write_fixture(snap)
+        _fixture.update(dir=d, snap=snap, runs=0)
+    return _fixture["snap"]
+
+
+def floats_of(path):
+    data = array("f")
+    with open(path, "rb") as f:
+        data.frombytes(f.read())
+    return data
+
+
+def run_engine(prompt, n_new, *envs):
+    """A run on the prompt's text: its exit code, text (stdout), stderr, logits rows (DUMP) and their argmax
+    (the greedy tokens), the prompt's token count and the GPU's decode steps (None without the line)."""
+    snap = fixture()
+    _fixture["runs"] += 1
+    out = os.path.join(_fixture["dir"], f"run{_fixture['runs']}")
+    os.mkdir(out)
+    path = os.path.join(out, "prompt.txt")
+    with open(path, "w") as f:
+        f.write(prompt)
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp"), "SNAP": snap, "N_NEW": str(n_new),
+           "DUMP": os.path.join(out, "logits.f32"), "OMP_NUM_THREADS": "2", "Q38_MAXT": "256",
+           "USAGE_SAVE": "0", "COLI_USAGE": os.path.join(out, "usage")}
+    for e in envs:
+        env.update(e)
+    env = {k: v for k, v in env.items() if v is not None}   # None takes a variable out
+    p = subprocess.run([ENGINE, str(EXPERTS), "8", path], env=env, capture_output=True, timeout=600)
+    err = p.stderr.decode(errors="replace")
+    logits = floats_of(env["DUMP"]) if os.path.exists(env["DUMP"]) else array("f")
+    rows = [logits[r * VOCAB:(r + 1) * VOCAB] for r in range(len(logits) // VOCAB)]
+    tokens = [max(range(VOCAB), key=lambda i, row=row: (row[i], -i)) for row in rows]   # the first largest
+    m = PROMPT_TOKENS.search(err)
+    steps = STEPS.findall(err)
+    return {"code": p.returncode, "text": p.stdout, "stderr": err, "rows": rows,
+            "tokens": tokens, "n_new": n_new, "prompt_tokens": int(m.group(1)) if m else None,
+            "gpu_steps": tuple(map(int, steps[-1])) if steps else None}
+
+
+def max_gap(a, b):
+    """The largest |difference| of two lists of rows, and the largest |value| of the first."""
+    gap = max((abs(x - y) for ra, rb in zip(a, b) for x, y in zip(ra, rb)), default=float("inf"))
+    return gap, max((abs(x) for r in a for x in r), default=0.0)
+
+
+def common_rows(a, b):
+    """The rows of two runs that follow the same tokens: up to the first different token, its row included."""
+    same = next((i for i, (x, y) in enumerate(zip(a["tokens"], b["tokens"])) if x != y), len(a["tokens"]))
+    return min(same + 1, len(a["rows"]), len(b["rows"]))
+
+
+def margins(run):
+    """Each row's gap between its largest and second largest logit, of its largest |logit|."""
+    out = []
+    for r in run["rows"]:
+        s = sorted(r, reverse=True)
+        out.append((s[0] - s[1]) / max(abs(x) for x in r))
+    return out
+
+
+# The bounds of the GPU's fast modes, of the largest |logit| of the exact CPU run, on the rows that follow the
+# same tokens (common_rows).
+# FAST_TOL: the GPU's fast kernels (QWEN36_METAL_EXACT unset) with the CPU's part of the run exact (EXACT): only
+# the decode steps' products differ, f32 activations summed in another order, perhaps halves kept (the qwen36
+# graph's fast kernels are held to 3e-4 of its exact ones; this leaves 30 times that for f16 KV or
+# intermediates). It is under half the smallest top-two margin of SHORT's first FAST_FIRST_TOKENS rows
+# (test_short_prompt_is_decisive), so within it those tokens cannot change.
+# DEFAULT_TOL: the default settings, the GPU's fast kernels beside the CPU's fast ones (int8 activations against
+# the blocks, BF16 and the KV as the engine keeps them by default); the CPU's own default settings come to 1.3%
+# to 2.6% of its exact run on this fixture's three prompts (measured; test_default_settings_near_exact holds
+# them to the same bound), so the GPU is allowed about twice that.
+FAST_TOL = 1e-2
+DEFAULT_TOL = 5e-2
+FAST_FIRST_TOKENS = 3
+
+
+class Runs(unittest.TestCase):
+    maxDiff = None
+
+    def assert_ran(self, run):
+        tail = run["stderr"][-4000:]
+        self.assertEqual(run["code"], 0, tail)
+        self.assertEqual(len(run["rows"]), run["n_new"], tail)   # a DUMP row per sampled token
+        self.assertTrue(all(math.isfinite(x) for r in run["rows"] for x in r), "logits not finite\n" + tail)
+        self.assertTrue(run["text"], "no text on stdout\n" + tail)
+
+    def assert_same(self, a, b, what):
+        self.assertEqual(a["tokens"], b["tokens"], what)
+        self.assertEqual(a["text"], b["text"], what)
+
+    def assert_near(self, ref, run, tol, what):
+        rows = common_rows(ref, run)
+        gap, top = max_gap(ref["rows"][:rows], run["rows"][:rows])
+        self.assertLessEqual(gap, tol * top, f"{what}: logits differ by {gap:.3g} of {top:.3g} over {rows} rows")
+
+
+@unittest.skipUnless(ENGINE, "make -C c test-qwen38-metal runs it (QWEN38_METAL_ENGINE)")
+class Qwen38CpuTest(Runs):
+    """The CPU engine on the fixture: what the Metal comparison stands on."""
+
+    def test_model_folder(self):
+        import json
+        snap = fixture()
+        for name in ("config.json", "generation_config.json", "gguf.json", "tokenizer.json", "tokenizer_config.json",
+                     "model.gguf"):
+            self.assertTrue(os.path.isfile(os.path.join(snap, name)), name)
+        with open(os.path.join(snap, "config.json")) as f:
+            cfg = json.load(f)
+        self.assertEqual(cfg["model_type"], "qwen4_moe_text")
+        self.assertEqual(cfg["num_hidden_layers"], LAYERS)
+        self.assertEqual(cfg["vocab_size"], VOCAB)
+        self.assertEqual([t == "full_attention" for t in cfg["layer_types"]], [i in ATTN for i in range(LAYERS)])
+        self.assertEqual(cfg["ple_layer_ids"], [PLE_LAYER + 1])
+        self.assertEqual((cfg["indexer_budget"], cfg["indexer_compress_ratio"], cfg["indexer_kv_heads"]),
+                         (IDX_BUDGET, IDX_RATIO, 1))
+        self.assertEqual(cfg["ple_embed_dim"], PLE_DIM)
+        self.assertNotIn("mtp_num_hidden_layers", cfg)
+        with open(os.path.join(snap, "gguf.json")) as f:
+            link = json.load(f)
+        self.assertEqual((link["format"], link["mode"], link["arch"]), ("colibri-gguf-v1", "link", "qwen4exp"))
+
+    def test_prompt_lengths(self):
+        """The prompts are where the Metal class needs them against the indexer's budget."""
+        limit = IDX_BUDGET + IDX_RATIO   # from here on a position keeps budget / ratio blocks only
+        for prompt, n_new, where in ((SHORT, N_SHORT, "within"), (CROSS, N_CROSS, "across"), (LONG, N_LONG, "past")):
+            run = run_engine(prompt, 1, CPU)
+            self.assertEqual(run["code"], 0, run["stderr"][-3000:])
+            first, last = run["prompt_tokens"], run["prompt_tokens"] + n_new - 1   # rows the first, last step sees
+            self.assertEqual((first < limit, last < limit), {"within": (True, True), "across": (True, False),
+                                                             "past": (False, False)}[where], (prompt, first, last))
+
+    def test_short_prompt_is_decisive(self):
+        """FAST_TOL's token check: SHORT's first tokens win by more than twice the bound."""
+        run = run_engine(SHORT, N_SHORT, CPU, EXACT)
+        self.assert_ran(run)
+        self.assertGreater(min(margins(run)[:FAST_FIRST_TOKENS]), 2 * FAST_TOL)
+
+    def test_loads_every_tensor_and_generates(self):
+        run = run_engine(SHORT, N_SHORT, CPU, {"GGUF_STRICT": "1"})
+        self.assert_ran(run)
+        self.assertNotIn("[gguf] not used by the engine", run["stderr"])
+        self.assertIn("PLE=1", run["stderr"])
+        self.assertNotIn("graph ready", run["stderr"])
+        # a model, not a constant: the logits move with the context and are not flat
+        self.assertGreater(len({tuple(r) for r in run["rows"]}), 1)
+        self.assertGreater(max(run["rows"][0]) - min(run["rows"][0]), 1.0)
+
+    def test_deterministic(self):
+        for prompt, n_new in ((SHORT, N_SHORT), (CROSS, N_CROSS), (LONG, N_LONG)):
+            for env in ({}, EXACT):
+                a, b = run_engine(prompt, n_new, CPU, env), run_engine(prompt, n_new, CPU, env)
+                self.assert_ran(a)
+                self.assert_ran(b)
+                self.assert_same(a, b, f"{prompt!r} {env}")
+                self.assertEqual(a["rows"], b["rows"], f"{prompt!r} {env}: the logits' bits")
+
+    def test_default_settings_near_exact(self):
+        """DEFAULT_TOL's footing: the CPU's default settings against its exact ones."""
+        for prompt, n_new in ((SHORT, N_SHORT), (CROSS, N_CROSS), (LONG, N_LONG)):
+            exact, default = run_engine(prompt, n_new, CPU, EXACT), run_engine(prompt, n_new, CPU)
+            self.assert_ran(exact)
+            self.assert_ran(default)
+            self.assert_near(exact, default, DEFAULT_TOL, f"{prompt!r}: the CPU's default settings")
+
+
+STEPS_LINE = "no '[qwen38-metal] decode steps on the GPU' line"
+
+
+@unittest.skipUnless(ENGINE, "make -C c test-qwen38-metal METAL=1 runs it (QWEN38_METAL_ENGINE)")
+class Qwen38MetalTest(Runs):
+    """The Metal decode path against the CPU engine on the same file."""
+
+    @classmethod
+    def setUpClass(cls):
+        probe = run_engine(SHORT, 2, EXACT, GPU_EXACT)
+        if probe["code"] != 0:
+            raise AssertionError("the engine failed on the fixture:\n" + probe["stderr"][-3000:])
+        if "[qwen38-metal] graph ready" not in probe["stderr"]:
+            said = [line for line in probe["stderr"].splitlines() if "[qwen38-metal]" in line]
+            raise unittest.SkipTest("the Metal path does not run: " + (" | ".join(said) if said else
+                                    "not a METAL=1 engine (make -C c clean, then make -C c qwen38 METAL=1)"))
+        cls.cpu = {}
+
+    def cpu_exact(self, prompt, n_new):
+        key = (prompt, n_new)
+        if key not in self.cpu:
+            run = run_engine(prompt, n_new, CPU, EXACT)
+            self.assert_ran(run)
+            self.assertNotIn("graph ready", run["stderr"], "COLI_METAL=0 leaves the Metal path off")
+            self.cpu[key] = run
+        return self.cpu[key]
+
+    def gpu_run(self, prompt, n_new, *envs):
+        run = run_engine(prompt, n_new, *envs)
+        self.assert_ran(run)
+        self.assertIn("[qwen38-metal] graph ready", run["stderr"])
+        self.assertIsNotNone(run["gpu_steps"], STEPS_LINE + "\n" + run["stderr"][-3000:])
+        return run
+
+    def assert_exact(self, prompt, n_new, want_gpu_steps):
+        cpu, gpu = self.cpu_exact(prompt, n_new), self.gpu_run(prompt, n_new, EXACT, GPU_EXACT)
+        n, declined = gpu["gpu_steps"]
+        what = f"{prompt!r}: {n} decode steps on the GPU, {declined} declined"
+        self.assert_same(cpu, gpu, what)
+        gap, top = max_gap(cpu["rows"], gpu["rows"])
+        self.assertLessEqual(gap, 1e-4 * top, f"{what}: logits differ by {gap:.3g} of {top:.3g}")
+        last_gap, last_top = max_gap(cpu["rows"][-1:], gpu["rows"][-1:])
+        self.assertLessEqual(last_gap, 1e-4 * last_top,
+                             f"{what}: the last logits differ by {last_gap:.3g} of {last_top:.3g}")
+        if want_gpu_steps:
+            self.assertGreater(n, 0, what)
+
+    def test_exact_matches_the_cpu_within_the_budget(self):
+        self.assert_exact(SHORT, N_SHORT, True)
+
+    def test_exact_matches_the_cpu_across_the_budget(self):
+        """Steps on the GPU, then past the budget: whatever runs the later steps, the CPU's text."""
+        self.assert_exact(CROSS, N_CROSS, True)
+
+    def test_exact_matches_the_cpu_past_the_budget(self):
+        self.assert_exact(LONG, N_LONG, False)
+
+    def test_exact_is_deterministic(self):
+        a, b = self.gpu_run(SHORT, N_SHORT, EXACT, GPU_EXACT), self.gpu_run(SHORT, N_SHORT, EXACT, GPU_EXACT)
+        self.assert_same(a, b, "two exact GPU runs")
+        self.assertEqual(a["rows"], b["rows"], "two exact GPU runs: the logits' bits")
+
+    def test_fast_kernels_close_to_the_cpu(self):
+        cpu, gpu = self.cpu_exact(SHORT, N_SHORT), self.gpu_run(SHORT, N_SHORT, EXACT)
+        self.assertGreater(gpu["gpu_steps"][0], 0)
+        self.assertEqual(gpu["tokens"][:FAST_FIRST_TOKENS], cpu["tokens"][:FAST_FIRST_TOKENS])
+        self.assert_near(cpu, gpu, FAST_TOL, "the GPU's fast kernels")
+
+    def test_default_settings_close_to_the_cpu(self):
+        for prompt, n_new, want_gpu_steps in ((SHORT, N_SHORT, True), (CROSS, N_CROSS, True), (LONG, N_LONG, False)):
+            cpu, gpu = self.cpu_exact(prompt, n_new), self.gpu_run(prompt, n_new)
+            if want_gpu_steps:
+                self.assertGreater(gpu["gpu_steps"][0], 0, prompt)
+            self.assert_near(cpu, gpu, DEFAULT_TOL, f"{prompt!r}: the default settings")
+
+
+if __name__ == "__main__":
+    unittest.main()
