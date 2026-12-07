@@ -2099,6 +2099,39 @@ class WholeSetup(HomeTestCase):
         self.assertEqual(cfg["backend"], "cpu")
         self.assertEqual(cfg["env"], {})
         self.assertFalse(any("/cdn/" in r["path"] for r in self.hub.requests))
+        self.assertEqual(cfg["model"]["name"], "mine")         # the folder's, not the family's
+        self.assertIsNone(cfg["model"]["id"])
+
+    def _a_qwen36_folder(self, name):
+        folder = os.path.join(self.tmp.name, name)
+        os.makedirs(folder)
+        Path(folder, "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe_text"}))
+        Path(folder, "tokenizer.json").write_text("{}")
+        return folder
+
+    def test_model_dir_with_model_takes_the_entry_name_and_downloads_nothing(self):
+        folder = self._a_qwen36_folder("mine")
+        code, text = self.run_setup(model_dir=folder, pick="tiny", backend="cpu")
+        self.assertEqual(code, 0, text)
+        cfg = setup_flow.load_config()
+        self.assertEqual(cfg["model"]["name"], "Tiny test model")
+        self.assertIsNone(cfg["model"]["id"])                  # still a folder on disk, never resumed as a download
+        self.assertFalse(any("/cdn/" in r["path"] for r in self.hub.requests))
+
+    def test_model_dir_named_as_an_entry_takes_its_name(self):
+        code, text = self.run_setup(model_dir=self._a_qwen36_folder("tiny"), backend="cpu")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(setup_flow.load_config()["model"]["name"], "Tiny test model")
+
+    def test_model_dir_with_a_model_of_another_family_is_refused(self):
+        family = setup_flow.family_by_id("qwen36")
+        other = mock.Mock(family="qwen38")
+        with mock.patch.object(setup_catalog, "by_id", return_value=other):
+            with self.assertRaises(setup_flow.SetupError) as caught:
+                setup_flow.local_model_name("/models/mine", family, "qwen4-35b")
+        self.assertIn("--model qwen4-35b", str(caught.exception))
+        with self.assertRaises(setup_flow.SetupError):
+            setup_flow.local_model_name("/models/mine", family, "no-such-model")
 
     def test_the_menu(self):
         rows = setup_catalog.recommend(27 * 10**9, 800 * 10**9)

@@ -1434,12 +1434,36 @@ def saved_ctx(cfg):
     return 0
 
 
-def make_config(*, model_dir, family, entry, engine_info, hw, host, port, status="ready", ctx=0):
+def local_model_name(model_dir, family, wanted=None):
+    """The name a model folder given with --model-dir is recorded under. --model names its catalog
+    entry (whose family must be the folder's); without it, the entry whose id is the folder's name,
+    else the folder's name. Only the name: the folder stays a model already on disk, never one to
+    download or resume (the recorded id stays None). The family's own name was recorded before,
+    which called every qwen38 folder "Qwen3.8-Flash-Next"."""
+    if wanted:
+        try:
+            entry = setup_catalog.by_id(wanted)
+        except KeyError:
+            raise SetupError(f"--model {wanted}: not in the catalog (coli setup --list)")
+        if entry.family != family.id:
+            raise SetupError(f"--model {wanted} runs on {family_by_id(entry.family).display_name}'s "
+                             f"engine, the folder {model_dir} on {family.display_name}'s")
+        return entry.name
+    base = os.path.basename(os.path.normpath(model_dir))
+    try:
+        entry = setup_catalog.by_id(base)
+    except KeyError:
+        return base
+    return entry.name if entry.family == family.id else base
+
+
+def make_config(*, model_dir, family, entry, engine_info, hw, host, port, status="ready", ctx=0,
+                name=None):
     backend = engine_info["backend"]
     return {
         "status": status,
         "model": {"id": entry.id if entry else None,
-                  "name": entry.name if entry else family.display_name,
+                  "name": entry.name if entry else (name or family.display_name),
                   "repo": entry.repo if entry else None,
                   "revision": entry.revision if entry else None},
         "model_dir": model_dir,
@@ -2338,7 +2362,10 @@ def cmd_setup(a, ui=None):
             family = resolve_model(model_dir).descriptor
         except Exception as error:
             raise SetupError(f"{model_dir}: not a model colibri recognises ({error})")
+        local_name = (resume or {}).get("model", {}).get("name") if resume_dir and not a.model_dir \
+            else local_model_name(model_dir, family, a.pick)
     else:
+        local_name = None
         if resume and resume.get("model", {}).get("id"):
             try:
                 entry = setup_catalog.by_id(resume["model"]["id"])
@@ -2366,7 +2393,7 @@ def cmd_setup(a, ui=None):
     port = int(a.port or (resume or {}).get("port") or DEFAULT_PORT)
     requested = "cpu" if a.no_gpu else (a.backend or (resume or {}).get("requested_backend") or "auto")
     pending = {"status": "pending", "model": {"id": entry.id if entry else None,
-                                              "name": entry.name if entry else family.display_name,
+                                              "name": entry.name if entry else local_name,
                                               "repo": entry.repo if entry else None,
                                               "revision": entry.revision if entry else None},
                "model_dir": model_dir, "models_root": os.path.dirname(model_dir),
@@ -2426,7 +2453,7 @@ def cmd_setup(a, ui=None):
         ui.say(f"  plan warning: {warning}")
 
     cfg = make_config(model_dir=model_dir, family=family, entry=entry, engine_info=engine_info,
-                      hw=hw, host=host, port=port, ctx=ctx)
+                      hw=hw, host=host, port=port, ctx=ctx, name=local_name)
     cfg["requested_backend"] = requested
     # A GPU this setup found but could not build for: a rerun checks whether
     # the packages arrived and rebuilds (gpu_now_buildable).

@@ -61,6 +61,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`coli setup --model-dir` records the model's name**: it recorded the engine family's flagship
+  ("Qwen3.8-Flash-Next" for a Qwen4 folder). `--model` with it names the catalog entry; without it,
+  the entry whose id is the folder's name, else the folder's name.
 - **The prompt's expert matrix kernels bind their own buffers** (`q36_expert_*_mm`): they used the
   ones the kernel before them left in the encoder, right only while both share one.
 
