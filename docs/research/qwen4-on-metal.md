@@ -97,7 +97,37 @@ Dense 2.44 GB, MTP 0.6 GB and the cache come to about 17.5 to 18.5 GB (estimate;
 It fits. Expected speed (estimate): below Qwen3.6's 30 tok/s on its GGUF, for the HC matrices and a
 lower hit rate.
 
+## Route 0 measured (2026-12-07): it does not work
+
+Homebrew's `molten-vk` 1.4.2, `shaderc` and `vulkan-headers`; `qwen38` built with `VK=1`
+(`CPATH=/opt/homebrew/include`: the Makefile does not look there) and run with
+`COLI_VULKAN=1 COLI_VK_LOADER=/opt/homebrew/lib/libMoltenVK.dylib` (the loader is not on the
+system's search path). unsloth's UD-Q4_K_XL, a 20-word question, 128 greedy tokens, one run each
+after a warm-up, nothing else running:
+
+| setting | tok/s | text against the CPU's |
+|---|---|---|
+| CPU (`COLI_VULKAN` unset), twice | 8.24, 8.34 | the reference; the two runs the same |
+| the dense chain on the GPU (`COLI_VK_DENSE=1 COLI_VK_CHAIN=1`), experts on the CPU | 3.65 | the same for two lines, then another wording |
+| the expert tier on the GPU, GGUF blocks as they are (`COLI_VK_TIER_GB=10`) | 5.91 | wrong from the first words |
+| the expert tier on the GPU, int8 per 32 (`COLI_VK_GGUF_RAW=0`) | 6.49 | wrong: a repeated character |
+
+- Vulkan finds the M1 Max through MoltenVK, and `tests/test_vk_chain` passes for the parts Qwen4
+  reads (matrices, norms, DeltaNet, attention, MoE). It fails 90 checks elsewhere: full attention
+  (`vkc_attn_full`, Qwen-Image's only), relative attention's bits, and one routing bias case.
+- Unset, the expert tier's budget on a GPU sharing the CPU's RAM is a quarter of the free RAM,
+  which came out as 0 KiB on this Mac with its swap in use: the tier then holds 2 experts.
+- Every GPU setting is slower than the CPU, and the expert tier gives wrong text in both forms.
+  Finding why (a shader feature MoltenVK translates wrongly) would not make the chain faster than
+  the CPU.
+
 ## Recommendation
+
+Route 0 is closed. A Mac's GPU for Qwen4 means route A: a Metal path inside `qwen38` on the qwen36
+Metal library, in phases, each against the CPU oracle.
+
+## Recommendation as first written
+
 
 1. Route 0: install MoltenVK and shaderc, build `qwen38` with `VK=1`, download the UD-Q4_K_XL
    GGUF, measure tok/s against the CPU. This needs your go-ahead for the installs and the 35 GB.
