@@ -4037,13 +4037,14 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifdef QWEN38_METAL_GRAPH
-    /* METAL=1: the decode steps on the GPU (qwen38_metal.h), its weights the host's bytes moved into
-     * Metal buffers. A verify (the MTP head's drafts) runs on the CPU, so the head would leave the
-     * GPU nothing to do: unset, Q38_MTP leaves it off beside the GPU, as beside the chains. */
+    /* METAL=1: the forwards on the GPU (qwen38_metal.h: prompts, decode steps and verifies), its
+     * weights the host's bytes moved into Metal buffers. The MTP head's layer runs on the CPU (each
+     * draft a CPU pass of a whole layer, not measured here): unset, Q38_MTP leaves it off beside the
+     * GPU, as beside the chains. Prompt lookup's drafts are the host's tables and stay on. */
     q38m_start(&m);
     if (g_q38m.on && m.mtp && !(getenv("Q38_MTP") && *getenv("Q38_MTP"))) {
         m.mtp = 0;
-        fprintf(stderr, "[qwen38-metal] speculative decoding with the MTP head: off (its verifies would run on the CPU; "
+        fprintf(stderr, "[qwen38-metal] speculative decoding with the MTP head: off (its head would run on the CPU; "
                         "Q38_MTP=1 drafts anyway, COLI_METAL=0 runs everything on the CPU)\n");
     }
 #endif

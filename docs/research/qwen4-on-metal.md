@@ -258,6 +258,97 @@ What remains: prompts and verifies on the GPU (the 172 s prompt and lookup's ver
 CPU's), the residency wait of the first step after a long prompt, and a context past the
 attention's 4,096 rows needs a budget above 4,093 (Qwen4's is 2,048: never).
 
+## Route A, phase 4 (2026-12-07): prompts and verifies on the GPU
+
+Every q38 kernel takes `rows` rows now (consecutive positions from `pos`, the grid's y or a loop
+over them; a row's bits do not depend on the others, so a decode step is the one-row case), and
+`q38m_forward` runs any forward the engine asks for: a decode step, a verify (k + 1 <= 8 rows), a
+prompt. A prompt is cut into segments of `Q38_METAL_PROMPT_ROWS` rows (1024); a segment's rows run
+every layer together (`q38m_rows`): the matrices on all its rows (`q36_dot_gq`/`q36_dot_i8` with
+rows, the matrix units in fast mode past 8), DeltaNet's convolution and recurrence over the rows in
+order (one dispatch; in fast mode the recurrence keeps a head's state in registers,
+`q38_dn_rec_tile`, 64 columns a threadgroup, then `q38_dn_gnorm`), the PLE gate per (row, stream)
+and its convolution over the rows in order, the index keys and K/V rows of all rows written first,
+the block keys the segment completes pooled once, then each row's scores, selection and attention
+`Q38M_ATT_ROWS` (32) rows at a time (rows below the budget attend to rows 0 .. pos, those past it to
+their own selection), the values summed in chunks of 64 rows (a verify's and a decode step's: 16).
+At each layer the GPU stops after the router's logits; the CPU routes every row (`q38_route_row`,
+`rt_route` per row), sorts the choices by expert (the cached ones first) and loads them: where the
+layer's cache holds them all, one `q38_expert_get_batch`; else groups of half the cache, the GPU
+through a group's products (a mark) before the group after the next is loaded, so the LRU never takes
+a slot the GPU still reads. `q36_expert_*_gq` run eight slots a call on the segment's pairs; the next
+layer's HC apply sums each row's eight outputs in rank order. The final read and the LM head run on
+the rows the engine asks logits of (the last; a verify's all). The n-gram rows, the history and the
+RoPE angles are the host's. Declined: the echo's read-out (every row's logits), pictures,
+`KV_SLOTS>1`, `Q38_METAL_PROMPT=0` (prompts), `Q38_METAL_VERIFY=0` (verifies). A served prompt's STOP
+is honoured between two segments.
+
+A verify (prompt lookup's drafts, or the MTP head's) keeps a copy of the DeltaNet state and ring and
+the PLE ring after each of its first k rows on the GPU, the copy written by the dispatch that computes
+the row (those rows run a dispatch each, as the Vulkan chain's `q38c_deltanet` does), the n-gram
+history on the host as `q38_ple` keeps it; a rejected draft swaps the copy in (`q38m_rollback`,
+`snap_valid`), the host swapping its own pointers as before (its copies are not written: the GPU's
+state is the truth until synced). A verify's rows get a decode step's bits: matrices of 8 rows or
+fewer run the one-row kernels' arithmetic (as in the qwen36 graph), the attention sums its values
+in 16-row chunks as a decode step does, DeltaNet keeps the one-row kernel. On the fixture, prompt
+lookup's forced drafts (all right, every other first wrong, a moving wrong row, the third wrong)
+give the tokens and the logits of plain decoding bit for bit, in exact and fast mode.
+
+Measured on the UD-Q4_K_XL, cache 165 a layer, a 32 GB M1 Max (default settings unless said;
+`docs/qwen38.md`'s first 12 KB and a request for a summary is the 3,852-token prompt):
+
+| | |
+|---|---|
+| 3,852-token prompt, time to the first token | CPU 172 to 181 s; GPU 22.3 s at 1,024 rows a segment (of which 13.8 s waiting on the GPU, 8.2 s the CPU's routing and expert loads), 27.4 s at 512, 19.3 s at 2,048 (0.5 GB more held, swap grew 264 MB); 34.7 s at 512 before DeltaNet's prompt kernel kept the state in registers |
+| decode after it, 128 tokens | 17.5 tok/s with prompt lookup on (18 verifies on the GPU, 15 of 32 drafts kept), 18.5 with it off; phase 3 7.0 and 12.1 (every verify then the CPU's) |
+| the first decode step after the prompt | after the GPU's prompt 181 ms (512 rows a segment) and 562 ms (1,024); after a CPU prompt (`Q38_METAL_PROMPT=0`) 684 ms, of which 594 ms the kernel's scheduling of the step's 81 batches and 67 ms their GPU time (`QWEN36_WAIT_STATS=1`): the expert heaps the CPU's prompt grew (12.8 GiB) made resident at the first batch; phase 3 measured 4.7 to 5.2 s on a machine deeper in swap |
+| exact (`QWEN36_METAL_EXACT=1`, the CPU's exact settings), the France question, 32 tokens | the same text; within 3.41e-6 of the largest logit, argmax equal on 32 of 32 (the prompt and a verify on the GPU) |
+| exact, 287-token prompt, 4 tokens | within 3.45e-6, argmax equal |
+| exact, 1,146-token prompt, 4 tokens | within 1.8e-2 of the largest logit on the first row (2.7e-2 the worst), argmax equal on 4 of 4 |
+| two exact GPU runs of a 2,033-token prompt that differ only in the attention's chunks (64 rows and 32 rows at a time, against 16 and 8) | 1.1e-2 apart on the first row, argmax equal on 4 of 4; a run repeated: the same bits |
+| `Q38_METAL_QSA_CHECK=1`, 2,274-token prompt, exact | 2,300 selections (2,230 of them the prompt's rows), none differing from the CPU's code; 1,244,880 block scores and keys, none differing in a bit |
+| short prompt, 128 tokens, CPU / GPU alternated | CPU 8.38 and 8.30 tok/s; GPU 14.57 and 14.28 (phase 3: 13.3); the default text the CPU's for 229 bytes, then "renowned for its large collection" against "known for its extensive collection" |
+| peak footprint, the long prompt | 20.9 GB (20.6 at 512 rows a segment) |
+
+The exact gap past a few hundred rows: on the fixture the GPU's prompt is within 1e-6 of the CPU at
+every length tested, and on the real model within 3.5e-6 at 287 rows, but at 1,146 rows 1.8e-2. Two
+GPU runs whose arithmetic differs only in how the attention groups its sums of values (the CPU's
+order is a third: its selection's) are as far apart as either is from the CPU, and a segment size of
+512 or 2,048 gives the same bits: rounding differences in the sums' order, amplified over a long
+prompt's rows and 40 layers, not a kernel that differs from the CPU's operations (each one's own
+check holds: QSA's selections, the decode steps after a CPU prompt within 3.2e-5 in phase 3). Not
+proven: a CPU run with its own sums reordered would settle it.
+
+The kernels of a GPU prompt (`QWEN36_KERNEL_PROFILE=1`, a dispatch an encoder, 512 rows a segment):
+the GGUF dense products 4.2 s, DeltaNet's recurrence 2.3 s (9.8 ms for 512 rows: 19 us a row, the
+rows in order), the routed experts 4.1 s, the attention 2.0 s, the routers' float products 1.2 s,
+the rest under 0.2 s each; the CPU's routing and loads (misses of a segment's experts, 165 of 256
+cached a layer) 8 to 9 s.
+
+What remains: the CPU's loads and the GPU's work one after the other at every layer (8.2 of the 22 s
+prompt; 11 of a 55 ms decode step): a layer's loads beside the next segment's or step's GPU work
+(the step ahead); fewer misses by running a layer over the whole prompt (the Vulkan chain's layer by
+layer); DeltaNet's prompt rows in chunks (qwen36's `q36_dn_chunk_*`); the MTP head (its head on the
+CPU, off by default).
+
+### Phase 4's exact gap on long prompts, measured (2026-12-08)
+
+The 1,146-token prompt in exact mode (`GQ_EXACT=1 Q38_KV=f32 Q38_NATIVE_BF16=0 Q38_TRUNK_CPU_INT8=0
+Q38_MTP=0`, the GPU with `QWEN36_METAL_EXACT=1`), 4 new tokens, max |diff| / max |logit|:
+
+| | against the CPU |
+|---|---|
+| the CPU reading the prompt a row at a time (`Q38_PREFILL_BATCH=0`) | 0 (bit for bit) |
+| the GPU, segments of 8 rows (a decode step's arithmetic for every row) | 1.18e-3 |
+| the GPU, segments of 1,024 rows (the default) | 1.82e-2 (2.71e-2 worst); against the 8-row run 1.79e-2 |
+
+The same text and the same argmax in all four. The CPU's rows do not depend on how the prompt is cut;
+the GPU's do, through attention: a prompt row's attention sums its positions in chunks, a decode
+row's in one pass, and the CPU's in the order its selection ranks them. The difference starts in the
+last bits and grows with the rows computed that way (3.2e-5 after 63 GPU rows, 1.2e-3 after 1,146).
+Not a wrong result, but exact mode is not the CPU's arithmetic past a few hundred GPU rows; an
+exact-mode attention summing in the CPU's order would close it (a follow-up, for the tests' sake).
+
 ## Recommendation as first written
 
 

@@ -3755,8 +3755,8 @@ inline q38_df q38_tg_sumsq_tg(threadgroup const float *v, uint n, uint tid, uint
 }
 
 // q38_rms0 (mode 0: x * r * (1 + w)) or a plain weight (mode 1: x * r * w), row r of
-// `rows`: x at r * in, y at r * out, w at r * k0 (k0 = 0: one weight for every row).
-// n elements a row. A threadgroup of 256 per row; y may be x.
+// `rows`: x at r * in, y at r * out, w at (r % k1) * k0 (k1 = 0: r * k0; k0 = 0: one weight for
+// every row). n elements a row. A threadgroup of 256 per row; y may be x.
 kernel void q38_rmsnorm(device const float *x [[buffer(0)]],
                         device const float *w [[buffer(1)]],
                         device float *y [[buffer(2)]],
@@ -3766,7 +3766,7 @@ kernel void q38_rmsnorm(device const float *x [[buffer(0)]],
     threadgroup q38_df part[256];
     device const float *xr = x + ulong(row) * p.in;
     device float *yr = y + ulong(row) * p.out;
-    device const float *wr = w + ulong(row) * p.k0;
+    device const float *wr = w + ulong(p.k1 ? row % p.k1 : row) * p.k0;
     q38_df ss = q38_tg_sumsq(xr, p.n, tid, 256, part);
     float r = 1.f / sqrt(q38_df_div(ss, float(p.n)) + p.eps);
     for (uint j = tid; j < p.n; j += 256) {
@@ -3790,16 +3790,19 @@ kernel void q38_ew(device const float *x [[buffer(0)]],
 }
 
 // q38_gr_read's mix: mixed[d] = (sum_b sigmoid(mix[b H + d]) * norm[b H + d]) / C, the sum
-// contracted as the CPU's `v += sigmoid(..) * norm[..]`. n = H, k0 = C.
+// contracted as the CPU's `v += sigmoid(..) * norm[..]`. n = H, k0 = C; `rows` rows (mix and norm C H
+// apart, mixed H).
 kernel void q38_hc_mix(device const float *mix [[buffer(0)]],
                        device const float *norm [[buffer(1)]],
                        device float *mixed [[buffer(2)]],
                        constant q38_args &p [[buffer(3)]],
-                       uint d [[thread_position_in_grid]]) {
-    if (d >= p.n) return;
+                       uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * p.rows) return;
+    const uint r = i / p.n, d = i % p.n;
+    device const float *mr = mix + ulong(r) * p.k0 * p.n, *nr = norm + ulong(r) * p.k0 * p.n;
     float v = 0.f;
-    for (uint b = 0; b < p.k0; b++) v = fma(q38_sigmoid(mix[b * p.n + d]), norm[b * p.n + d], v);
-    mixed[d] = v / float(p.k0);
+    for (uint b = 0; b < p.k0; b++) v = fma(q38_sigmoid(mr[b * p.n + d]), nr[b * p.n + d], v);
+    mixed[i] = v / float(p.k0);
 }
 
 // q38_gr_apply: hyper[b H + d] += inject[b] * block[d] (contracted). mode 1 first makes the
@@ -3807,6 +3810,7 @@ kernel void q38_hc_mix(device const float *mix [[buffer(0)]],
 // `block` and the shared gate's dot in g[0]. n = H, k0 = C.
 // mode bit 1: block is the routed experts' outputs (k1 rows of n, y) and their gates (w), summed in rank
 // order as the CPU's MoE sums them (ys = 0, then ys += w_k y_k contracted)
+// `rows` rows: hyper C H apart, inject C, block H (mode 2: k1 H, w k1), shared H, g 1.
 kernel void q38_hc_apply(device float *hyper [[buffer(0)]],
                          device const float *inject [[buffer(1)]],
                          device const float *block [[buffer(2)]],
@@ -3815,35 +3819,39 @@ kernel void q38_hc_apply(device float *hyper [[buffer(0)]],
                          constant q38_args &p [[buffer(5)]],
                          device const float *w [[buffer(6)]],
                          uint i [[thread_position_in_grid]]) {
-    if (i >= p.n * p.k0) return;
-    uint b = i / p.n, d = i % p.n;
+    const uint W = p.n * p.k0;
+    if (i >= W * p.rows) return;
+    const uint r = i / W, j = i % W, b = j / p.n, d = j % p.n;
     float blk;
     if (p.mode & 2u) {
+        device const float *yr = block + ulong(r) * p.k1 * p.n;
+        device const float *wr = w + ulong(r) * p.k1;
         blk = 0.f;
-        for (uint k = 0; k < p.k1; k++) blk = fma(w[k], block[ulong(k) * p.n + d], blk);
+        for (uint k = 0; k < p.k1; k++) blk = fma(wr[k], yr[ulong(k) * p.n + d], blk);
     } else {
-        blk = block[d];
+        blk = block[ulong(r) * p.n + d];
     }
-    if (p.mode & 1u) blk = fma(q38_sigmoid(g[0]), shared[d], blk);
-    hyper[i] = fma(inject[b], blk, hyper[i]);
+    if (p.mode & 1u) blk = fma(q38_sigmoid(g[r]), shared[ulong(r) * p.n + d], blk);
+    hyper[i] = fma(inject[ulong(r) * p.k0 + b], blk, hyper[i]);
 }
 
 // y[o] = sum_i w[o][i] x[i] for a float matrix, as q38_matmul's loop: each product rounded,
 // added in input order (the CPU vectorizes the products and keeps the additions in order).
-// A thread per output. in, out.
+// A thread per (row, output). in, out, rows.
 kernel void q38_dot_f32_seq(device const float *w [[buffer(0)]],
                             device const float *x [[buffer(1)]],
                             device float *y [[buffer(2)]],
                             constant q38_args &p [[buffer(3)]],
-                            uint o [[thread_position_in_grid]]) {
+                            uint t [[thread_position_in_grid]]) {
 #pragma clang fp contract(off)
-    if (o >= p.out) return;
-    device const float *wr = w + ulong(o) * p.in;
+    if (t >= p.out * p.rows) return;
+    const uint o = t % p.out;
+    device const float *wr = w + ulong(o) * p.in, *xr = x + ulong(t / p.out) * p.in;
     float a = 0.f;
     uint i = 0;
-    for (; i + 4 <= p.in; i += 4) a = q36_ordered4(a, q36_load4(x + i), q36_load4(wr + i));
-    for (; i < p.in; i++) a = fma(x[i], wr[i], a);   // the CPU's scalar tail is contracted
-    y[o] = a;
+    for (; i + 4 <= p.in; i += 4) a = q36_ordered4(a, q36_load4(xr + i), q36_load4(wr + i));
+    for (; i < p.in; i++) a = fma(xr[i], wr[i], a);   // the CPU's scalar tail is contracted
+    y[t] = a;
 }
 
 // q38_rope's rotation of x[0..2 half) in place, cos and sin per frequency in rot; the
@@ -3875,7 +3883,12 @@ kernel void q38_attn_prep(device const float *q [[buffer(0)]],
                           uint tid [[thread_index_in_threadgroup]]) {
     threadgroup q38_df part[256];
     threadgroup float t[512];
-    const uint D = p.dim, isq = g < p.heads, h = isq ? g : g - p.heads;
+    // `rows` rows at positions pos, pos + 1, ...: q 2 heads dim apart, k and v kv dim, rot 2 rhalf, qo
+    // heads dim
+    const uint per = p.heads + p.kv, row = g / per, gg = g % per;
+    const uint D = p.dim, isq = gg < p.heads, h = isq ? gg : gg - p.heads;
+    q += ulong(row) * p.heads * 2 * D; k += ulong(row) * p.kv * D; v += ulong(row) * p.kv * D;
+    rot += ulong(row) * 2 * p.rhalf; qo += ulong(row) * p.heads * D;
     device const float *src = isq ? q + ulong(h) * 2 * D : k + ulong(h) * D;
     device const float *w = isq ? qn : kn;
     q38_df ss = q38_tg_sumsq(src, D, tid, 256, part);
@@ -3888,7 +3901,8 @@ kernel void q38_attn_prep(device const float *q [[buffer(0)]],
         for (uint j = tid; j < D; j += 256) qo[ulong(h) * D + j] = t[j];
         return;
     }
-    device float *kr = kc + (ulong(h) * p.cap + p.pos) * D, *vr = vc + (ulong(h) * p.cap + p.pos) * D;
+    const ulong pos = p.pos + row;
+    device float *kr = kc + (ulong(h) * p.cap + pos) * D, *vr = vc + (ulong(h) * p.cap + pos) * D;
     device const float *vs = v + ulong(h) * D;
     for (uint j = tid; j < D; j += 256) {
         float kk = t[j], vv = vs[j];
@@ -3901,20 +3915,24 @@ kernel void q38_attn_prep(device const float *q [[buffer(0)]],
     }
 }
 
-// One decode row's gated attention (q38_attention's phase C) over n cache rows: rows 0 .. n-1
-// (flags & 2 clear: every block kept, the positions in order) or the rows sel[0 .. n) lists (flags
-// & 2: QSA's selection, q38_qsa_select's list), in four dispatches (q38k_attn_decode):
-//   q38_attn_scores  a thread per (row, query head): q38_dot8 (8 lanes of fma, then its tree) over
-//                    sqrt(dim) into sc[h k0 + t] (k0: the rows' stride);
+// The gated attention (q38_attention's phase C) of `rows` rows at positions pos, pos + 1, ...: a
+// row at position t sees every block while t + 1 < (take + 1) ratio (take = the budget's blocks,
+// out; ratio, in) and attends to cache rows 0 .. t in order; past that to the take ratio + t + 1 -
+// blocks ratio rows its QSA selection lists (q38_qsa_select's list, sel: a row's list mode ints
+// apart). In four dispatches (q38k_attn), the grid's y the row:
+//   q38_attn_scores  a thread per (cache row, query head): q38_dot8 (8 lanes of fma, then its tree)
+//                    over sqrt(dim) into sc[h k0 + t] (k0: the rows' stride; a row's heads k0 apart);
 //   q38_attn_softmax a threadgroup per head: exp(s - max) / the sum, in place (the CPU's
 //                    `a = score / den`);
 //   q38_attn_values  a threadgroup per (kv head, chunk of k1 <= 64 rows): every query head of the KV
 //                    head's group summed over the chunk's rows in order (fma, as the CPU's
-//                    contracted `oh[d] += a * vh[d]`), into part[(chunk heads + h) dim + d];
-//   q38_attn_combine a thread per (head, dim): the k2 chunks' sums in order, times sigmoid of the
+//                    contracted `oh[d] += a * vh[d]`), into part[(chunk heads + h) dim + d] (a row's
+//                    k2 chunks);
+//   q38_attn_combine a thread per (head, dim): the row's chunks' sums in order, times sigmoid of the
 //                    head's gate half.
 // The CPU sums the softmax's denominator and the values in its selection's order (the blocks by
-// score), which no list here keeps: the order here is the positions', the same in both modes.
+// score), which no list here keeps: the order here is the positions', the same in both modes. A
+// row's bits do not depend on the other rows (a decode step is the one-row case).
 // heads, kv, dim, n <= 4096, cap; heads / kv <= 16.
 inline float q38_dot8_dev(device const float *a, device const float *b, uint n) {
     float4 la = 0.f, lb = 0.f;
@@ -3936,27 +3954,37 @@ inline float q38_dot8_dev(device const float *a, device const float *b, uint n) 
     for (; i < n; i++) r = fma(a[i], b[i], r);
     return r;
 }
+// The rows row `row` attends to: how many (the return) and whether sel lists them.
+inline uint q38_attn_rows(constant q38_args &p, uint row, thread bool &listed) {
+    const uint visible = p.pos + row + 1u, R = p.in, blocks = visible / R;
+    listed = blocks > p.out;
+    return listed ? p.out * R + visible - blocks * R : visible;
+}
 kernel void q38_attn_scores(device const float *qo [[buffer(0)]],
                             device const float *kc [[buffer(1)]],
                             device const int *sel [[buffer(2)]],
                             device float *sc [[buffer(3)]],
                             constant q38_args &p [[buffer(4)]],
-                            uint i [[thread_position_in_grid]]) {
+                            uint2 gp [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
 #pragma clang fp contract(off)
-    const uint QH = p.heads, D = p.dim;
-    if (i >= p.n * QH) return;
+    const uint QH = p.heads, D = p.dim, row = gp.y, i = gp.x * 256 + tid;
+    bool listed;
+    const uint n = q38_attn_rows(p, row, listed);
+    if (i >= n * QH) return;
     const uint h = i % QH, t = i / QH, kvh = h / (QH / p.kv);
-    const uint row = (p.flags & 2u) ? uint(sel[t]) : t;
-    float a = q38_dot8_dev(qo + ulong(h) * D, kc + (ulong(kvh) * p.cap + row) * D, D);
-    sc[ulong(h) * p.k0 + t] = a / sqrt(float(D));
+    const uint at = listed ? uint(sel[ulong(row) * p.mode + t]) : t;
+    float a = q38_dot8_dev(qo + (ulong(row) * QH + h) * D, kc + (ulong(kvh) * p.cap + at) * D, D);
+    sc[(ulong(row) * QH + h) * p.k0 + t] = a / sqrt(float(D));
 }
 kernel void q38_attn_softmax(device float *sc [[buffer(0)]],
                              constant q38_args &p [[buffer(1)]],
-                             uint h [[threadgroup_position_in_grid]],
+                             uint2 gp [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float red[256];
-    device float *s = sc + ulong(h) * p.k0;
-    const uint n = p.n;
+    bool listed;
+    const uint n = q38_attn_rows(p, gp.y, listed);
+    device float *s = sc + (ulong(gp.y) * p.heads + gp.x) * p.k0;
     float mx = -INFINITY;
     for (uint t = tid; t < n; t += 256) mx = max(mx, s[t]);
     red[tid] = mx;
@@ -3987,38 +4015,47 @@ kernel void q38_attn_values(device const float *sc [[buffer(0)]],
                             device const int *sel [[buffer(2)]],
                             device float *part [[buffer(3)]],
                             constant q38_args &p [[buffer(4)]],
-                            uint grp [[threadgroup_position_in_grid]],
+                            uint2 gp [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float ws[16 * 64];   // the group's weights of the chunk's rows: [g][t - t0]
     threadgroup uint rows[64];
-    const uint QH = p.heads, KV = p.kv, D = p.dim, G = QH / KV, CH = p.k1;
-    const uint kvh = grp % KV, c = grp / KV;
-    const uint t0 = c * CH, nt = min(p.n, t0 + CH) - t0;
-    const bool listed = (p.flags & 2u) != 0;
-    device const float *s = sc + ulong(kvh) * G * p.k0 + t0;
+    const uint QH = p.heads, KV = p.kv, D = p.dim, G = QH / KV, CH = p.k1, row = gp.y;
+    const uint kvh = gp.x % KV, c = gp.x / KV;
+    bool listed;
+    const uint n = q38_attn_rows(p, row, listed);
+    const uint t0 = c * CH;
+    if (t0 >= n) return;   // the whole threadgroup: this row has fewer chunks
+    const uint nt = min(n, t0 + CH) - t0;
+    device const float *s = sc + (ulong(row) * QH + kvh * G) * p.k0 + t0;
+    device const int *ls = sel + ulong(row) * p.mode;
     for (uint j = tid; j < G * nt; j += 256) ws[j] = s[ulong(j / nt) * p.k0 + j % nt];
-    for (uint j = tid; j < nt; j += 256) rows[j] = listed ? uint(sel[t0 + j]) : t0 + j;
+    for (uint j = tid; j < nt; j += 256) rows[j] = listed ? uint(ls[t0 + j]) : t0 + j;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device const float *V = vc + ulong(kvh) * p.cap * D;
+    device float *pr = part + ulong(row) * p.k2 * QH * D;
     for (uint j = tid; j < G * D; j += 256) {   // (head g, dim d): one sum a thread, the rows in order
         const uint g = j / D, d = j % D;
         threadgroup const float *w = ws + g * nt;
         float acc = 0.f;
         for (uint t = 0; t < nt; t++) acc = fma(w[t], V[ulong(rows[t]) * D + d], acc);
-        part[(ulong(c) * QH + kvh * G + g) * D + d] = acc;
+        pr[(ulong(c) * QH + kvh * G + g) * D + d] = acc;
     }
 }
 kernel void q38_attn_combine(device const float *part [[buffer(0)]],
                              device const float *q [[buffer(1)]],
                              device float *out [[buffer(2)]],
                              constant q38_args &p [[buffer(3)]],
-                             uint i [[thread_position_in_grid]]) {
-    const uint QH = p.heads, D = p.dim;
+                             uint2 gp [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    const uint QH = p.heads, D = p.dim, row = gp.y, i = gp.x * 256 + tid;
     if (i >= QH * D) return;
+    bool listed;
+    const uint n = q38_attn_rows(p, row, listed), chunks = (n + p.k1 - 1) / p.k1;
     const uint h = i / D, d = i % D;
+    device const float *pr = part + ulong(row) * p.k2 * QH * D;
     float acc = 0.f;
-    for (uint c = 0; c < p.k2; c++) acc = acc + part[ulong(c) * QH * D + i];
-    out[i] = acc * q38_sigmoid(q[ulong(h) * 2 * D + D + d]);
+    for (uint c = 0; c < chunks; c++) acc = acc + pr[ulong(c) * QH * D + i];
+    out[ulong(row) * QH * D + i] = acc * q38_sigmoid(q[(ulong(row) * QH + h) * 2 * D + D + d]);
 }
 
 // ---- QSA's indexer and its selection (q38_attention's phases A and B, one decode row) -------
@@ -4036,10 +4073,13 @@ kernel void q38_idx_prep(device const float *ip [[buffer(0)]],
                          uint tid [[thread_index_in_threadgroup]]) {
     threadgroup q38_df part[256];
     threadgroup float t[512];
-    const uint D = p.dim, g = g0 + p.k1;
+    // `rows` rows at positions pos, pos + 1, ...: k0 + 1 - k1 groups a row; ip (k0 + 1) dim apart, iq
+    // k0 dim, rot 2 rhalf
+    const uint D = p.dim, per = p.k0 + 1 - p.k1, row = g0 / per, g = g0 % per + p.k1;
+    ip += ulong(row) * (p.k0 + 1) * D; iq += ulong(row) * p.k0 * D; rot += ulong(row) * 2 * p.rhalf;
     device const float *src = ip + ulong(g) * D;
     if (g == p.k0) {
-        for (uint j = tid; j < D; j += 256) ik[ulong(p.pos) * D + j] = src[j];
+        for (uint j = tid; j < D; j += 256) ik[(ulong(p.pos) + row) * D + j] = src[j];
         return;
     }
     q38_df ss = q38_tg_sumsq(src, D, tid, 256, part);
@@ -4081,21 +4121,25 @@ kernel void q38_qsa_pool(device const float *ik [[buffer(0)]],
     for (uint j = tid; j < D; j += 256) pk[ulong(b) * D + j] = t[j];
 }
 
-// The blocks' scores, a thread per block b < n: sum over the k0 index heads of max(0,
-// q38_dot8(iq_h, pk_b)), over c0 (sqrtf(dim), the host's), into sc[b]; the CPU's operations in
-// its order, so its bits. k0 dim <= 4096; 256 threads a group.
+// The blocks' scores of `rows` rows at positions pos, pos + 1, ... (grid y the row; a row with no
+// more than k1 (take) complete blocks, (pos + row + 1) / in, needs none and gets none), a thread per
+// block b of the row's: sum over the k0 index heads of max(0, q38_dot8(iq_h, pk_b)), over c0
+// (sqrtf(dim), the host's), into sc[b] (a row's iq k0 dim apart, its scores out); the CPU's
+// operations in its order, so its bits. k0 dim <= 4096; 256 threads a group.
 kernel void q38_qsa_score(device const float *iq [[buffer(0)]],
                           device const float *pk [[buffer(1)]],
                           device float *sc [[buffer(2)]],
                           constant q38_args &p [[buffer(3)]],
-                          uint b [[thread_position_in_grid]],
+                          uint2 gp [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
 #pragma clang fp contract(off)
     threadgroup float qs[4096];
-    const uint D = p.dim, IQ = p.k0;
-    for (uint j = tid; j < IQ * D; j += 256) qs[j] = iq[j];
+    const uint D = p.dim, IQ = p.k0, row = gp.y, n = (p.pos + row + 1) / p.in, b = gp.x * 256 + tid;
+    if (n <= p.k1 || gp.x * 256 >= n) return;   // the whole threadgroup
+    device const float *iqr = iq + ulong(row) * IQ * D;
+    for (uint j = tid; j < IQ * D; j += 256) qs[j] = iqr[j];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (b >= p.n) return;
+    if (b >= n) return;
     device const float *kr = pk + ulong(b) * D;
     float score = 0.f;
     for (uint h = 0; h < IQ; h++) {
@@ -4108,7 +4152,7 @@ kernel void q38_qsa_score(device const float *iq [[buffer(0)]],
         for (; i < D; i++) a = fma(qh[i], kr[i], a);
         if (a > 0.f) score += a;
     }
-    sc[b] = score / p.c0;
+    sc[ulong(row) * p.out + b] = score / p.c0;
 }
 
 // The inclusive prefix sum of v over the 256 threads, in thread order (Hillis-Steele); every
@@ -4127,22 +4171,27 @@ inline uint q38_scan256(uint v, uint tid, threadgroup uint *s) {
     return r;
 }
 
-// The blocks QSA keeps, one threadgroup of 256: of the n complete blocks' scores sc, the k0
-// (take) that rank first in q38_block_desc's order (the higher score first, equal scores the
-// lower block first), as positions in sel: theirs in block order (k1 = R rows a block), then the
-// incomplete tail's, n R .. pos. A radix select a byte at a time from the top finds the score
-// of the last block taken and how many of the blocks with that score are taken (scores are
-// never negative: their bits order like the numbers); prefix sums over the threads then give
-// each block taken its place (chain_qsa.comp's mode 2). take < n.
+// The blocks QSA keeps, one threadgroup of 256 a row (rows at positions pos, pos + 1, ...; a row with
+// n = (pos + row + 1) / k1 complete blocks, no more than k0 of them, keeps them all and gets no list):
+// of the n blocks' scores sc (a row's out apart), the k0 (take) that rank first in q38_block_desc's
+// order (the higher score first, equal scores the lower block first), as positions in sel (a row's
+// mode apart): theirs in block order (k1 = R rows a block), then the incomplete tail's, n R .. its
+// position. A radix select a byte at a time from the top finds the score of the last block taken and
+// how many of the blocks with that score are taken (scores are never negative: their bits order like
+// the numbers); prefix sums over the threads then give each block taken its place (chain_qsa.comp's
+// mode 2).
 kernel void q38_qsa_select(device const float *sc [[buffer(0)]],
                            device int *sel [[buffer(1)]],
                            constant q38_args &p [[buffer(2)]],
+                           uint row [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
     threadgroup atomic_uint hist[256];
     threadgroup uint sums[256];
     threadgroup uint picked[2];
-    const uint n = p.n, take = p.k0, R = p.k1;
-    device const uint *bits = (device const uint *)sc;
+    const uint take = p.k0, R = p.k1, pos = p.pos + row, n = (pos + 1) / R;
+    if (n <= take) return;   // the whole threadgroup
+    device const uint *bits = (device const uint *)(sc + ulong(row) * p.out);
+    sel += ulong(row) * p.mode;
     uint cutoff = 0u, mask = 0u, to_take = take;
     for (uint pass = 0; pass < 4; pass++) {
         const uint shift = (3u - pass) * 8u;
@@ -4182,40 +4231,46 @@ kernel void q38_qsa_select(device const float *sc [[buffer(0)]],
             slot++;
         }
     }
-    const uint visible = p.pos + 1u, tail = visible - n * R;
+    const uint visible = pos + 1u, tail = visible - n * R;
     for (uint t = tid; t < tail; t += 256) sel[take * R + t] = int(n * R + t);
 }
 
-// q38_deltanet's causal convolution, a thread per channel: the newest input times the last
-// tap, the history's taps added (contracted), SiLU; the history moves on by one. n = conv
-// channels, k0 = kernel size.
+// q38_deltanet's causal convolution, a thread per channel, `rows` rows in order (x and y n apart):
+// the newest input times the last tap, the history's taps added (contracted), SiLU; the history
+// moves on by one a row. flags & 1: the history after the last row copied to snap too (a verify's
+// copy). n = conv channels, k0 = kernel size.
 kernel void q38_dn_conv(device const float *x [[buffer(0)]],
                         device const float *w [[buffer(1)]],
                         device float *ring [[buffer(2)]],
                         device float *y [[buffer(3)]],
                         constant q38_args &p [[buffer(4)]],
+                        device float *snap [[buffer(5)]],
                         uint d [[thread_position_in_grid]]) {
     if (d >= p.n) return;
     const uint CK = p.k0;
     device const float *wd = w + ulong(d) * CK;
     device float *h = ring + ulong(d) * (CK - 1);
-    float xv = x[d], v = wd[CK - 1] * xv;
-    for (uint t = 0; t + 1 < CK; t++) v = fma(wd[t], h[t], v);
-    y[d] = q38_silu(v);
-    for (uint t = 0; t + 2 < CK; t++) h[t] = h[t + 1];
-    h[CK - 2] = xv;
+    for (uint r = 0; r < p.rows; r++) {
+        float xv = x[ulong(r) * p.n + d], v = wd[CK - 1] * xv;
+        for (uint t = 0; t + 1 < CK; t++) v = fma(wd[t], h[t], v);
+        y[ulong(r) * p.n + d] = q38_silu(v);
+        for (uint t = 0; t + 2 < CK; t++) h[t] = h[t + 1];
+        h[CK - 2] = xv;
+    }
+    if (p.flags & 1u)
+        for (uint t = 0; t + 1 < CK; t++) snap[ulong(d) * (CK - 1) + t] = h[t];
 }
 
-// q38_deltanet's recurrence for one decode row, a threadgroup of dim threads per value head h
-// (thread = a value column): q and k of key head h % kv (flags & 1, tiled) or h / (heads / kv),
-// l2-normalized (sums of squares from 1e-6, in double on the CPU: c1 + c2 the double 1e-6),
-// alpha = exp(A softplus(a + dt)) (A = alog with flags & 2, else -exp(alog)), beta =
-// sigmoid(b), the two passes over the state with the CPU's fmas, then the gated norm
-// (q38_rmsg: plain weight, sigmoid gate). x: the convolution's output [q | k | v], ab: b
-// then a (heads each). heads = value heads, kv = key heads, k0 = key dim, dim = value dim
-// (both <= 512, the threadgroup a power of two).
+// q38_deltanet's recurrence, `rows` rows in order (x CD = 2 kv k0 + heads dim apart, b and a heads, z
+// and out heads dim), a threadgroup of dim threads per value head h (thread = a value column): q and
+// k of key head h % kv (flags & 1, tiled) or h / (heads / kv), l2-normalized (sums of squares from
+// 1e-6, in double on the CPU: c1 + c2 the double 1e-6), alpha = exp(A softplus(a + dt)) (A = alog with
+// flags & 2, else -exp(alog)), beta = sigmoid(b), the two passes over the state with the CPU's fmas,
+// then the gated norm (q38_rmsg: plain weight, sigmoid gate). flags & 4: the state after the last
+// row copied to snap too (a verify's copy). heads = value heads, kv = key heads, k0 = key dim, dim =
+// value dim (both <= 512, the threadgroup a power of two).
 kernel void q38_dn_rec(device const float *x [[buffer(0)]],
-                       device const float *ab [[buffer(1)]],
+                       device const float *bb [[buffer(1)]],
                        device const float *z [[buffer(2)]],
                        device const float *alog [[buffer(3)]],
                        device const float *dt [[buffer(4)]],
@@ -4223,53 +4278,148 @@ kernel void q38_dn_rec(device const float *x [[buffer(0)]],
                        device float *state [[buffer(6)]],
                        device float *out [[buffer(7)]],
                        constant q38_args &p [[buffer(8)]],
+                       device const float *aa [[buffer(9)]],
+                       device float *snap [[buffer(10)]],
                        uint h [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]],
                        uint nt [[threads_per_threadgroup]]) {
     threadgroup q38_df part[512];
     threadgroup float qs[512], ks[512], cur_t[512];
-    const uint VH = p.heads, KH = p.kv, KD = p.k0, VD = p.dim, K = KH * KD;
+    const uint VH = p.heads, KH = p.kv, KD = p.k0, VD = p.dim, K = KH * KD, CD = 2 * K + VH * VD;
     const uint kh = (p.flags & 1) ? h % KH : h / (VH / KH);
-    device const float *qi = x + ulong(kh) * KD, *ki = x + K + ulong(kh) * KD, *vi = x + 2 * K + ulong(h) * VD;
-    for (uint d = tid; d < KD; d += nt) { qs[d] = qi[d]; ks[d] = ki[d]; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    q38_df qsum = q38_df_add(q38_df{p.c1, p.c2}, q38_tg_sumsq_tg(qs, KD, tid, nt, part));
-    q38_df ksum = q38_df_add(q38_df{p.c1, p.c2}, q38_tg_sumsq_tg(ks, KD, tid, nt, part));
-    float qf = qsum.hi + qsum.lo, kf = ksum.hi + ksum.lo;   // (float)qsum
-    float qscale = 1.f / sqrt(qf) / sqrt(float(KD)), kscale = 1.f / sqrt(kf);
-    for (uint d = tid; d < KD; d += nt) { qs[d] = qs[d] * qscale; ks[d] = ks[d] * kscale; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float A = (p.flags & 2) ? alog[h] : -exp(alog[h]);
-    float sp = ab[VH + h] + dt[h];
-    sp = sp > 20.f ? sp : q36_softplus(sp);
-    float alpha = exp(A * sp), beta = q38_sigmoid(ab[h]);
+    const float A = (p.flags & 2) ? alog[h] : -exp(alog[h]);
     device float *S = state + ulong(h) * KD * VD;
-    for (uint v = tid; v < VD; v += nt) {
-        float prev = 0.f;
-        for (uint d = 0; d < KD; d++) {
-            float r = S[ulong(d) * VD + v] * alpha;
-            S[ulong(d) * VD + v] = r;
-            prev = fma(ks[d], r, prev);
+    for (uint row = 0; row < p.rows; row++) {
+        device const float *xr = x + ulong(row) * CD;
+        device const float *qi = xr + ulong(kh) * KD, *ki = xr + K + ulong(kh) * KD, *vi = xr + 2 * K + ulong(h) * VD;
+        for (uint d = tid; d < KD; d += nt) { qs[d] = qi[d]; ks[d] = ki[d]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        q38_df qsum = q38_df_add(q38_df{p.c1, p.c2}, q38_tg_sumsq_tg(qs, KD, tid, nt, part));
+        q38_df ksum = q38_df_add(q38_df{p.c1, p.c2}, q38_tg_sumsq_tg(ks, KD, tid, nt, part));
+        float qf = qsum.hi + qsum.lo, kf = ksum.hi + ksum.lo;   // (float)qsum
+        float qscale = 1.f / sqrt(qf) / sqrt(float(KD)), kscale = 1.f / sqrt(kf);
+        for (uint d = tid; d < KD; d += nt) { qs[d] = qs[d] * qscale; ks[d] = ks[d] * kscale; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sp = aa[ulong(row) * VH + h] + dt[h];
+        sp = sp > 20.f ? sp : q36_softplus(sp);
+        float alpha = exp(A * sp), beta = q38_sigmoid(bb[ulong(row) * VH + h]);
+        const bool last_snap = (p.flags & 4) && row + 1 == p.rows;
+        for (uint v = tid; v < VD; v += nt) {
+            float prev = 0.f;
+            for (uint d = 0; d < KD; d++) {
+                float r = S[ulong(d) * VD + v] * alpha;
+                S[ulong(d) * VD + v] = r;
+                prev = fma(ks[d], r, prev);
+            }
+            float delta = (vi[v] - prev) * beta, cur = 0.f;
+            for (uint d = 0; d < KD; d++) {
+                float r = fma(ks[d], delta, S[ulong(d) * VD + v]);
+                S[ulong(d) * VD + v] = r;
+                if (last_snap) snap[ulong(h) * KD * VD + ulong(d) * VD + v] = r;
+                cur = fma(qs[d], r, cur);
+            }
+            cur_t[v] = cur;
         }
-        float delta = (vi[v] - prev) * beta, cur = 0.f;
-        for (uint d = 0; d < KD; d++) {
-            float r = fma(ks[d], delta, S[ulong(d) * VD + v]);
-            S[ulong(d) * VD + v] = r;
-            cur = fma(qs[d], r, cur);
-        }
-        cur_t[v] = cur;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        q38_df ss = q38_tg_sumsq_tg(cur_t, VD, tid, nt, part);
+        float r = 1.f / sqrt(q38_df_div(ss, float(VD)) + p.eps);
+        device const float *zr = z + ulong(row) * VH * VD;
+        device float *outr = out + ulong(row) * VH * VD;
+        for (uint v = tid; v < VD; v += nt)
+            outr[ulong(h) * VD + v] = cur_t[v] * r * nw[v] * q38_sigmoid(zr[ulong(h) * VD + v]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);   // qs, ks and cur_t are the next row's
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    q38_df ss = q38_tg_sumsq_tg(cur_t, VD, tid, nt, part);
-    float r = 1.f / sqrt(q38_df_div(ss, float(VD)) + p.eps);
-    for (uint v = tid; v < VD; v += nt)
-        out[ulong(h) * VD + v] = cur_t[v] * r * nw[v] * q38_sigmoid(z[ulong(h) * VD + v]);
 }
 
-// q38_ple's gate for one decode row, a threadgroup of 256 per stream b: the key and the
-// stream normalized (q38_rms0 with norm_key, norm_query, into kn and qn), their dot product in
-// order over sqrt(H), g = sigmoid(sign * sqrt(max(|dot|, 1e-6))), gated = g * value, and
-// gated normalized (norm_conv) into normv. n = H.
+// q38_dn_rec's prompt rows in fast mode (q38k_dn_rec takes it for more than 8 rows, no copy): a block
+// of 64 value columns of a head's state in the registers of a threadgroup for every row, 256 threads
+// (a column v = tid % 64 of the block, key dims (tid / 64) k0 / 4 .. each), the sums over the key dims
+// in four parts added in order, the sums of squares in simd groups: another order than the CPU's, as
+// every fast kernel's. Into out goes each row's column before the gated norm (q38_dn_gnorm makes it).
+// The fields and buffers q38_dn_rec's (no snap); the grid's x is head x (dim / 64).
+kernel void q38_dn_rec_tile(device const float *x [[buffer(0)]],
+                            device const float *bb [[buffer(1)]],
+                            device const float *alog [[buffer(3)]],
+                            device const float *dt [[buffer(4)]],
+                            device float *state [[buffer(6)]],
+                            device float *out [[buffer(7)]],
+                            constant q38_args &p [[buffer(8)]],
+                            device const float *aa [[buffer(9)]],
+                            uint g [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float qs[512], ks[512], red[256], sq[16];
+    const uint VH = p.heads, KH = p.kv, KD = p.k0, VD = p.dim, K = KH * KD, CD = 2 * K + VH * VD;
+    const uint blocks = VD / 64, h = g / blocks, v = (g % blocks) * 64 + tid % 64, part = tid / 64;
+    const uint DP = KD / 4, d0 = part * DP;   // DP <= 32
+    const uint kh = (p.flags & 1) ? h % KH : h / (VH / KH);
+    const float A = (p.flags & 2) ? alog[h] : -exp(alog[h]);
+    device float *S = state + ulong(h) * KD * VD;
+    float st[32];
+    for (uint i = 0; i < DP; i++) st[i] = S[ulong(d0 + i) * VD + v];
+    for (uint row = 0; row < p.rows; row++) {
+        device const float *xr = x + ulong(row) * CD;
+        device const float *qi = xr + ulong(kh) * KD, *ki = xr + K + ulong(kh) * KD, *vi = xr + 2 * K + ulong(h) * VD;
+        float qq = 0.f, kk = 0.f;
+        for (uint d = tid; d < KD; d += 256) { float a = qi[d], b = ki[d]; qs[d] = a; ks[d] = b; qq = fma(a, a, qq); kk = fma(b, b, kk); }
+        qq = simd_sum(qq); kk = simd_sum(kk);
+        if (lane == 0) { sq[sg] = qq; sq[8 + sg] = kk; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float qsum = p.c1, ksum = p.c1;
+        for (uint j = 0; j < 8; j++) { qsum += sq[j]; ksum += sq[8 + j]; }
+        const float qscale = 1.f / sqrt(qsum) / sqrt(float(KD)), kscale = 1.f / sqrt(ksum);
+        float sp = aa[ulong(row) * VH + h] + dt[h];
+        sp = sp > 20.f ? sp : q36_softplus(sp);
+        const float alpha = exp(A * sp), beta = q38_sigmoid(bb[ulong(row) * VH + h]);
+        float pr = 0.f;
+        for (uint i = 0; i < DP; i++) { st[i] *= alpha; pr = fma(ks[d0 + i] * kscale, st[i], pr); }
+        red[tid] = pr;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c = tid % 64;
+        const float prev = ((red[c] + red[64 + c]) + red[128 + c]) + red[192 + c];
+        const float delta = (vi[v] - prev) * beta;
+        float cu = 0.f;
+        for (uint i = 0; i < DP; i++) { st[i] = fma(ks[d0 + i] * kscale, delta, st[i]); cu = fma(qs[d0 + i] * qscale, st[i], cu); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);   // every thread has read red's partial sums
+        red[tid] = cu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (part == 0)
+            out[ulong(row) * VH * VD + ulong(h) * VD + v] = ((red[c] + red[64 + c]) + red[128 + c]) + red[192 + c];
+        threadgroup_barrier(mem_flags::mem_threadgroup);   // qs, ks, red and sq are the next row's
+    }
+    for (uint i = 0; i < DP; i++) S[ulong(d0 + i) * VD + v] = st[i];
+}
+
+// q38_dn_rec_tile's rows' gated norm (q38_rmsg: plain weight, sigmoid gate), in place: a threadgroup of
+// 256 per (row, head); the sum of squares in simd groups (fast mode). heads, dim, eps; rows x heads groups.
+kernel void q38_dn_gnorm(device float *out [[buffer(0)]],
+                         device const float *z [[buffer(1)]],
+                         device const float *nw [[buffer(2)]],
+                         constant q38_args &p [[buffer(3)]],
+                         uint g [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sq[8];
+    const uint VD = p.dim;
+    device float *o = out + ulong(g) * VD;
+    device const float *zr = z + ulong(g) * VD;
+    float ss = 0.f;
+    for (uint v = tid; v < VD; v += 256) ss = fma(o[v], o[v], ss);
+    ss = simd_sum(ss);
+    if (lane == 0) sq[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float t = 0.f;
+    for (uint j = 0; j < 8; j++) t += sq[j];
+    const float r = 1.f / sqrt(t / float(VD) + p.eps);
+    for (uint v = tid; v < VD; v += 256) o[v] = o[v] * r * nw[v] * q38_sigmoid(zr[v]);
+}
+
+// q38_ple's gate, a threadgroup of 256 per (row, stream b) (rows of keys, hyper, gated, normv, kn and qn
+// C H apart, of value H): the key and the stream normalized (q38_rms0 with norm_key, norm_query, into kn
+// and qn), their dot product in order over sqrt(H), g = sigmoid(sign * sqrt(max(|dot|, 1e-6))), gated
+// = g * value, and gated normalized (norm_conv) into normv. n = H, k0 = C.
 kernel void q38_ple_gate(device const float *keys [[buffer(0)]],
                          device const float *hyper [[buffer(1)]],
                          device const float *value [[buffer(2)]],
@@ -4281,19 +4431,20 @@ kernel void q38_ple_gate(device const float *keys [[buffer(0)]],
                          device float *kn [[buffer(8)]],
                          device float *qn [[buffer(9)]],
                          constant q38_args &p [[buffer(10)]],
-                         uint b [[threadgroup_position_in_grid]],
+                         uint g [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
     threadgroup q38_df part[256];
     threadgroup float gsh[1];
-    const uint H = p.n;
-    const ulong o = ulong(b) * H;
+    const uint H = p.n, b = g % p.k0, row = g / p.k0;
+    const ulong o = ulong(g) * H, ow = ulong(b) * H;
+    device const float *vr = value + ulong(row) * H;
     q38_df s1 = q38_tg_sumsq(keys + o, H, tid, 256, part);
     float r1 = 1.f / sqrt(q38_df_div(s1, float(H)) + p.eps);
     q38_df s2 = q38_tg_sumsq(hyper + o, H, tid, 256, part);
     float r2 = 1.f / sqrt(q38_df_div(s2, float(H)) + p.eps);
     for (uint d = tid; d < H; d += 256) {
-        kn[o + d] = keys[o + d] * r1 * (1.f + nk[o + d]);
-        qn[o + d] = hyper[o + d] * r2 * (1.f + nq[o + d]);
+        kn[o + d] = keys[o + d] * r1 * (1.f + nk[ow + d]);
+        qn[o + d] = hyper[o + d] * r2 * (1.f + nq[ow + d]);
     }
     threadgroup_barrier(mem_flags::mem_device);
     if (tid == 0) {
@@ -4307,33 +4458,40 @@ kernel void q38_ple_gate(device const float *keys [[buffer(0)]],
         gsh[0] = q38_sigmoid(shaped);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float g = gsh[0];
-    for (uint d = tid; d < H; d += 256) gated[o + d] = g * value[d];
+    const float gg = gsh[0];
+    for (uint d = tid; d < H; d += 256) gated[o + d] = gg * vr[d];
     threadgroup_barrier(mem_flags::mem_device);
     q38_df s3 = q38_tg_sumsq(gated + o, H, tid, 256, part);
     float r3 = 1.f / sqrt(q38_df_div(s3, float(H)) + p.eps);
-    for (uint d = tid; d < H; d += 256) normv[o + d] = gated[o + d] * r3 * (1.f + ncv[o + d]);
+    for (uint d = tid; d < H; d += 256) normv[o + d] = gated[o + d] * r3 * (1.f + ncv[ow + d]);
 }
 
-// q38_ple's convolution, a thread per channel d of the streams: the normalized row times the
-// last tap, the ring's taps every k1 (the n-gram size) added (contracted), SiLU, added to the
-// gated row; the ring moves on by one and the streams get the result (hyper += out). n = W,
-// k0 = kernel size, k1 = n-gram size, k2 = the ring's cells a channel ((k0 - 1) k1).
+// q38_ple's convolution, a thread per channel d of the streams, `rows` rows in order (gated, normv and
+// hyper W apart): the normalized row times the last tap, the ring's taps every k1 (the n-gram size)
+// added (contracted), SiLU, added to the gated row; the ring moves on by one a row and the streams get
+// the result (hyper += out). flags & 1: the ring after the last row copied to snap too (a verify's
+// copy). n = W, k0 = kernel size, k1 = n-gram size, k2 = the ring's cells a channel ((k0 - 1) k1).
 kernel void q38_ple_conv(device const float *gated [[buffer(0)]],
                          device const float *normv [[buffer(1)]],
                          device const float *conv [[buffer(2)]],
                          device float *ring [[buffer(3)]],
                          device float *hyper [[buffer(4)]],
                          constant q38_args &p [[buffer(5)]],
+                         device float *snap [[buffer(6)]],
                          uint d [[thread_position_in_grid]]) {
     if (d >= p.n) return;
     const uint K = p.k0, NG = p.k1, SL = p.k2;
     device const float *cw = conv + ulong(d) * K;
     device float *rg = ring + ulong(d) * SL;
-    float a = cw[K - 1] * normv[d];
-    for (uint k = 0; k + 1 < K; k++) a = fma(cw[k], rg[k * NG], a);
-    float outv = gated[d] + q38_silu(a);
-    for (uint k = 0; k + 1 < SL; k++) rg[k] = rg[k + 1];
-    rg[SL - 1] = normv[d];
-    hyper[d] = hyper[d] + outv;
+    for (uint r = 0; r < p.rows; r++) {
+        const ulong o = ulong(r) * p.n + d;
+        float a = cw[K - 1] * normv[o];
+        for (uint k = 0; k + 1 < K; k++) a = fma(cw[k], rg[k * NG], a);
+        float outv = gated[o] + q38_silu(a);
+        for (uint k = 0; k + 1 < SL; k++) rg[k] = rg[k + 1];
+        rg[SL - 1] = normv[o];
+        hyper[o] = hyper[o] + outv;
+    }
+    if (p.flags & 1u)
+        for (uint k = 0; k < SL; k++) snap[ulong(d) * SL + k] = rg[k];
 }

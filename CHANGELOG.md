@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Qwen4-35B-A3B's prompts and verifies on a Mac's GPU** (`qwen38` with `METAL=1`, `c/qwen38_metal.h`).
+  Every q38 kernel takes rows, and a prompt runs on the GPU in segments of `Q38_METAL_PROMPT_ROWS`
+  (1024) rows: the CPU routes each layer's rows and loads their experts (all at once where the layer's
+  cache holds them, else in groups of half the cache), the GPU runs the rest, QSA's selection for every
+  row past the budget. A 3,852-token prompt's first token after 22.3 s against 172 to 181 s on the CPU
+  (32 GB M1 Max, cache 165 a layer); decode after it 17.5 tok/s with prompt lookup (7.0 before). Prompt
+  lookup's verifies run there too, the DeltaNet and PLE state after each draft row copied on the GPU for
+  a rejected draft, a verify's rows with a decode step's bits (the fixture's forced drafts: plain
+  decoding's logits bit for bit). Exact mode within 3.4e-6 on a short prompt; the first decode step
+  after a CPU prompt waits for the kernel to make the expert heaps resident (594 of 684 ms).
+  `Q38_METAL_PROMPT=0` and `Q38_METAL_VERIFY=0` leave them to the CPU
+  ([the research](docs/research/qwen4-on-metal.md)).
 - **Qwen4-35B-A3B decodes on a Mac's GPU** (`qwen38` built with `METAL=1`, `c/qwen38_metal.h` on
   the qwen36 Metal library; `coli setup` builds it so on Apple silicon). A decode step's layers and
   its routed experts run on the GPU: the CPU engine's expert cache slots are cut from Metal heaps,

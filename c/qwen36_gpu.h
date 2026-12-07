@@ -234,69 +234,84 @@ int q36_gq_dequant(q36_tensor *y, q36_tensor *w, int type, int rows, int in);
  * arithmetic (matmul_f32.h's dot_f32_lanes) in both modes. */
 int q36_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, int out);
 
-/* ---- qwen38's decode step (qwen38_metal.h): one row, every float32 ------------------------
+/* ---- qwen38's forwards (qwen38_metal.h): rows of float32 ------------------------------------
  * The q38_ kernels of metal/qwen36.metal, each keeping the arithmetic of the qwen38_core.h
  * function it names (operand order, the CPU compiler's contractions; its double sums of
- * squares in two floats). The same kernels in exact and fast mode, but q38k_dot_f32. */
+ * squares in two floats). The same kernels in exact and fast mode, but q38k_dot_f32. Each takes
+ * `rows` rows (a decode step one, a verify or a prompt's segment more), consecutive positions
+ * from pos where they have one; a row's bits do not depend on the other rows. */
 /* q38_rms0 (plain 0: x r (1 + w)) or x r w (plain 1) over `rows` rows of n, x and y rows
- * x_stride and y_stride apart, the weights w_stride apart (0: one weight row). y may be x. */
+ * x_stride and y_stride apart, the weights w_stride apart (0: one weight row), every w_rows rows
+ * from the first again (0: never). y may be x. */
 int q38k_rmsnorm(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int n, int x_stride, int y_stride,
-                 int w_stride, int plain, float eps);
+                 int w_stride, int w_rows, int plain, float eps);
 /* mode 0: y = silu(x / c); 1: y = 2 sigmoid(x / c); 2: y = silu(x) z */
 int q38k_ew(q36_tensor *y, q36_tensor *x, q36_tensor *z, int n, int mode, float c);
-/* q38_gr_read's mix of the streams' norms into one row */
-int q38k_hc_mix(q36_tensor *mixed, q36_tensor *mix, q36_tensor *norm, int streams, int hidden);
-/* q38_gr_apply; with shared (and gate: the shared gate's dot product, one float) the block is
+/* q38_gr_read's mix of the streams' norms into one row a row */
+int q38k_hc_mix(q36_tensor *mixed, q36_tensor *mix, q36_tensor *norm, int rows, int streams, int hidden);
+/* q38_gr_apply; with shared (and gate: the shared gate's dot product, one float a row) the block is
  * first block + sigmoid(gate) shared, the MoE's output from its routed sum in block */
 int q38k_hc_apply(q36_tensor *hyper, q36_tensor *inject, q36_tensor *block, q36_tensor *shared, q36_tensor *gate,
-                  int streams, int hidden);
-/* q38k_hc_apply with the routed experts' outputs as the block: y holds topk rows of hidden (as
- * q36_expert_down_gq writes them for one row), weights their topk gates, summed in rank order as the
- * CPU's MoE sums them; NULL weights: y is the block, q38k_hc_apply */
+                  int rows, int streams, int hidden);
+/* q38k_hc_apply with the routed experts' outputs as the block: y holds topk rows of hidden a row (as
+ * q36_expert_down_gq writes them), weights their topk gates, summed in rank order as the CPU's MoE
+ * sums them; NULL weights: y is the block, q38k_hc_apply */
 int q38k_hc_apply_moe(q36_tensor *hyper, q36_tensor *inject, q36_tensor *y, q36_tensor *weights, int topk,
-                      q36_tensor *shared, q36_tensor *gate, int streams, int hidden);
+                      q36_tensor *shared, q36_tensor *gate, int rows, int streams, int hidden);
 /* y = w x for a float matrix of out rows: exact mode q38_matmul's order, fast q36_dot_f32 */
-int q38k_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int in, int out);
+int q38k_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, int out);
 /* q38_attention's norms and rotation of the query heads (q: heads of 2 dim, query then gate)
  * into qo, and of the key heads, written with the values into the caches ([kv][cap][dim]) at
- * pos, rounded to float16 with kv16. rot: half (cos, sin) pairs. */
+ * pos + row, rounded to float16 with kv16. rot: half (cos, sin) pairs a row. */
 int q38k_attn_prep(q36_tensor *qo, q36_tensor *kc, q36_tensor *vc, q36_tensor *q, q36_tensor *k, q36_tensor *v,
-                   q36_tensor *qn, q36_tensor *kn, q36_tensor *rot, int heads, int kv, int dim, int half, int pos,
-                   int cap, int kv16, float eps);
-/* the gated attention of one row over cache rows 0 .. n-1, or (sel non-NULL) over the n rows sel
- * lists (QSA's selection); n <= Q38_ATTN_ROWS, heads / kv <= 16. scores: heads x Q38_ATTN_ROWS
- * floats, part: ceil(n / Q38_ATTN_CHUNK) x heads x dim floats of scratch. */
+                   q36_tensor *qn, q36_tensor *kn, q36_tensor *rot, int rows, int heads, int kv, int dim, int half,
+                   int pos, int cap, int kv16, float eps);
+/* the gated attention of rows row0 .. row0 + rows - 1 of qo, q and out, at positions pos ..: a row at
+ * position t over cache rows 0 .. t while it sees every block ((t + 1) / ratio <= take), else over
+ * the take ratio + its tail rows its QSA list in sel lists (sel_stride ints a row, from sel's start;
+ * q38k_qsa_select's); at most Q38_ATTN_ROWS rows, heads / kv <= 16. scores: rows x heads x
+ * Q38_ATTN_ROWS floats, part: rows x ceil(n / chunk) x heads x dim floats of scratch (n the most
+ * rows a row attends to), from their starts; the values summed in chunks of `chunk` <= 64 rows
+ * (Q38_ATTN_CHUNK: a decode step's). */
 #define Q38_ATTN_ROWS 4096
 #define Q38_ATTN_CHUNK 16
-int q38k_attn_decode(q36_tensor *out, q36_tensor *qo, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36_tensor *sel,
-                     q36_tensor *scores, q36_tensor *part, int heads, int kv, int dim, int n, int cap);
-/* QSA's indexer for one decode row (q38_attention's phases A and B). ip: the indexer's projection,
- * heads query rows then the key row, dim each. q38k_idx_prep: the query heads normed (w) and turned
- * (rot) into iq, the raw key into the key cache ik ([cap][dim]) at pos; key_only: the key only. */
-int q38k_idx_prep(q36_tensor *iq, q36_tensor *ik, q36_tensor *ip, q36_tensor *w, q36_tensor *rot, int heads, int dim,
-                  int half, int pos, int cap, int key_only, float eps);
+int q38k_attn(q36_tensor *out, q36_tensor *qo, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36_tensor *sel,
+              q36_tensor *scores, q36_tensor *part, int row0, int rows, int heads, int kv, int dim, int pos, int cap,
+              int ratio, int take, int sel_stride, int chunk);
+/* QSA's indexer (q38_attention's phases A and B). ip: the indexer's projection, heads query rows then
+ * the key row, dim each, a row. q38k_idx_prep: the query heads normed (w) and turned (rot) into iq
+ * (heads x dim a row), the raw key into the key cache ik ([cap][dim]) at pos + row. */
+int q38k_idx_prep(q36_tensor *iq, q36_tensor *ik, q36_tensor *ip, q36_tensor *w, q36_tensor *rot, int rows, int heads,
+                  int dim, int half, int pos, int cap, float eps);
 /* blocks [first, first + blocks)'s keys into pk ([blocks][dim]): the mean of their ratio rows of ik,
  * normed (w) and turned at the block's first position (rot: half (cos, sin) pairs a block) */
 int q38k_qsa_pool(q36_tensor *pk, q36_tensor *ik, q36_tensor *w, q36_tensor *rot, int dim, int half, int ratio,
                   int first, int blocks, float eps);
-/* the scores of blocks 0 .. blocks-1: sum over the heads of max(0, iq_h . pk_b) / scale, into sc */
-int q38k_qsa_score(q36_tensor *sc, q36_tensor *iq, q36_tensor *pk, int heads, int dim, int blocks, float scale);
-/* the take < blocks best blocks (higher score first, ties the lower block), their positions in
- * block order then the tail's (blocks ratio .. pos), into sel: take ratio + pos + 1 - blocks ratio */
-int q38k_qsa_select(q36_tensor *sel, q36_tensor *sc, int blocks, int take, int ratio, int pos);
-/* q38_deltanet's convolution of one row (ring: [channels][kernel - 1]) and its recurrence and
- * gated norm (state: [vheads][kdim][vdim]; ab: b then a) */
-int q38k_dn_conv(q36_tensor *y, q36_tensor *ring, q36_tensor *x, q36_tensor *w, int channels, int kernel);
-int q38k_dn_rec(q36_tensor *out, q36_tensor *state, q36_tensor *x, q36_tensor *ab, q36_tensor *z, q36_tensor *alog,
-                q36_tensor *dt, q36_tensor *norm, int vheads, int kheads, int kdim, int vdim, int tiled, int a_direct,
-                float eps);
-/* q38_ple for one row: the gate (kn, qn: scratch of the streams' width, 16-byte aligned), then
- * the convolution (ring: [width][(kernel - 1) ngram]) added to the streams */
+/* the blocks' scores of the rows row0 .. of iq at positions pos ..: for a row with more than take
+ * complete blocks, each block's sum over the heads of max(0, iq_h . pk_b) / scale, into sc (sc_stride
+ * floats a row, from its start); the others get none */
+int q38k_qsa_score(q36_tensor *sc, q36_tensor *iq, q36_tensor *pk, int row0, int rows, int heads, int dim, int pos,
+                   int ratio, int take, int sc_stride, float scale);
+/* for those rows the take best blocks (higher score first, ties the lower block), their positions in
+ * block order then the tail's, into sel (sel_stride ints a row) */
+int q38k_qsa_select(q36_tensor *sel, q36_tensor *sc, int rows, int pos, int take, int ratio, int sc_stride,
+                    int sel_stride);
+/* q38_deltanet's convolution of rows row0 .. (ring: [channels][kernel - 1]) and its recurrence and
+ * gated norm (state: [vheads][kdim][vdim]; b and a vheads a row), the rows in order; snap (or NULL):
+ * where the ring, the state, after the last row is copied too (a verify's copy) */
+int q38k_dn_conv(q36_tensor *y, q36_tensor *ring, q36_tensor *x, q36_tensor *w, q36_tensor *snap, int row0, int rows,
+                 int channels, int kernel);
+int q38k_dn_rec(q36_tensor *out, q36_tensor *state, q36_tensor *x, q36_tensor *b, q36_tensor *a, q36_tensor *z,
+                q36_tensor *alog, q36_tensor *dt, q36_tensor *norm, q36_tensor *snap, int row0, int rows, int vheads,
+                int kheads, int kdim, int vdim, int tiled, int a_direct, float eps);
+/* q38_ple: the gate of `rows` rows (kn, qn: scratch of the streams' width a row, 16-byte aligned),
+ * then the convolution of rows row0 .. in order (ring: [width][(kernel - 1) ngram]; snap as
+ * q38k_dn_conv's) added to the streams */
 int q38k_ple_gate(q36_tensor *gated, q36_tensor *normv, q36_tensor *kn, q36_tensor *qn, q36_tensor *keys,
-                  q36_tensor *hyper, q36_tensor *value, q36_tensor *nk, q36_tensor *nq, q36_tensor *ncv, int streams,
-                  int hidden, float eps);
+                  q36_tensor *hyper, q36_tensor *value, q36_tensor *nk, q36_tensor *nq, q36_tensor *ncv, int rows,
+                  int streams, int hidden, float eps);
 int q38k_ple_conv(q36_tensor *hyper, q36_tensor *ring, q36_tensor *gated, q36_tensor *normv, q36_tensor *conv,
-                  int width, int kernel, int ngram);
+                  q36_tensor *snap, int row0, int rows, int width, int kernel, int ngram);
 /* A GGUF layer's routed experts, bound and paired as for q36_expert_gate_up and q36_expert_down. A
  * slot holds gate (inter rows of hidden), up (the same) and down (hidden rows of inter) as the
  * file's rows, of the types of the layer's three tensors; sg, su and sd are the slots' ".scale"

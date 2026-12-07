@@ -6292,11 +6292,11 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
     }
 #endif
 #ifdef QWEN38_METAL_GRAPH
-    /* METAL=1: a decode step on the GPU (qwen38_metal.h); a step it declines runs below, the
-     * GPU's state synced back first */
+    /* METAL=1: the forward on the GPU (qwen38_metal.h: a decode step, a verify or a prompt); one it
+     * declines runs below, the GPU's state synced back first */
     if(g_q38m.on&&!chain_logit){
         chain_logit=falloc((int64_t)nlogits*c->vocab);
-        if(q38m_forward(m,ids,S,pos_base,nlogits,hyper,streams!=NULL,chain_logit)){
+        if(q38m_forward(m,ids,S,pos_base,nlogits,hyper,streams!=NULL,chain_logit,g_echo_k>0&&g_echo_id&&S>1)){
             free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;   /* consumed, as q38_layer_forward does */
         } else {
             free(chain_logit); chain_logit=NULL;

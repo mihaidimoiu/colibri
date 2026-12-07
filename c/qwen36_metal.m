@@ -72,7 +72,7 @@ enum {
     K_Q38_RMSNORM, K_Q38_EW, K_Q38_HC_MIX, K_Q38_HC_APPLY, K_Q38_DOT_F32_SEQ, K_Q38_ATTN_PREP, K_Q38_ATTN_SCORES,
     K_Q38_ATTN_SOFTMAX, K_Q38_ATTN_VALUES, K_Q38_ATTN_COMBINE,
     K_Q38_DN_CONV, K_Q38_DN_REC, K_Q38_PLE_GATE, K_Q38_PLE_CONV, K_Q38_IDX_PREP, K_Q38_QSA_POOL, K_Q38_QSA_SCORE,
-    K_Q38_QSA_SELECT, K_COUNT
+    K_Q38_QSA_SELECT, K_Q38_DN_REC_TILE, K_Q38_DN_GNORM, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -106,7 +106,7 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q38_rmsnorm", "q38_ew", "q38_hc_mix", "q38_hc_apply", "q38_dot_f32_seq", "q38_attn_prep", "q38_attn_scores",
     "q38_attn_softmax", "q38_attn_values", "q38_attn_combine",
     "q38_dn_conv", "q38_dn_rec", "q38_ple_gate", "q38_ple_conv", "q38_idx_prep", "q38_qsa_pool", "q38_qsa_score",
-    "q38_qsa_select",
+    "q38_qsa_select", "q38_dn_rec_tile", "q38_dn_gnorm",
 };
 
 static id<MTLDevice> g_device;
@@ -2047,15 +2047,16 @@ static void q38_tg(id<MTLComputeCommandEncoder> e, uint64_t groups, uint64_t thr
 }
 
 int q38k_rmsnorm(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int n, int x_stride, int y_stride,
-                 int w_stride, int plain, float eps) {
-    if (rows < 1 || n < 1 || x_stride < n || y_stride < n || w_stride < 0 ||
+                 int w_stride, int w_rows, int plain, float eps) {
+    int wr = w_rows > 0 && w_rows < rows ? w_rows : rows;
+    if (rows < 1 || n < 1 || x_stride < n || y_stride < n || w_stride < 0 || w_rows < 0 ||
         !q36_fits(x, ((uint64_t)(rows - 1) * x_stride + n) * F4) ||
         !q36_fits(y, ((uint64_t)(rows - 1) * y_stride + n) * F4) ||
-        !q36_fits(w, ((uint64_t)(rows - 1) * w_stride + n) * F4)) return 0;
+        !q36_fits(w, ((uint64_t)(wr - 1) * w_stride + n) * F4)) return 0;
     @autoreleasepool {
         q38_args a = {0};
         a.n = (uint32_t)n; a.rows = (uint32_t)rows; a.in = (uint32_t)x_stride; a.out = (uint32_t)y_stride;
-        a.k0 = (uint32_t)w_stride; a.mode = plain ? 1u : 0u; a.eps = eps;
+        a.k0 = (uint32_t)w_stride; a.k1 = (uint32_t)w_rows; a.mode = plain ? 1u : 0u; a.eps = eps;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_RMSNORM);
         q36_bind(e, x, 0); q36_bind(e, w, 1); q36_bind(e, y, 2);
         [e setBytes:&a length:sizeof(a) atIndex:3];
@@ -2078,134 +2079,153 @@ int q38k_ew(q36_tensor *y, q36_tensor *x, q36_tensor *z, int n, int mode, float 
     return 1;
 }
 
-int q38k_hc_mix(q36_tensor *mixed, q36_tensor *mix, q36_tensor *norm, int streams, int hidden) {
+int q38k_hc_mix(q36_tensor *mixed, q36_tensor *mix, q36_tensor *norm, int rows, int streams, int hidden) {
     uint64_t W = (uint64_t)streams * hidden;
-    if (streams < 1 || hidden < 1 || !q36_fits(mix, W * F4) || !q36_fits(norm, W * F4) ||
-        !q36_fits(mixed, hidden * F4)) return 0;
+    if (rows < 1 || streams < 1 || hidden < 1 || !q36_fits(mix, rows * W * F4) || !q36_fits(norm, rows * W * F4) ||
+        !q36_fits(mixed, (uint64_t)rows * hidden * F4)) return 0;
     @autoreleasepool {
         q38_args a = {0};
-        a.n = (uint32_t)hidden; a.k0 = (uint32_t)streams;
+        a.n = (uint32_t)hidden; a.k0 = (uint32_t)streams; a.rows = (uint32_t)rows;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_HC_MIX);
         q36_bind(e, mix, 0); q36_bind(e, norm, 1); q36_bind(e, mixed, 2);
         [e setBytes:&a length:sizeof(a) atIndex:3];
-        q36_threads(e, (uint64_t)hidden);
+        q36_threads(e, (uint64_t)rows * hidden);
     }
     return 1;
 }
 
 int q38k_hc_apply_moe(q36_tensor *hyper, q36_tensor *inject, q36_tensor *y, q36_tensor *weights, int topk,
-                      q36_tensor *shared, q36_tensor *gate, int streams, int hidden) {
-    uint64_t W = (uint64_t)streams * hidden;
+                      q36_tensor *shared, q36_tensor *gate, int rows, int streams, int hidden) {
+    uint64_t W = (uint64_t)streams * hidden, R = (uint64_t)rows;
     int combine = shared != NULL, routed = weights != NULL;
-    if (streams < 1 || hidden < 1 || !q36_fits(hyper, W * F4) || !q36_fits(inject, streams * F4) ||
-        (routed && (topk < 1 || !q36_fits(y, (uint64_t)topk * hidden * F4) || !q36_fits(weights, topk * F4))) ||
-        (!routed && !q36_fits(y, hidden * F4)) ||
-        (combine && (!q36_fits(shared, hidden * F4) || !q36_fits(gate, F4))))
+    if (rows < 1 || streams < 1 || hidden < 1 || !q36_fits(hyper, R * W * F4) || !q36_fits(inject, R * streams * F4) ||
+        (routed && (topk < 1 || !q36_fits(y, R * topk * hidden * F4) || !q36_fits(weights, R * topk * F4))) ||
+        (!routed && !q36_fits(y, R * hidden * F4)) ||
+        (combine && (!q36_fits(shared, R * hidden * F4) || !q36_fits(gate, R * F4))))
         return 0;
     @autoreleasepool {
         q38_args a = {0};
-        a.n = (uint32_t)hidden; a.k0 = (uint32_t)streams; a.k1 = routed ? (uint32_t)topk : 0u;
+        a.n = (uint32_t)hidden; a.k0 = (uint32_t)streams; a.k1 = routed ? (uint32_t)topk : 0u; a.rows = (uint32_t)rows;
         a.mode = (combine ? 1u : 0u) | (routed ? 2u : 0u);
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_HC_APPLY);
         q36_bind(e, hyper, 0); q36_bind(e, inject, 1); q36_bind(e, y, 2);
         q36_bind(e, combine ? shared : y, 3); q36_bind(e, combine ? gate : y, 4);
         [e setBytes:&a length:sizeof(a) atIndex:5];
         q36_bind(e, routed ? weights : y, 6);
-        q36_threads(e, W);
+        q36_threads(e, R * W);
     }
     return 1;
 }
 
 int q38k_hc_apply(q36_tensor *hyper, q36_tensor *inject, q36_tensor *block, q36_tensor *shared, q36_tensor *gate,
-                  int streams, int hidden) {
-    return q38k_hc_apply_moe(hyper, inject, block, NULL, 0, shared, gate, streams, hidden);
+                  int rows, int streams, int hidden) {
+    return q38k_hc_apply_moe(hyper, inject, block, NULL, 0, shared, gate, rows, streams, hidden);
 }
 
-int q38k_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int in, int out) {
-    if (!g_exact) return q36_dot_f32(y, x, w, 1, in, out);
-    if (in < 1 || out < 1 || !q36_fits(w, (uint64_t)out * in * F4) || w->offset % 4 || x->offset % 4 ||
-        !q36_fits(x, (uint64_t)in * F4) || !q36_fits(y, (uint64_t)out * F4)) return 0;
+int q38k_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, int out) {
+    if (!g_exact) return q36_dot_f32(y, x, w, rows, in, out);
+    if (rows < 1 || in < 1 || out < 1 || !q36_fits(w, (uint64_t)out * in * F4) || w->offset % 4 || x->offset % 4 ||
+        !q36_fits(x, (uint64_t)rows * in * F4) || !q36_fits(y, (uint64_t)rows * out * F4)) return 0;
     @autoreleasepool {
         q38_args a = {0};
-        a.in = (uint32_t)in; a.out = (uint32_t)out;
+        a.in = (uint32_t)in; a.out = (uint32_t)out; a.rows = (uint32_t)rows;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_DOT_F32_SEQ);
         q36_bind(e, w, 0); q36_bind(e, x, 1); q36_bind(e, y, 2);
         [e setBytes:&a length:sizeof(a) atIndex:3];
-        q36_threads(e, (uint64_t)out);
+        q36_threads(e, (uint64_t)rows * out);
     }
     return 1;
 }
 
 int q38k_attn_prep(q36_tensor *qo, q36_tensor *kc, q36_tensor *vc, q36_tensor *q, q36_tensor *k, q36_tensor *v,
-                   q36_tensor *qn, q36_tensor *kn, q36_tensor *rot, int heads, int kv, int dim, int half, int pos,
-                   int cap, int kv16, float eps) {
-    uint64_t D = (uint64_t)dim;
-    if (heads < 1 || kv < 1 || dim < 1 || dim > 512 || half < 0 || 2 * half > dim || pos < 0 || pos >= cap ||
-        !q36_fits(q, heads * 2 * D * F4) || !q36_fits(k, kv * D * F4) || !q36_fits(v, kv * D * F4) ||
-        !q36_fits(qn, D * F4) || !q36_fits(kn, D * F4) || (half && !q36_fits(rot, 2 * (uint64_t)half * F4)) ||
-        !q36_fits(qo, heads * D * F4) || !q36_fits(kc, kv * (uint64_t)cap * D * F4) ||
+                   q36_tensor *qn, q36_tensor *kn, q36_tensor *rot, int rows, int heads, int kv, int dim, int half,
+                   int pos, int cap, int kv16, float eps) {
+    uint64_t D = (uint64_t)dim, R = (uint64_t)rows;
+    if (rows < 1 || heads < 1 || kv < 1 || dim < 1 || dim > 512 || half < 0 || 2 * half > dim || pos < 0 ||
+        (uint64_t)pos + R > (uint64_t)cap ||
+        !q36_fits(q, R * heads * 2 * D * F4) || !q36_fits(k, R * kv * D * F4) || !q36_fits(v, R * kv * D * F4) ||
+        !q36_fits(qn, D * F4) || !q36_fits(kn, D * F4) || (half && !q36_fits(rot, R * 2 * (uint64_t)half * F4)) ||
+        !q36_fits(qo, R * heads * D * F4) || !q36_fits(kc, kv * (uint64_t)cap * D * F4) ||
         !q36_fits(vc, kv * (uint64_t)cap * D * F4)) return 0;
     @autoreleasepool {
         q38_args a = {0};
         a.heads = (uint32_t)heads; a.kv = (uint32_t)kv; a.dim = (uint32_t)dim; a.rhalf = (uint32_t)half;
-        a.pos = (uint32_t)pos; a.cap = (uint32_t)cap; a.flags = kv16 ? 1u : 0u; a.eps = eps;
+        a.pos = (uint32_t)pos; a.cap = (uint32_t)cap; a.flags = kv16 ? 1u : 0u; a.eps = eps; a.rows = (uint32_t)rows;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_ATTN_PREP);
         q36_bind(e, q, 0); q36_bind(e, k, 1); q36_bind(e, v, 2); q36_bind(e, qn, 3); q36_bind(e, kn, 4);
         q36_bind(e, half ? rot : qn, 5); q36_bind(e, qo, 6); q36_bind(e, kc, 7); q36_bind(e, vc, 8);
         [e setBytes:&a length:sizeof(a) atIndex:9];
-        q38_tg(e, (uint64_t)(heads + kv), 256);
+        q38_tg(e, R * (uint64_t)(heads + kv), 256);
     }
     return 1;
 }
 
-int q38k_attn_decode(q36_tensor *out, q36_tensor *qo, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36_tensor *sel,
-                     q36_tensor *scores, q36_tensor *part, int heads, int kv, int dim, int n, int cap) {
-    uint64_t D = (uint64_t)dim, QH = (uint64_t)heads, chunks = ((uint64_t)n + Q38_ATTN_CHUNK - 1) / Q38_ATTN_CHUNK;
-    if (heads < 1 || kv < 1 || heads % kv || heads / kv > 16 || dim < 1 || n < 1 || n > Q38_ATTN_ROWS ||
-        (!sel && n > cap) || !q36_fits(qo, QH * D * F4) || !q36_fits(q, QH * 2 * D * F4) ||
+/* The rows a row at position pos attends to (q38_attn_rows in metal/qwen36.metal). */
+static uint64_t q38_attn_n(uint64_t pos, int ratio, int take) {
+    uint64_t visible = pos + 1, blocks = visible / (uint64_t)ratio;
+    return blocks > (uint64_t)take ? (uint64_t)take * ratio + visible - blocks * ratio : visible;
+}
+
+int q38k_attn(q36_tensor *out, q36_tensor *qo, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36_tensor *sel,
+              q36_tensor *scores, q36_tensor *part, int row0, int rows, int heads, int kv, int dim, int pos, int cap,
+              int ratio, int take, int sel_stride, int chunk) {
+    uint64_t D = (uint64_t)dim, QH = (uint64_t)heads, R = (uint64_t)rows, n_max = 0, end = (uint64_t)row0 + R;
+    if (rows < 1 || row0 < 0 || pos < 0 || ratio < 1 || take < 1 || chunk < 1 || chunk > 64 || sel_stride < 0)
+        return 0;
+    for (uint64_t r = 0; r < R; r++) {
+        uint64_t n = q38_attn_n((uint64_t)pos + r, ratio, take);
+        if (n > n_max) n_max = n;
+        if (n < (uint64_t)pos + r + 1 && n > (uint64_t)sel_stride) return 0;   /* a listed row: its list fits */
+    }
+    uint64_t chunks = (n_max + chunk - 1) / chunk;
+    if (heads < 1 || kv < 1 || heads % kv || heads / kv > 16 || dim < 1 || n_max > Q38_ATTN_ROWS ||
+        (uint64_t)pos + R > (uint64_t)cap ||
+        !q36_fits(qo, end * QH * D * F4) || !q36_fits(q, end * QH * 2 * D * F4) ||
         !q36_fits(kc, kv * (uint64_t)cap * D * F4) || !q36_fits(vc, kv * (uint64_t)cap * D * F4) ||
-        !q36_fits(out, QH * D * F4) || (sel && !q36_fits(sel, (uint64_t)n * 4)) ||
-        !q36_fits(scores, QH * Q38_ATTN_ROWS * F4) || !q36_fits(part, chunks * QH * D * F4)) return 0;
+        !q36_fits(out, end * QH * D * F4) || !q36_fits(sel, R * (uint64_t)(sel_stride ? sel_stride : 1) * 4) ||
+        !q36_fits(scores, R * QH * Q38_ATTN_ROWS * F4) || !q36_fits(part, R * chunks * QH * D * F4)) return 0;
     @autoreleasepool {
         q38_args a = {0};
-        a.heads = (uint32_t)heads; a.kv = (uint32_t)kv; a.dim = (uint32_t)dim; a.n = (uint32_t)n;
-        a.cap = (uint32_t)cap; a.flags = sel ? 2u : 0u; a.k0 = Q38_ATTN_ROWS; a.k1 = Q38_ATTN_CHUNK;
-        a.k2 = (uint32_t)chunks;
-        q36_tensor *list = sel ? sel : scores;
+        a.heads = (uint32_t)heads; a.kv = (uint32_t)kv; a.dim = (uint32_t)dim; a.cap = (uint32_t)cap;
+        a.pos = (uint32_t)pos; a.rows = (uint32_t)rows; a.in = (uint32_t)ratio; a.out = (uint32_t)take;
+        a.mode = (uint32_t)sel_stride; a.k0 = Q38_ATTN_ROWS; a.k1 = (uint32_t)chunk; a.k2 = (uint32_t)chunks;
+        uint64_t qo_at = (uint64_t)row0 * QH * D * F4, q_at = (uint64_t)row0 * QH * 2 * D * F4;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_ATTN_SCORES);
-        q36_bind(e, qo, 0); q36_bind(e, kc, 1); q36_bind(e, list, 2); q36_bind(e, scores, 3);
+        q36_bind_at(e, qo, qo_at, 0); q36_bind(e, kc, 1); q36_bind(e, sel, 2); q36_bind(e, scores, 3);
         [e setBytes:&a length:sizeof(a) atIndex:4];
-        q38_tg(e, ((uint64_t)n * QH + 255) / 256, 256);
+        [e dispatchThreadgroups:MTLSizeMake((n_max * QH + 255) / 256, R, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         e = q36_encoder(K_Q38_ATTN_SOFTMAX);
         q36_bind(e, scores, 0);
         [e setBytes:&a length:sizeof(a) atIndex:1];
-        q38_tg(e, QH, 256);
+        [e dispatchThreadgroups:MTLSizeMake(QH, R, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         e = q36_encoder(K_Q38_ATTN_VALUES);
-        q36_bind(e, scores, 0); q36_bind(e, vc, 1); q36_bind(e, list, 2); q36_bind(e, part, 3);
+        q36_bind(e, scores, 0); q36_bind(e, vc, 1); q36_bind(e, sel, 2); q36_bind(e, part, 3);
         [e setBytes:&a length:sizeof(a) atIndex:4];
-        q38_tg(e, (uint64_t)kv * chunks, 256);
+        [e dispatchThreadgroups:MTLSizeMake((uint64_t)kv * chunks, R, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         e = q36_encoder(K_Q38_ATTN_COMBINE);
-        q36_bind(e, part, 0); q36_bind(e, q, 1); q36_bind(e, out, 2);
+        q36_bind(e, part, 0); q36_bind_at(e, q, q_at, 1); q36_bind_at(e, out, qo_at, 2);
         [e setBytes:&a length:sizeof(a) atIndex:3];
-        q38_tg(e, (QH * D + 255) / 256, 256);
+        [e dispatchThreadgroups:MTLSizeMake((QH * D + 255) / 256, R, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     return 1;
 }
 
-int q38k_idx_prep(q36_tensor *iq, q36_tensor *ik, q36_tensor *ip, q36_tensor *w, q36_tensor *rot, int heads, int dim,
-                  int half, int pos, int cap, int key_only, float eps) {
-    uint64_t D = (uint64_t)dim;
-    if (heads < 1 || dim < 1 || dim > 512 || half < 0 || 2 * half > dim || pos < 0 || pos >= cap ||
-        !q36_fits(ip, (heads + 1) * D * F4) || !q36_fits(w, D * F4) || (half && !q36_fits(rot, 2 * (uint64_t)half * F4)) ||
-        !q36_fits(iq, heads * D * F4) || !q36_fits(ik, (uint64_t)cap * D * F4)) return 0;
+int q38k_idx_prep(q36_tensor *iq, q36_tensor *ik, q36_tensor *ip, q36_tensor *w, q36_tensor *rot, int rows, int heads,
+                  int dim, int half, int pos, int cap, float eps) {
+    uint64_t D = (uint64_t)dim, R = (uint64_t)rows;
+    if (rows < 1 || heads < 1 || dim < 1 || dim > 512 || half < 0 || 2 * half > dim || pos < 0 ||
+        (uint64_t)pos + R > (uint64_t)cap ||
+        !q36_fits(ip, R * (heads + 1) * D * F4) || !q36_fits(w, D * F4) ||
+        (half && !q36_fits(rot, R * 2 * (uint64_t)half * F4)) ||
+        !q36_fits(iq, R * heads * D * F4) || !q36_fits(ik, (uint64_t)cap * D * F4)) return 0;
     @autoreleasepool {
         q38_args a = {0};
         a.dim = (uint32_t)dim; a.rhalf = (uint32_t)half; a.pos = (uint32_t)pos; a.k0 = (uint32_t)heads;
-        a.k1 = key_only ? (uint32_t)heads : 0u; a.eps = eps;
+        a.k1 = 0; a.eps = eps; a.rows = (uint32_t)rows;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_IDX_PREP);
         q36_bind(e, ip, 0); q36_bind(e, w, 1); q36_bind(e, half ? rot : w, 2); q36_bind(e, iq, 3); q36_bind(e, ik, 4);
         [e setBytes:&a length:sizeof(a) atIndex:5];
-        q38_tg(e, key_only ? 1 : (uint64_t)heads + 1, 256);
+        q38_tg(e, R * ((uint64_t)heads + 1), 256);
     }
     return 1;
 }
@@ -2227,108 +2247,143 @@ int q38k_qsa_pool(q36_tensor *pk, q36_tensor *ik, q36_tensor *w, q36_tensor *rot
     return 1;
 }
 
-int q38k_qsa_score(q36_tensor *sc, q36_tensor *iq, q36_tensor *pk, int heads, int dim, int blocks, float scale) {
-    uint64_t D = (uint64_t)dim;
-    if (heads < 1 || dim < 1 || (uint64_t)heads * D > 4096 || blocks < 1 || !q36_fits(iq, heads * D * F4) ||
-        !q36_fits(pk, (uint64_t)blocks * D * F4) || !q36_fits(sc, (uint64_t)blocks * F4)) return 0;
+int q38k_qsa_score(q36_tensor *sc, q36_tensor *iq, q36_tensor *pk, int row0, int rows, int heads, int dim, int pos,
+                   int ratio, int take, int sc_stride, float scale) {
+    uint64_t D = (uint64_t)dim, R = (uint64_t)rows, nb = ((uint64_t)pos + R) / (uint64_t)(ratio > 0 ? ratio : 1);
+    if (rows < 1 || row0 < 0 || pos < 0 || ratio < 1 || take < 1 || heads < 1 || dim < 1 ||
+        (uint64_t)heads * D > 4096 || (uint64_t)sc_stride < nb || !q36_fits(iq, ((uint64_t)row0 + R) * heads * D * F4) ||
+        !q36_fits(pk, nb * D * F4) || !q36_fits(sc, R * sc_stride * F4)) return 0;
+    if (nb <= (uint64_t)take) return 1;   /* no row selects */
     @autoreleasepool {
         q38_args a = {0};
-        a.dim = (uint32_t)dim; a.k0 = (uint32_t)heads; a.n = (uint32_t)blocks; a.c0 = scale;
+        a.dim = (uint32_t)dim; a.k0 = (uint32_t)heads; a.c0 = scale; a.pos = (uint32_t)pos; a.in = (uint32_t)ratio;
+        a.k1 = (uint32_t)take; a.out = (uint32_t)sc_stride; a.rows = (uint32_t)rows;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_QSA_SCORE);
-        q36_bind(e, iq, 0); q36_bind(e, pk, 1); q36_bind(e, sc, 2);
+        q36_bind_at(e, iq, (uint64_t)row0 * heads * D * F4, 0); q36_bind(e, pk, 1); q36_bind(e, sc, 2);
         [e setBytes:&a length:sizeof(a) atIndex:3];
-        q38_tg(e, ((uint64_t)blocks + 255) / 256, 256);
+        [e dispatchThreadgroups:MTLSizeMake((nb + 255) / 256, R, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     return 1;
 }
 
-int q38k_qsa_select(q36_tensor *sel, q36_tensor *sc, int blocks, int take, int ratio, int pos) {
-    uint64_t visible = (uint64_t)pos + 1;
-    if (blocks < 1 || take < 1 || take >= blocks || ratio < 1 || pos < 0 || (uint64_t)blocks * ratio > visible ||
-        visible - (uint64_t)blocks * ratio >= (uint64_t)ratio || !q36_fits(sc, (uint64_t)blocks * F4) ||
-        !q36_fits(sel, ((uint64_t)take * ratio + visible - (uint64_t)blocks * ratio) * 4)) return 0;
+int q38k_qsa_select(q36_tensor *sel, q36_tensor *sc, int rows, int pos, int take, int ratio, int sc_stride,
+                    int sel_stride) {
+    uint64_t R = (uint64_t)rows, nb = ((uint64_t)pos + R) / (uint64_t)(ratio > 0 ? ratio : 1);
+    if (rows < 1 || pos < 0 || take < 1 || ratio < 1 || (uint64_t)sc_stride < nb ||
+        (uint64_t)sel_stride < (uint64_t)take * ratio + ratio - 1 || !q36_fits(sc, R * sc_stride * F4) ||
+        !q36_fits(sel, R * sel_stride * 4)) return 0;
+    if (nb <= (uint64_t)take) return 1;   /* no row selects */
     @autoreleasepool {
         q38_args a = {0};
-        a.n = (uint32_t)blocks; a.k0 = (uint32_t)take; a.k1 = (uint32_t)ratio; a.pos = (uint32_t)pos;
+        a.k0 = (uint32_t)take; a.k1 = (uint32_t)ratio; a.pos = (uint32_t)pos; a.out = (uint32_t)sc_stride;
+        a.mode = (uint32_t)sel_stride;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_QSA_SELECT);
         q36_bind(e, sc, 0); q36_bind(e, sel, 1);
         [e setBytes:&a length:sizeof(a) atIndex:2];
-        q38_tg(e, 1, 256);
+        q38_tg(e, R, 256);
     }
     return 1;
 }
 
-int q38k_dn_conv(q36_tensor *y, q36_tensor *ring, q36_tensor *x, q36_tensor *w, int channels, int kernel) {
-    uint64_t cd = (uint64_t)channels, ck = (uint64_t)kernel;
-    if (channels < 1 || kernel < 2 || !q36_fits(x, cd * F4) || !q36_fits(w, cd * ck * F4) ||
-        !q36_fits(ring, cd * (ck - 1) * F4) || !q36_fits(y, cd * F4)) return 0;
+int q38k_dn_conv(q36_tensor *y, q36_tensor *ring, q36_tensor *x, q36_tensor *w, q36_tensor *snap, int row0, int rows,
+                 int channels, int kernel) {
+    uint64_t cd = (uint64_t)channels, ck = (uint64_t)kernel, end = (uint64_t)row0 + (uint64_t)rows;
+    if (rows < 1 || row0 < 0 || channels < 1 || kernel < 2 || !q36_fits(x, end * cd * F4) ||
+        !q36_fits(w, cd * ck * F4) || !q36_fits(ring, cd * (ck - 1) * F4) || !q36_fits(y, end * cd * F4) ||
+        (snap && !q36_fits(snap, cd * (ck - 1) * F4))) return 0;
     @autoreleasepool {
         q38_args a = {0};
-        a.n = (uint32_t)channels; a.k0 = (uint32_t)kernel;
+        a.n = (uint32_t)channels; a.k0 = (uint32_t)kernel; a.rows = (uint32_t)rows; a.flags = snap ? 1u : 0u;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_DN_CONV);
-        q36_bind(e, x, 0); q36_bind(e, w, 1); q36_bind(e, ring, 2); q36_bind(e, y, 3);
+        q36_bind_at(e, x, (uint64_t)row0 * cd * F4, 0); q36_bind(e, w, 1); q36_bind(e, ring, 2);
+        q36_bind_at(e, y, (uint64_t)row0 * cd * F4, 3);
         [e setBytes:&a length:sizeof(a) atIndex:4];
+        q36_bind(e, snap ? snap : ring, 5);
         q36_threads(e, cd);
     }
     return 1;
 }
 
-int q38k_dn_rec(q36_tensor *out, q36_tensor *state, q36_tensor *x, q36_tensor *ab, q36_tensor *z, q36_tensor *alog,
-                q36_tensor *dt, q36_tensor *norm, int vheads, int kheads, int kdim, int vdim, int tiled, int a_direct,
-                float eps) {
-    uint64_t VH = (uint64_t)vheads, KD = (uint64_t)kdim, VD = (uint64_t)vdim;
-    if (vheads < 1 || kheads < 1 || vheads % kheads || kdim < 1 || kdim > 512 || vdim < 1 || vdim > 512 ||
-        (vdim & (vdim - 1)) || !q36_fits(x, (2 * (uint64_t)kheads * KD + VH * VD) * F4) ||
-        !q36_fits(ab, 2 * VH * F4) || !q36_fits(z, VH * VD * F4) || !q36_fits(alog, VH * F4) ||
+int q38k_dn_rec(q36_tensor *out, q36_tensor *state, q36_tensor *x, q36_tensor *b, q36_tensor *av, q36_tensor *z,
+                q36_tensor *alog, q36_tensor *dt, q36_tensor *norm, q36_tensor *snap, int row0, int rows, int vheads,
+                int kheads, int kdim, int vdim, int tiled, int a_direct, float eps) {
+    uint64_t VH = (uint64_t)vheads, KD = (uint64_t)kdim, VD = (uint64_t)vdim, end = (uint64_t)row0 + (uint64_t)rows;
+    uint64_t CD = 2 * (uint64_t)kheads * KD + VH * VD;
+    if (rows < 1 || row0 < 0 || vheads < 1 || kheads < 1 || vheads % kheads || kdim < 1 || kdim > 512 || vdim < 1 ||
+        vdim > 512 || (vdim & (vdim - 1)) || !q36_fits(x, end * CD * F4) || !q36_fits(b, end * VH * F4) ||
+        !q36_fits(av, end * VH * F4) || !q36_fits(z, end * VH * VD * F4) || !q36_fits(alog, VH * F4) ||
         !q36_fits(dt, VH * F4) || !q36_fits(norm, VD * F4) || !q36_fits(state, VH * KD * VD * F4) ||
-        !q36_fits(out, VH * VD * F4)) return 0;
+        !q36_fits(out, end * VH * VD * F4) || (snap && !q36_fits(snap, VH * KD * VD * F4))) return 0;
     @autoreleasepool {
         double one_e6 = 1e-6;   /* the CPU's sums of squares start at the double 1e-6 */
         q38_args a = {0};
         a.heads = (uint32_t)vheads; a.kv = (uint32_t)kheads; a.k0 = (uint32_t)kdim; a.dim = (uint32_t)vdim;
-        a.flags = (tiled ? 1u : 0u) | (a_direct ? 2u : 0u); a.eps = eps;
+        a.flags = (tiled ? 1u : 0u) | (a_direct ? 2u : 0u) | (snap ? 4u : 0u); a.eps = eps; a.rows = (uint32_t)rows;
         a.c1 = (float)one_e6; a.c2 = (float)(one_e6 - (double)a.c1);
+        uint64_t hv = (uint64_t)row0 * VH * F4, vv = (uint64_t)row0 * VH * VD * F4;
+        /* a fast prompt's rows: the state in registers (q38_dn_rec_tile: 64 columns a group of 256), the
+         * gated norm after (q38_dn_gnorm) */
+        if (!g_exact && rows > 8 && !snap && kdim % 4 == 0 && kdim / 4 <= 32 && vdim % 64 == 0 &&
+            g_pipe[K_Q38_DN_REC_TILE].maxTotalThreadsPerThreadgroup >= 256) {
+            id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_DN_REC_TILE);
+            q36_bind_at(e, x, (uint64_t)row0 * CD * F4, 0); q36_bind_at(e, b, hv, 1); q36_bind(e, alog, 3);
+            q36_bind(e, dt, 4); q36_bind(e, state, 6); q36_bind_at(e, out, vv, 7);
+            [e setBytes:&a length:sizeof(a) atIndex:8];
+            q36_bind_at(e, av, hv, 9);
+            q38_tg(e, VH * (VD / 64), 256);
+            e = q36_encoder(K_Q38_DN_GNORM);
+            q36_bind_at(e, out, vv, 0); q36_bind_at(e, z, vv, 1); q36_bind(e, norm, 2);
+            [e setBytes:&a length:sizeof(a) atIndex:3];
+            q38_tg(e, (uint64_t)rows * VH, 256);
+            return 1;
+        }
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_DN_REC);
-        q36_bind(e, x, 0); q36_bind(e, ab, 1); q36_bind(e, z, 2); q36_bind(e, alog, 3); q36_bind(e, dt, 4);
-        q36_bind(e, norm, 5); q36_bind(e, state, 6); q36_bind(e, out, 7);
+        q36_bind_at(e, x, (uint64_t)row0 * CD * F4, 0); q36_bind_at(e, b, hv, 1); q36_bind_at(e, z, vv, 2);
+        q36_bind(e, alog, 3); q36_bind(e, dt, 4); q36_bind(e, norm, 5); q36_bind(e, state, 6);
+        q36_bind_at(e, out, vv, 7);
         [e setBytes:&a length:sizeof(a) atIndex:8];
+        q36_bind_at(e, av, hv, 9); q36_bind(e, snap ? snap : state, 10);
         q38_tg(e, VH, VD);
     }
     return 1;
 }
 
 int q38k_ple_gate(q36_tensor *gated, q36_tensor *normv, q36_tensor *kn, q36_tensor *qn, q36_tensor *keys,
-                  q36_tensor *hyper, q36_tensor *value, q36_tensor *nk, q36_tensor *nq, q36_tensor *ncv, int streams,
-                  int hidden, float eps) {
-    uint64_t W = (uint64_t)streams * hidden;
-    if (streams < 1 || hidden < 1 || !q36_fits(keys, W * F4) || !q36_fits(hyper, W * F4) ||
-        !q36_fits(value, hidden * F4) || !q36_fits(nk, W * F4) || !q36_fits(nq, W * F4) || !q36_fits(ncv, W * F4) ||
-        !q36_fits(gated, W * F4) || !q36_fits(normv, W * F4) || !q36_fits(kn, W * F4) || !q36_fits(qn, W * F4) ||
-        (kn->offset | qn->offset) % 16) return 0;
+                  q36_tensor *hyper, q36_tensor *value, q36_tensor *nk, q36_tensor *nq, q36_tensor *ncv, int rows,
+                  int streams, int hidden, float eps) {
+    uint64_t W = (uint64_t)streams * hidden, R = (uint64_t)rows;
+    if (rows < 1 || streams < 1 || hidden < 1 || !q36_fits(keys, R * W * F4) || !q36_fits(hyper, R * W * F4) ||
+        !q36_fits(value, R * hidden * F4) || !q36_fits(nk, W * F4) || !q36_fits(nq, W * F4) || !q36_fits(ncv, W * F4) ||
+        !q36_fits(gated, R * W * F4) || !q36_fits(normv, R * W * F4) || !q36_fits(kn, R * W * F4) ||
+        !q36_fits(qn, R * W * F4) || (kn->offset | qn->offset) % 16 || hidden % 4) return 0;
     @autoreleasepool {
         q38_args a = {0};
-        a.n = (uint32_t)hidden; a.eps = eps;
+        a.n = (uint32_t)hidden; a.k0 = (uint32_t)streams; a.eps = eps;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_PLE_GATE);
         q36_bind(e, keys, 0); q36_bind(e, hyper, 1); q36_bind(e, value, 2); q36_bind(e, nk, 3); q36_bind(e, nq, 4);
         q36_bind(e, ncv, 5); q36_bind(e, gated, 6); q36_bind(e, normv, 7); q36_bind(e, kn, 8); q36_bind(e, qn, 9);
         [e setBytes:&a length:sizeof(a) atIndex:10];
-        q38_tg(e, (uint64_t)streams, 256);
+        q38_tg(e, R * (uint64_t)streams, 256);
     }
     return 1;
 }
 
 int q38k_ple_conv(q36_tensor *hyper, q36_tensor *ring, q36_tensor *gated, q36_tensor *normv, q36_tensor *conv,
-                  int width, int kernel, int ngram) {
-    uint64_t W = (uint64_t)width, SL = (uint64_t)(kernel - 1) * (uint64_t)ngram;
-    if (width < 1 || kernel < 2 || ngram < 1 || !q36_fits(gated, W * F4) || !q36_fits(normv, W * F4) ||
-        !q36_fits(conv, W * kernel * F4) || !q36_fits(ring, W * SL * F4) || !q36_fits(hyper, W * F4)) return 0;
+                  q36_tensor *snap, int row0, int rows, int width, int kernel, int ngram) {
+    uint64_t W = (uint64_t)width, SL = (uint64_t)(kernel - 1) * (uint64_t)ngram, end = (uint64_t)row0 + (uint64_t)rows;
+    if (rows < 1 || row0 < 0 || width < 1 || kernel < 2 || ngram < 1 || !q36_fits(gated, end * W * F4) ||
+        !q36_fits(normv, end * W * F4) || !q36_fits(conv, W * kernel * F4) || !q36_fits(ring, W * SL * F4) ||
+        !q36_fits(hyper, end * W * F4) || (snap && !q36_fits(snap, W * SL * F4))) return 0;
     @autoreleasepool {
         q38_args a = {0};
         a.n = (uint32_t)width; a.k0 = (uint32_t)kernel; a.k1 = (uint32_t)ngram; a.k2 = (uint32_t)SL;
+        a.rows = (uint32_t)rows; a.flags = snap ? 1u : 0u;
+        uint64_t at = (uint64_t)row0 * W * F4;
         id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_PLE_CONV);
-        q36_bind(e, gated, 0); q36_bind(e, normv, 1); q36_bind(e, conv, 2); q36_bind(e, ring, 3);
-        q36_bind(e, hyper, 4);
+        q36_bind_at(e, gated, at, 0); q36_bind_at(e, normv, at, 1); q36_bind(e, conv, 2); q36_bind(e, ring, 3);
+        q36_bind_at(e, hyper, at, 4);
         [e setBytes:&a length:sizeof(a) atIndex:5];
+        q36_bind(e, snap ? snap : ring, 6);
         q36_threads(e, W);
     }
     return 1;
