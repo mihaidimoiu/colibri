@@ -165,13 +165,15 @@ kernel void q36_rmsnorm_wide(device const uint *q36_gate [[buffer(30)]],
 
 // y[row][o] = sc[o] * sum_i q[o][i] * x[row][i]. One SIMD group per output.
 // Also the lm_head projection (rows = 1).
-kernel void q36_dot_i8(device const char *q [[buffer(0)]],
+kernel void q36_dot_i8(device const uint *q36_gate [[buffer(30)]],
+                       device const char *q [[buffer(0)]],
                        device const float *sc [[buffer(1)]],
                        device const float *x [[buffer(2)]],
                        device float *y [[buffer(3)]],
                        constant q36_dense_args &p [[buffer(4)]],
                        uint z [[threadgroup_position_in_grid]],
                        ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (z >= p.rows * p.out) return;
     uint row = z / p.out, o = z % p.out;
     float acc = 0;
@@ -219,13 +221,15 @@ kernel void q36_dot_i8_r4(device const uint *q36_gate [[buffer(30)]],
 // weight once and runs every row's chains, each row's in the order q36_dot_i8_r4 runs it (same lanes, same FMA
 // chain, same simd_sum and scale), so every row gets a one-row step's bits while the weights are read once
 // instead of once per row.
-kernel void q36_dot_i8_r4_rows(device const char *q [[buffer(0)]],
+kernel void q36_dot_i8_r4_rows(device const uint *q36_gate [[buffer(30)]],
+                               device const char *q [[buffer(0)]],
                                device const float *sc [[buffer(1)]],
                                device const float *x [[buffer(2)]],
                                device float *y [[buffer(3)]],
                                constant q36_dense_args &p [[buffer(4)]],
                                uint z [[threadgroup_position_in_grid]],
                                ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     uint o = z * 4;
     if (o >= p.out) return;
     device const char *q0 = q + ulong(o) * p.in;
@@ -254,13 +258,15 @@ kernel void q36_dot_i8_r4_rows(device const char *q [[buffer(0)]],
 
 // q36_dot_i8_vec4 for a small batch (2..8 rows): each output's weights loaded once for every row, each row's
 // float4 chain and reduction as q36_dot_i8_vec4 runs them (the same bits as one-row fast steps).
-kernel void q36_dot_i8_vec4_rows(device const char *q [[buffer(0)]],
+kernel void q36_dot_i8_vec4_rows(device const uint *q36_gate [[buffer(30)]],
+                                 device const char *q [[buffer(0)]],
                                  device const float *sc [[buffer(1)]],
                                  device const float *x [[buffer(2)]],
                                  device float *y [[buffer(3)]],
                                  constant q36_dense_args &p [[buffer(4)]],
                                  uint z [[threadgroup_position_in_grid]],
                                  ushort lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a chained step after a miss (q36_gpu_gate)
     if (z >= p.out) return;
     device const char *qr = q + ulong(z) * p.in;
     float4 acc[8];
@@ -336,10 +342,14 @@ void q36_dot_i8_r8_rows_n(device const char *q, device const float *sc, device c
 }
 
 #define Q36_DOT_ROWS(name, body, R)                                                                              \
-    kernel void name##R(device const char *q [[buffer(0)]], device const float *sc [[buffer(1)]],               \
+    kernel void name##R(device const uint *q36_gate [[buffer(30)]],                                           \
+                        device const char *q [[buffer(0)]], device const float *sc [[buffer(1)]],               \
                         device const float *x [[buffer(2)]], device float *y [[buffer(3)]],                     \
                         constant q36_dense_args &p [[buffer(4)]], uint z [[threadgroup_position_in_grid]],      \
-                        ushort lane [[thread_index_in_simdgroup]]) { body<R>(q, sc, x, y, p, z, lane); }
+                        ushort lane [[thread_index_in_simdgroup]]) {                                            \
+        if (q36_gate[0]) return;                /* a chained step after a miss (q36_gpu_gate) */               \
+        body<R>(q, sc, x, y, p, z, lane);                                                                       \
+    }
 Q36_DOT_ROWS(q36_dot_i8_vec4_rows, q36_dot_i8_vec4_rows_n, 2)
 Q36_DOT_ROWS(q36_dot_i8_vec4_rows, q36_dot_i8_vec4_rows_n, 3)
 Q36_DOT_ROWS(q36_dot_i8_vec4_rows, q36_dot_i8_vec4_rows_n, 4)
@@ -3757,12 +3767,14 @@ inline q38_df q38_tg_sumsq_tg(threadgroup const float *v, uint n, uint tid, uint
 // q38_rms0 (mode 0: x * r * (1 + w)) or a plain weight (mode 1: x * r * w), row r of
 // `rows`: x at r * in, y at r * out, w at (r % k1) * k0 (k1 = 0: r * k0; k0 = 0: one weight for
 // every row). n elements a row. A threadgroup of 256 per row; y may be x.
-kernel void q38_rmsnorm(device const float *x [[buffer(0)]],
+kernel void q38_rmsnorm(device const uint *q36_gate [[buffer(30)]],
+                        device const float *x [[buffer(0)]],
                         device const float *w [[buffer(1)]],
                         device float *y [[buffer(2)]],
                         constant q38_args &p [[buffer(3)]],
                         uint row [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup q38_df part[256];
     device const float *xr = x + ulong(row) * p.in;
     device float *yr = y + ulong(row) * p.out;
@@ -3777,11 +3789,13 @@ kernel void q38_rmsnorm(device const float *x [[buffer(0)]],
 
 // Element-wise. mode 0: y = silu(x / c0) (the HC read's low rank); 1: y = 2 sigmoid(x / c0)
 // (its inject weights); 2: y = silu(x) * z (a SwiGLU: q38_silu(g) * u).
-kernel void q38_ew(device const float *x [[buffer(0)]],
+kernel void q38_ew(device const uint *q36_gate [[buffer(30)]],
+                   device const float *x [[buffer(0)]],
                    device const float *z [[buffer(1)]],
                    device float *y [[buffer(2)]],
                    constant q38_args &p [[buffer(3)]],
                    uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     if (i >= p.n) return;
     float v = x[i];
     if (p.mode == 0) y[i] = q38_silu(v / p.c0);
@@ -3792,11 +3806,13 @@ kernel void q38_ew(device const float *x [[buffer(0)]],
 // q38_gr_read's mix: mixed[d] = (sum_b sigmoid(mix[b H + d]) * norm[b H + d]) / C, the sum
 // contracted as the CPU's `v += sigmoid(..) * norm[..]`. n = H, k0 = C; `rows` rows (mix and norm C H
 // apart, mixed H).
-kernel void q38_hc_mix(device const float *mix [[buffer(0)]],
+kernel void q38_hc_mix(device const uint *q36_gate [[buffer(30)]],
+                       device const float *mix [[buffer(0)]],
                        device const float *norm [[buffer(1)]],
                        device float *mixed [[buffer(2)]],
                        constant q38_args &p [[buffer(3)]],
                        uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     if (i >= p.n * p.rows) return;
     const uint r = i / p.n, d = i % p.n;
     device const float *mr = mix + ulong(r) * p.k0 * p.n, *nr = norm + ulong(r) * p.k0 * p.n;
@@ -3811,7 +3827,8 @@ kernel void q38_hc_mix(device const float *mix [[buffer(0)]],
 // mode bit 1: block is the routed experts' outputs (k1 rows of n, y) and their gates (w), summed in rank
 // order as the CPU's MoE sums them (ys = 0, then ys += w_k y_k contracted)
 // `rows` rows: hyper C H apart, inject C, block H (mode 2: k1 H, w k1), shared H, g 1.
-kernel void q38_hc_apply(device float *hyper [[buffer(0)]],
+kernel void q38_hc_apply(device const uint *q36_gate [[buffer(30)]],
+                         device float *hyper [[buffer(0)]],
                          device const float *inject [[buffer(1)]],
                          device const float *block [[buffer(2)]],
                          device const float *shared [[buffer(3)]],
@@ -3819,6 +3836,7 @@ kernel void q38_hc_apply(device float *hyper [[buffer(0)]],
                          constant q38_args &p [[buffer(5)]],
                          device const float *w [[buffer(6)]],
                          uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     const uint W = p.n * p.k0;
     if (i >= W * p.rows) return;
     const uint r = i / W, j = i % W, b = j / p.n, d = j % p.n;
@@ -3838,12 +3856,14 @@ kernel void q38_hc_apply(device float *hyper [[buffer(0)]],
 // y[o] = sum_i w[o][i] x[i] for a float matrix, as q38_matmul's loop: each product rounded,
 // added in input order (the CPU vectorizes the products and keeps the additions in order).
 // A thread per (row, output). in, out, rows.
-kernel void q38_dot_f32_seq(device const float *w [[buffer(0)]],
+kernel void q38_dot_f32_seq(device const uint *q36_gate [[buffer(30)]],
+                            device const float *w [[buffer(0)]],
                             device const float *x [[buffer(1)]],
                             device float *y [[buffer(2)]],
                             constant q38_args &p [[buffer(3)]],
                             uint t [[thread_position_in_grid]]) {
 #pragma clang fp contract(off)
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     if (t >= p.out * p.rows) return;
     const uint o = t % p.out;
     device const float *wr = w + ulong(o) * p.in, *xr = x + ulong(t / p.out) * p.in;
@@ -3869,7 +3889,8 @@ inline void q38_rope_tg(threadgroup float *x, device const float *rot, uint hr, 
 // it (q38_rope) into qo[g dim]; group heads + h does the key head h (kn) and writes key and
 // value h into the caches at row pos (kc, vc: [kv][cap][dim]), rounded to float16 when
 // flags & 1 (q38_kv16). 256 threads a group; dim <= 512.
-kernel void q38_attn_prep(device const float *q [[buffer(0)]],
+kernel void q38_attn_prep(device const uint *q36_gate [[buffer(30)]],
+                          device const float *q [[buffer(0)]],
                           device const float *k [[buffer(1)]],
                           device const float *v [[buffer(2)]],
                           device const float *qn [[buffer(3)]],
@@ -3881,6 +3902,7 @@ kernel void q38_attn_prep(device const float *q [[buffer(0)]],
                           constant q38_args &p [[buffer(9)]],
                           uint g [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup q38_df part[256];
     threadgroup float t[512];
     // `rows` rows at positions pos, pos + 1, ...: q 2 heads dim apart, k and v kv dim, rot 2 rhalf, qo
@@ -3960,7 +3982,8 @@ inline uint q38_attn_rows(constant q38_args &p, uint row, thread bool &listed) {
     listed = blocks > p.out;
     return listed ? p.out * R + visible - blocks * R : visible;
 }
-kernel void q38_attn_scores(device const float *qo [[buffer(0)]],
+kernel void q38_attn_scores(device const uint *q36_gate [[buffer(30)]],
+                            device const float *qo [[buffer(0)]],
                             device const float *kc [[buffer(1)]],
                             device const int *sel [[buffer(2)]],
                             device float *sc [[buffer(3)]],
@@ -3968,6 +3991,7 @@ kernel void q38_attn_scores(device const float *qo [[buffer(0)]],
                             uint2 gp [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
 #pragma clang fp contract(off)
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     const uint QH = p.heads, D = p.dim, row = gp.y, i = gp.x * 256 + tid;
     bool listed;
     const uint n = q38_attn_rows(p, row, listed);
@@ -3977,10 +4001,12 @@ kernel void q38_attn_scores(device const float *qo [[buffer(0)]],
     float a = q38_dot8_dev(qo + (ulong(row) * QH + h) * D, kc + (ulong(kvh) * p.cap + at) * D, D);
     sc[(ulong(row) * QH + h) * p.k0 + t] = a / sqrt(float(D));
 }
-kernel void q38_attn_softmax(device float *sc [[buffer(0)]],
+kernel void q38_attn_softmax(device const uint *q36_gate [[buffer(30)]],
+                             device float *sc [[buffer(0)]],
                              constant q38_args &p [[buffer(1)]],
                              uint2 gp [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup float red[256];
     bool listed;
     const uint n = q38_attn_rows(p, gp.y, listed);
@@ -4010,13 +4036,15 @@ kernel void q38_attn_softmax(device float *sc [[buffer(0)]],
     const float den = red[0];
     for (uint t = tid; t < n; t += 256) s[t] = s[t] / den;
 }
-kernel void q38_attn_values(device const float *sc [[buffer(0)]],
+kernel void q38_attn_values(device const uint *q36_gate [[buffer(30)]],
+                            device const float *sc [[buffer(0)]],
                             device const float *vc [[buffer(1)]],
                             device const int *sel [[buffer(2)]],
                             device float *part [[buffer(3)]],
                             constant q38_args &p [[buffer(4)]],
                             uint2 gp [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup float ws[16 * 64];   // the group's weights of the chunk's rows: [g][t - t0]
     threadgroup uint rows[64];
     const uint QH = p.heads, KV = p.kv, D = p.dim, G = QH / KV, CH = p.k1, row = gp.y;
@@ -4041,12 +4069,14 @@ kernel void q38_attn_values(device const float *sc [[buffer(0)]],
         pr[(ulong(c) * QH + kvh * G + g) * D + d] = acc;
     }
 }
-kernel void q38_attn_combine(device const float *part [[buffer(0)]],
+kernel void q38_attn_combine(device const uint *q36_gate [[buffer(30)]],
+                             device const float *part [[buffer(0)]],
                              device const float *q [[buffer(1)]],
                              device float *out [[buffer(2)]],
                              constant q38_args &p [[buffer(3)]],
                              uint2 gp [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     const uint QH = p.heads, D = p.dim, row = gp.y, i = gp.x * 256 + tid;
     if (i >= QH * D) return;
     bool listed;
@@ -4063,7 +4093,8 @@ kernel void q38_attn_combine(device const float *part [[buffer(0)]],
 // k0 normalizes index query head g of ip (q38_rms0 with w) and turns it (q38_rope at the row's
 // position: rot, rhalf) into iq[g dim]; group k0 copies the raw index key (ip's row k0) into the
 // key cache ik at row pos. dim <= 512, 256 threads a group.
-kernel void q38_idx_prep(device const float *ip [[buffer(0)]],
+kernel void q38_idx_prep(device const uint *q36_gate [[buffer(30)]],
+                         device const float *ip [[buffer(0)]],
                          device const float *w [[buffer(1)]],
                          device const float *rot [[buffer(2)]],
                          device float *iq [[buffer(3)]],
@@ -4071,6 +4102,7 @@ kernel void q38_idx_prep(device const float *ip [[buffer(0)]],
                          constant q38_args &p [[buffer(5)]],
                          uint g0 [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup q38_df part[256];
     threadgroup float t[512];
     // `rows` rows at positions pos, pos + 1, ...: k0 + 1 - k1 groups a row; ip (k0 + 1) dim apart, iq
@@ -4095,13 +4127,15 @@ kernel void q38_idx_prep(device const float *ip [[buffer(0)]],
 // keys in ik (pool[d] += raw[d] / R in row order, from 0), q38_rms0 with w, q38_rope at the
 // block's first position (rot: rows of rhalf (cos, sin) pairs by block), into pk[b dim]. A
 // block's key depends on its own rows only: the caller keeps them and makes each once.
-kernel void q38_qsa_pool(device const float *ik [[buffer(0)]],
+kernel void q38_qsa_pool(device const uint *q36_gate [[buffer(30)]],
+                         device const float *ik [[buffer(0)]],
                          device const float *w [[buffer(1)]],
                          device const float *rot [[buffer(2)]],
                          device float *pk [[buffer(3)]],
                          constant q38_args &p [[buffer(4)]],
                          uint g [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup q38_df part[256];
     threadgroup float t[512];
     const uint D = p.dim, R = p.k0, b = p.k1 + g;
@@ -4126,13 +4160,15 @@ kernel void q38_qsa_pool(device const float *ik [[buffer(0)]],
 // block b of the row's: sum over the k0 index heads of max(0, q38_dot8(iq_h, pk_b)), over c0
 // (sqrtf(dim), the host's), into sc[b] (a row's iq k0 dim apart, its scores out); the CPU's
 // operations in its order, so its bits. k0 dim <= 4096; 256 threads a group.
-kernel void q38_qsa_score(device const float *iq [[buffer(0)]],
+kernel void q38_qsa_score(device const uint *q36_gate [[buffer(30)]],
+                          device const float *iq [[buffer(0)]],
                           device const float *pk [[buffer(1)]],
                           device float *sc [[buffer(2)]],
                           constant q38_args &p [[buffer(3)]],
                           uint2 gp [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
 #pragma clang fp contract(off)
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup float qs[4096];
     const uint D = p.dim, IQ = p.k0, row = gp.y, n = (p.pos + row + 1) / p.in, b = gp.x * 256 + tid;
     if (n <= p.k1 || gp.x * 256 >= n) return;   // the whole threadgroup
@@ -4180,11 +4216,13 @@ inline uint q38_scan256(uint v, uint tid, threadgroup uint *s) {
 // how many of the blocks with that score are taken (scores are never negative: their bits order like
 // the numbers); prefix sums over the threads then give each block taken its place (chain_qsa.comp's
 // mode 2).
-kernel void q38_qsa_select(device const float *sc [[buffer(0)]],
+kernel void q38_qsa_select(device const uint *q36_gate [[buffer(30)]],
+                           device const float *sc [[buffer(0)]],
                            device int *sel [[buffer(1)]],
                            constant q38_args &p [[buffer(2)]],
                            uint row [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup atomic_uint hist[256];
     threadgroup uint sums[256];
     threadgroup uint picked[2];
@@ -4239,13 +4277,15 @@ kernel void q38_qsa_select(device const float *sc [[buffer(0)]],
 // the newest input times the last tap, the history's taps added (contracted), SiLU; the history
 // moves on by one a row. flags & 1: the history after the last row copied to snap too (a verify's
 // copy). n = conv channels, k0 = kernel size.
-kernel void q38_dn_conv(device const float *x [[buffer(0)]],
+kernel void q38_dn_conv(device const uint *q36_gate [[buffer(30)]],
+                        device const float *x [[buffer(0)]],
                         device const float *w [[buffer(1)]],
                         device float *ring [[buffer(2)]],
                         device float *y [[buffer(3)]],
                         constant q38_args &p [[buffer(4)]],
                         device float *snap [[buffer(5)]],
                         uint d [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     if (d >= p.n) return;
     const uint CK = p.k0;
     device const float *wd = w + ulong(d) * CK;
@@ -4269,7 +4309,8 @@ kernel void q38_dn_conv(device const float *x [[buffer(0)]],
 // then the gated norm (q38_rmsg: plain weight, sigmoid gate). flags & 4: the state after the last
 // row copied to snap too (a verify's copy). heads = value heads, kv = key heads, k0 = key dim, dim =
 // value dim (both <= 512, the threadgroup a power of two).
-kernel void q38_dn_rec(device const float *x [[buffer(0)]],
+kernel void q38_dn_rec(device const uint *q36_gate [[buffer(30)]],
+                       device const float *x [[buffer(0)]],
                        device const float *bb [[buffer(1)]],
                        device const float *z [[buffer(2)]],
                        device const float *alog [[buffer(3)]],
@@ -4283,6 +4324,7 @@ kernel void q38_dn_rec(device const float *x [[buffer(0)]],
                        uint h [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]],
                        uint nt [[threads_per_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup q38_df part[512];
     threadgroup float qs[512], ks[512], cur_t[512];
     const uint VH = p.heads, KH = p.kv, KD = p.k0, VD = p.dim, K = KH * KD, CD = 2 * K + VH * VD;
@@ -4337,7 +4379,8 @@ kernel void q38_dn_rec(device const float *x [[buffer(0)]],
 // in four parts added in order, the sums of squares in simd groups: another order than the CPU's, as
 // every fast kernel's. Into out goes each row's column before the gated norm (q38_dn_gnorm makes it).
 // The fields and buffers q38_dn_rec's (no snap); the grid's x is head x (dim / 64).
-kernel void q38_dn_rec_tile(device const float *x [[buffer(0)]],
+kernel void q38_dn_rec_tile(device const uint *q36_gate [[buffer(30)]],
+                            device const float *x [[buffer(0)]],
                             device const float *bb [[buffer(1)]],
                             device const float *alog [[buffer(3)]],
                             device const float *dt [[buffer(4)]],
@@ -4349,6 +4392,7 @@ kernel void q38_dn_rec_tile(device const float *x [[buffer(0)]],
                             uint tid [[thread_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup float qs[512], ks[512], red[256], sq[16];
     const uint VH = p.heads, KH = p.kv, KD = p.k0, VD = p.dim, K = KH * KD, CD = 2 * K + VH * VD;
     const uint blocks = VD / 64, h = g / blocks, v = (g % blocks) * 64 + tid % 64, part = tid / 64;
@@ -4393,7 +4437,8 @@ kernel void q38_dn_rec_tile(device const float *x [[buffer(0)]],
 
 // q38_dn_rec_tile's rows' gated norm (q38_rmsg: plain weight, sigmoid gate), in place: a threadgroup of
 // 256 per (row, head); the sum of squares in simd groups (fast mode). heads, dim, eps; rows x heads groups.
-kernel void q38_dn_gnorm(device float *out [[buffer(0)]],
+kernel void q38_dn_gnorm(device const uint *q36_gate [[buffer(30)]],
+                         device float *out [[buffer(0)]],
                          device const float *z [[buffer(1)]],
                          device const float *nw [[buffer(2)]],
                          constant q38_args &p [[buffer(3)]],
@@ -4401,6 +4446,7 @@ kernel void q38_dn_gnorm(device float *out [[buffer(0)]],
                          uint tid [[thread_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup float sq[8];
     const uint VD = p.dim;
     device float *o = out + ulong(g) * VD;
@@ -4420,7 +4466,8 @@ kernel void q38_dn_gnorm(device float *out [[buffer(0)]],
 // C H apart, of value H): the key and the stream normalized (q38_rms0 with norm_key, norm_query, into kn
 // and qn), their dot product in order over sqrt(H), g = sigmoid(sign * sqrt(max(|dot|, 1e-6))), gated
 // = g * value, and gated normalized (norm_conv) into normv. n = H, k0 = C.
-kernel void q38_ple_gate(device const float *keys [[buffer(0)]],
+kernel void q38_ple_gate(device const uint *q36_gate [[buffer(30)]],
+                         device const float *keys [[buffer(0)]],
                          device const float *hyper [[buffer(1)]],
                          device const float *value [[buffer(2)]],
                          device const float *nk [[buffer(3)]],
@@ -4433,6 +4480,7 @@ kernel void q38_ple_gate(device const float *keys [[buffer(0)]],
                          constant q38_args &p [[buffer(10)]],
                          uint g [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     threadgroup q38_df part[256];
     threadgroup float gsh[1];
     const uint H = p.n, b = g % p.k0, row = g / p.k0;
@@ -4471,7 +4519,8 @@ kernel void q38_ple_gate(device const float *keys [[buffer(0)]],
 // added (contracted), SiLU, added to the gated row; the ring moves on by one a row and the streams get
 // the result (hyper += out). flags & 1: the ring after the last row copied to snap too (a verify's
 // copy). n = W, k0 = kernel size, k1 = n-gram size, k2 = the ring's cells a channel ((k0 - 1) k1).
-kernel void q38_ple_conv(device const float *gated [[buffer(0)]],
+kernel void q38_ple_conv(device const uint *q36_gate [[buffer(30)]],
+                         device const float *gated [[buffer(0)]],
                          device const float *normv [[buffer(1)]],
                          device const float *conv [[buffer(2)]],
                          device float *ring [[buffer(3)]],
@@ -4479,6 +4528,7 @@ kernel void q38_ple_conv(device const float *gated [[buffer(0)]],
                          constant q38_args &p [[buffer(5)]],
                          device float *snap [[buffer(6)]],
                          uint d [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
     if (d >= p.n) return;
     const uint K = p.k0, NG = p.k1, SL = p.k2;
     device const float *cw = conv + ulong(d) * K;
@@ -4494,4 +4544,420 @@ kernel void q38_ple_conv(device const float *gated [[buffer(0)]],
     }
     if (p.flags & 1u)
         for (uint k = 0; k < SL; k++) snap[ulong(d) * SL + k] = rg[k];
+}
+
+// ---- qwen38's routing on the GPU (a decode step ahead of its routers, qwen38_metal.h) ----------------
+// q38_route_row's arithmetic, bit for bit: the softmax's exponentials are the host's expf (Apple's libm on
+// arm64: a 128-entry table of 2^(i / 128) and a polynomial in doubles), its double sums and divisions
+// too, all in doubles emulated with integers (q38_sd: m 2^e, every operation rounded once, to nearest,
+// ties to even, as the CPU's). Checked against the host's expf on every negative float (and the
+// engine checks a sample at start, q38k_expf_check), and the sums and gates against the CPU's on 1.6e8
+// random cases (docs/qwen38-metal.md).
+// The table: T[i] = bits(2^(i / 128)) - (i << 45), as libm keeps it.
+constant ulong q38_exp_tab[128] = {
+    0x3ff0000000000000ul, 0x3feff63da9fb3335ul, 0x3fefec9a3e778061ul, 0x3fefe315e86e7f85ul,
+    0x3fefd9b0d3158574ul, 0x3fefd06b29ddf6deul, 0x3fefc74518759bc8ul, 0x3fefbe3ecac6f383ul,
+    0x3fefb5586cf9890ful, 0x3fefac922b7247f7ul, 0x3fefa3ec32d3d1a2ul, 0x3fef9b66affed31bul,
+    0x3fef9301d0125b51ul, 0x3fef8abdc06c31ccul, 0x3fef829aaea92de0ul, 0x3fef7a98c8a58e51ul,
+    0x3fef72b83c7d517bul, 0x3fef6af9388c8deaul, 0x3fef635beb6fcb75ul, 0x3fef5be084045cd4ul,
+    0x3fef54873168b9aaul, 0x3fef4d5022fcd91dul, 0x3fef463b88628cd6ul, 0x3fef3f49917ddc96ul,
+    0x3fef387a6e756238ul, 0x3fef31ce4fb2a63ful, 0x3fef2b4565e27cddul, 0x3fef24dfe1f56381ul,
+    0x3fef1e9df51fdee1ul, 0x3fef187fd0dad990ul, 0x3fef1285a6e4030bul, 0x3fef0cafa93e2f56ul,
+    0x3fef06fe0a31b715ul, 0x3fef0170fc4cd831ul, 0x3feefc08b26416fful, 0x3feef6c55f929ff1ul,
+    0x3feef1a7373aa9cbul, 0x3feeecae6d05d866ul, 0x3feee7db34e59ff7ul, 0x3feee32dc313a8e5ul,
+    0x3feedea64c123422ul, 0x3feeda4504ac801cul, 0x3feed60a21f72e2aul, 0x3feed1f5d950a897ul,
+    0x3feece086061892dul, 0x3feeca41ed1d0057ul, 0x3feec6a2b5c13cd0ul, 0x3feec32af0d7d3deul,
+    0x3feebfdad5362a27ul, 0x3feebcb299fddd0dul, 0x3feeb9b2769d2ca7ul, 0x3feeb6daa2cf6642ul,
+    0x3feeb42b569d4f82ul, 0x3feeb1a4ca5d920ful, 0x3feeaf4736b527daul, 0x3feead12d497c7fdul,
+    0x3feeab07dd485429ul, 0x3feea9268a5946b7ul, 0x3feea76f15ad2148ul, 0x3feea5e1b976dc09ul,
+    0x3feea47eb03a5585ul, 0x3feea34634ccc320ul, 0x3feea23882552225ul, 0x3feea155d44ca973ul,
+    0x3feea09e667f3bcdul, 0x3feea012750bdabful, 0x3fee9fb23c651a2ful, 0x3fee9f7df9519484ul,
+    0x3fee9f75e8ec5f74ul, 0x3fee9f9a48a58174ul, 0x3fee9feb564267c9ul, 0x3feea0694fde5d3ful,
+    0x3feea11473eb0187ul, 0x3feea1ed0130c132ul, 0x3feea2f336cf4e62ul, 0x3feea427543e1a12ul,
+    0x3feea589994cce13ul, 0x3feea71a4623c7adul, 0x3feea8d99b4492edul, 0x3feeaac7d98a6699ul,
+    0x3feeace5422aa0dbul, 0x3feeaf3216b5448cul, 0x3feeb1ae99157736ul, 0x3feeb45b0b91ffc6ul,
+    0x3feeb737b0cdc5e5ul, 0x3feeba44cbc8520ful, 0x3feebd829fde4e50ul, 0x3feec0f170ca07baul,
+    0x3feec49182a3f090ul, 0x3feec86319e32323ul, 0x3feecc667b5de565ul, 0x3feed09bec4a2d33ul,
+    0x3feed503b23e255dul, 0x3feed99e1330b358ul, 0x3feede6b5579fdbful, 0x3feee36bbfd3f37aul,
+    0x3feee89f995ad3adul, 0x3feeee07298db666ul, 0x3feef3a2b84f15fbul, 0x3feef9728de5593aul,
+    0x3feeff76f2fb5e47ul, 0x3fef05b030a1064aul, 0x3fef0c1e904bc1d2ul, 0x3fef12c25bd71e09ul,
+    0x3fef199bdd85529cul, 0x3fef20ab5fffd07aul, 0x3fef27f12e57d14bul, 0x3fef2f6d9406e7b5ul,
+    0x3fef3720dcef9069ul, 0x3fef3f0b555dc3faul, 0x3fef472d4a07897cul, 0x3fef4f87080d89f2ul,
+    0x3fef5818dcfba487ul, 0x3fef60e316c98398ul, 0x3fef69e603db3285ul, 0x3fef7321f301b460ul,
+    0x3fef7c97337b9b5ful, 0x3fef864614f5a129ul, 0x3fef902ee78b3ff6ul, 0x3fef9a51fbc74c83ul,
+    0x3fefa4afa2a490daul, 0x3fefaf482d8e67f1ul, 0x3fefba1bee615a27ul, 0x3fefc52b376bba97ul,
+    0x3fefd0765b6e4540ul, 0x3fefdbfdad9cbe14ul, 0x3fefe7c1819e90d8ul, 0x3feff3c22b8f71f1ul
+};
+struct q38_u2 { ulong hi, lo; };
+struct q38_sd { ulong m; int e; int neg; };     // m 2^e, m in [2^52, 2^53), or zero (m 0)
+inline int q38_u2_clz(struct q38_u2 x) { return x.hi ? clz(x.hi) : (x.lo ? 64 + clz(x.lo) : 128); }
+inline struct q38_u2 q38_u2_shl(struct q38_u2 x, int s) {           // 0 <= s < 128
+    struct q38_u2 r;
+    if (s == 0) return x;
+    if (s >= 64) { r.hi = x.lo << (s - 64); r.lo = 0; return r; }
+    r.hi = (x.hi << s) | (x.lo >> (64 - s)); r.lo = x.lo << s; return r;
+}
+inline struct q38_u2 q38_u2_shr(struct q38_u2 x, int s) {           // 0 <= s, any
+    struct q38_u2 r;
+    if (s == 0) return x;
+    if (s >= 128) { r.hi = 0; r.lo = 0; return r; }
+    if (s >= 64) { r.lo = x.hi >> (s - 64); r.hi = 0; return r; }
+    r.lo = (x.lo >> s) | (x.hi << (64 - s)); r.hi = x.hi >> s; return r;
+}
+inline int q38_u2_lt(struct q38_u2 a, struct q38_u2 b) { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo); }
+inline int q38_u2_eq(struct q38_u2 a, struct q38_u2 b) { return a.hi == b.hi && a.lo == b.lo; }
+inline struct q38_u2 q38_u2_add(struct q38_u2 a, struct q38_u2 b) {
+    struct q38_u2 r; r.lo = a.lo + b.lo; r.hi = a.hi + b.hi + (r.lo < a.lo ? 1ul : 0ul); return r;
+}
+inline struct q38_u2 q38_u2_sub(struct q38_u2 a, struct q38_u2 b) {
+    struct q38_u2 r; r.lo = a.lo - b.lo; r.hi = a.hi - b.hi - (a.lo < b.lo ? 1ul : 0ul); return r;
+}
+// the bits under s (s >= 1) of x, against hv of 2^s: -1 under, 0 at, 1 over
+inline int q38_u2_vs_half(struct q38_u2 x, int s) {
+    struct q38_u2 rem = q38_u2_sub(x, q38_u2_shl(q38_u2_shr(x, s), s));
+    struct q38_u2 one = {0ul, 1ul}, hv = q38_u2_shl(one, s - 1);
+    return q38_u2_lt(rem, hv) ? -1 : q38_u2_eq(rem, hv) ? 0 : 1;
+}
+// S 2^E (plus a part of a unit under S's last bit where sticky) rounded to 53 bits, to nearest, ties even
+inline struct q38_sd q38_sd_round(struct q38_u2 S, int E, int sticky, int neg) {
+    struct q38_sd r; r.neg = neg;
+    if (!S.hi && !S.lo) { r.m = 0; r.e = 0; return r; }
+    int t = 127 - q38_u2_clz(S), sh = t - 52;
+    if (sh <= 0) { r.m = S.lo << (-sh); r.e = E + sh; return r; }
+    ulong m = q38_u2_shr(S, sh).lo;
+    int h = q38_u2_vs_half(S, sh);
+    if (h > 0 || (h == 0 && (sticky || (m & 1ul)))) m++;
+    if (m == (1ul << 53)) { m >>= 1; sh++; }
+    r.m = m; r.e = E + sh; return r;
+}
+// fma(a, b, c) of finite doubles, rounded once
+inline struct q38_sd q38_sd_fma(struct q38_sd a, struct q38_sd b, struct q38_sd c) {
+    int pneg = a.neg != b.neg;
+    if (!a.m || !b.m) return c;
+    struct q38_u2 P; P.hi = mulhi(a.m, b.m); P.lo = a.m * b.m;
+    int lz = q38_u2_clz(P), pe = a.e + b.e - (lz - 2);
+    P = q38_u2_shl(P, lz - 2);                                      // [2^125, 2^126)
+    if (!c.m) return q38_sd_round(P, pe, 0, pneg);
+    struct q38_u2 C; C.hi = c.m << 9; C.lo = 0ul;                    // c.m 2^73: [2^125, 2^126)
+    int ce = c.e - 73;
+    struct q38_u2 X = P, Y = C; int ex = pe, ey = ce, xneg = pneg, yneg = c.neg;
+    if (ce > pe || (ce == pe && q38_u2_lt(P, C))) { X = C; Y = P; ex = ce; ey = pe; xneg = c.neg; yneg = pneg; }
+    int d = ex - ey, sticky = 0;
+    struct q38_u2 Ys = q38_u2_shr(Y, d);
+    if (d >= 128) sticky = Y.hi || Y.lo;
+    else if (d > 0) sticky = !q38_u2_eq(q38_u2_shl(Ys, d), Y);
+    struct q38_u2 S;
+    if (xneg == yneg) S = q38_u2_add(X, Ys);
+    else {
+        S = q38_u2_sub(X, Ys);
+        if (sticky) { struct q38_u2 one = {0ul, 1ul}; S = q38_u2_sub(S, one); }
+    }
+    return q38_sd_round(S, ex, sticky, xneg);
+}
+inline struct q38_sd q38_sd_of_bits(ulong b) {
+    struct q38_sd r; r.neg = (int)(b >> 63);
+    uint ex = (uint)((b >> 52) & 0x7fful);
+    r.m = (b & ((1ul << 52) - 1ul)) | (1ul << 52); r.e = (int)ex - 1075;   // normal doubles only
+    return r;
+}
+inline ulong q38_sd_bits(struct q38_sd x) {                          // a normal double's bits
+    return ((ulong)(x.neg ? 1 : 0) << 63) | ((ulong)(x.e + 1075) << 52) | (x.m - (1ul << 52));
+}
+inline struct q38_sd q38_sd_of_float(uint b) {
+    struct q38_sd r; r.neg = (int)(b >> 31);
+    uint ex = (b >> 23) & 0xffu, f = b & 0x7fffffu;
+    if (!ex && !f) { r.m = 0; r.e = 0; return r; }
+    ulong m = ex ? (ulong)(f | 0x800000u) : (ulong)f;
+    int e = ex ? (int)ex - 150 : -149;
+    int lz = clz(m) - 11;                                        // to bit 52
+    r.m = m << lz; r.e = e - lz; return r;
+}
+// a positive double rounded to float, to nearest, ties even (subnormals too): its bits
+inline uint q38_sd_float_bits(struct q38_sd x) {
+    if (!x.m) return 0u;
+    int top = x.e + 52, g = top - 23 > -149 ? top - 23 : -149, sh = g - x.e;
+    ulong m;
+    if (sh <= 0) m = x.m << (-sh);
+    else if (sh >= 64) m = 0;
+    else {
+        m = x.m >> sh;
+        ulong rem = x.m & ((1ul << sh) - 1ul), hv = 1ul << (sh - 1);
+        if (rem > hv || (rem == hv && (m & 1ul))) m++;
+    }
+    return (uint)((long)(g + 150) * (1l << 23) + (long)m - (1l << 23));
+}
+// a / b, both positive (b not zero), rounded to 53 bits: floor(a.m 2^56 / b.m) in two steps of 28 bits, each
+// estimated in floats (within 96 of the quotient), taken under it and corrected exactly
+inline struct q38_sd q38_sd_div(struct q38_sd a, struct q38_sd b) {
+    if (!a.m) return a;
+    const ulong B = b.m;
+    const float Bf = (float)B;
+    ulong R = a.m, Q = 0;
+    for (int step = 0; step < 2; step++) {
+        float est = (float)R / Bf * 268435456.f;                      // R 2^28 / B, R < 2 B
+        ulong q = est > 128.f ? (ulong)(est - 128.f) : 0ul;
+        struct q38_u2 N = {R >> 36, R << 28}, P;
+        P.hi = mulhi(q, B); P.lo = q * B;
+        ulong r = q38_u2_sub(N, P).lo;                                // under 224 B < 2^61
+        float more = (float)r / Bf;
+        ulong k = more >= 1.f ? (ulong)more - 1ul : 0ul;
+        r -= k * B; q += k;
+        while (r >= B) { r -= B; q++; }
+        Q = (Q << 28) + q;
+        R = r;
+    }
+    struct q38_u2 S = {0ul, Q};
+    return q38_sd_round(S, a.e - b.e - 56, R != 0ul, a.neg != b.neg);
+}
+// Apple libm's expf (macOS 15/26, arm64), operation by operation in doubles: x * 128 / ln 2 rounded to an
+// integer k, r the rest, 2^(k / 128) from a table times 1 + r (c1 + r c0), rounded to float. Its bits.
+inline uint q38_expf_bits(float x) {
+    uint xb = as_type<uint>(x);
+    if (((xb >> 23) & 0xffu) >= 0x86u) {
+        if ((xb & 0x7fffffffu) > 0x7f800000u) return xb | 0x400000u;        // NaN
+        return (xb >> 31) ? 0u : 0x7f800000u;
+    }
+    const struct q38_sd A = q38_sd_of_bits(0x40671547652b82feul), xd = q38_sd_of_float(xb);
+    struct q38_sd a = A, b = xd, c = q38_sd_of_bits(0x4338000000000000ul), y, r = {0ul, 0, 0}, s = r;
+    ulong x1 = 0;
+    // the six operations one at a time through one fma (a loop, not unrolled: one copy of the code, which a
+    // kernel that runs once a layer fetches cold)
+#pragma clang loop unroll(disable)
+    for (uint t = 0; t < 6; t++) {
+        y = q38_sd_fma(a, b, c);
+        if (t == 0) {                           // fmadd d1, d3, d0, d2: z = A x + 1.5 2^52; next fsub d1, d1, d2
+            x1 = q38_sd_bits(y);
+            a = y; b = q38_sd_of_bits(0x3ff0000000000000ul); c.neg = 1;
+        } else if (t == 1) {                    // kd = z - 1.5 2^52; next fnmsub d0, d3, d0, d1: r = A x - kd
+            a = A; b = xd; c = y; c.neg = !c.neg;
+        } else if (t == 2) {                    // r; s = 2^(k / 128) from the table; next fmadd d1, d2, d0, d1
+            r = y;
+            s = q38_sd_of_bits(q38_exp_tab[x1 & 0x7ful] + (x1 << 45));
+            a = q38_sd_of_bits(0x3eeebfbdff30d656ul); b = r; c = q38_sd_of_bits(0x3f762e4453e10daeul);
+        } else if (t == 3) {                    // p = c0 r + c1; next fmul d0, d1, d0
+            a = y; b = r; c.m = 0ul; c.e = 0; c.neg = 0;
+        } else if (t == 4) {                    // q = p r; next fmadd d0, d0, d3, d3
+            a = y; b = s; c = s;
+        }
+    }
+    return q38_sd_float_bits(y);                // y = q s + s, to float
+}
+
+// expf of n floats (q38k_expf_check's sample): their bits
+kernel void q38_expf(device const uint *q36_gate [[buffer(30)]],
+                     device const float *x [[buffer(0)]],
+                     device uint *y [[buffer(1)]],
+                     constant q38_args &p [[buffer(2)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
+    if (i >= p.n) return;
+    y[i] = q38_expf_bits(x[i]);
+}
+
+#define Q38_ROUTE_MAX 512
+// a positive double plus a positive double (either may be zero), rounded once: the sums of q38_route_row
+inline struct q38_sd q38_sd_addp(struct q38_sd a, struct q38_sd b) {
+    if (!a.m) return b;
+    if (!b.m) return a;
+    if (b.e > a.e) { struct q38_sd t = a; a = b; b = t; }
+    uint d = uint(a.e - b.e);
+    ulong A = a.m << 10, Bf = b.m << 10, B = d >= 64 ? 0ul : Bf >> d;
+    int sticky = d >= 64 ? 1 : (d > 0 && (Bf << (64 - d)) != 0ul);
+    ulong S = A + B;
+    int sh = 11 - (int)(clz(S));                                        // the top bit 62 or 63: 10 or 11 bits off
+    ulong m = S >> sh, rem = S & ((1ul << sh) - 1ul), hv = 1ul << (sh - 1);
+    if (rem > hv || (rem == hv && (sticky || (m & 1ul)))) m++;
+    if (m == (1ul << 53)) { m >>= 1; sh++; }
+    struct q38_sd r; r.m = m; r.e = a.e - 10 + sh; r.neg = 0;
+    return r;
+}
+
+// 1 when (va, ia) ranks before (vb, ib): the larger value, or the lower id of equal ones
+inline bool q38_rank_before(float va, uint ia, float vb, uint ib) { return va > vb || (va == vb && ia < ib); }
+
+// the value and id of the first of two by rank (the larger value, the lower id of equal ones)
+#define Q38_PICK(v, id, ov, oid) do { if (q38_rank_before(ov, oid, v, id)) { v = ov; id = oid; } } while (0)
+inline void q38_simd_best(thread float &v, thread uint &id) {
+    for (ushort s = 16; s > 0; s >>= 1) {
+        float ov = simd_shuffle_xor(v, s);
+        uint oid = simd_shuffle_xor(id, s);
+        Q38_PICK(v, id, ov, oid);
+    }
+}
+
+inline ulong q38_shuffle64(ulong x, ushort l) {
+    uint2 v = as_type<uint2>(x);
+    v.x = simd_shuffle(v.x, l);
+    v.y = simd_shuffle(v.y, l);
+    return as_type<ulong>(v);
+}
+
+// A guess (a kernel of its own, without q38_route's emulated doubles): each row's ids of
+// its k0 (up to 16) largest logits, in rank order (the larger, the lower id of equal ones), a SIMD group a row.
+kernel void q38_route_guess(device const uint *q36_gate [[buffer(30)]],
+                            device const float *lg [[buffer(0)]],
+                            device int *ids [[buffer(1)]],
+                            constant q38_args &p [[buffer(3)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
+    const uint E = p.n, K = p.k0, J = (E + 31) / 32;
+    device const float *l = lg + ulong(row) * E;
+    float x[16];
+    for (uint j = 0; j < J; j++) x[j] = lane + 32 * j < E ? l[lane + 32 * j] : -INFINITY;
+    uint taken = 0;
+    for (uint z = 0; z < K; z++) {
+        float v = -INFINITY;
+        uint id = 0xffffffffu;
+        for (uint j = 0; j < J; j++)
+            if (!(taken >> j & 1u)) Q38_PICK(v, id, x[j], lane + 32 * j);
+        q38_simd_best(v, id);
+        if (id % 32 == lane) taken |= 1u << (id / 32);
+        if (lane == 0) ids[ulong(row) * K + z] = int(id);
+    }
+}
+
+// q38_route_row of `rows` rows of router logits (lg, n = E <= 512 a row), a SIMD group a row: the softmax's
+// exponentials of lg - max (the host's expf), the k0 = K largest in rank order, the first largest on a tie,
+// their gates normalized over the K (mode 1, norm_topk) or over every expert, in doubles as the CPU sums and
+// divides them. The choices into ids, the gates into gates (K a row). The exact exponentials of the few that
+// can rank only: the K largest x = lg - max (K rounds of the SIMD group's best), and every x within 2^-16 of
+// the K-th (Apple's expf is non-decreasing, and from x >= -80 strictly smaller that far below: checked on
+// every float), one a lane; their K best in rank order. Else (a K-th x under -80, more than 32 of them, not
+// norm_topk) every one's, and with a NaN the CPU's loops on one lane (its fallback for a rank no expert wins,
+// rt_router_pick, too; their gates not the CPU's bits). flags & 1: a choice whose expert is not present
+// (present[k1 + id], k1 the layer's first key) writes the layer (k2) to status[1] and 1 to status[0]: the
+// gate, which stops every kernel after it (a decode step ahead of its routers).
+kernel void q38_route(device const uint *q36_gate [[buffer(30)]],
+                      device const float *lg [[buffer(0)]],
+                      device int *ids [[buffer(1)]],
+                      device float *gates [[buffer(2)]],
+                      constant q38_args &p [[buffer(3)]],
+                      device const uchar *present [[buffer(4)]],
+                      device uint *status [[buffer(5)]],
+                      uint row [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    if (q36_gate[0]) return;                    // a decode step ahead after a miss (q36_gpu_gate)
+    threadgroup float ex[Q38_ROUTE_MAX];
+    threadgroup int chosen[8];
+    threadgroup float val[8], base[1];
+    threadgroup uint cl[32];
+    const uint E = p.n, K = p.k0, J = (E + 31) / 32;
+    device const float *l = lg + ulong(row) * E;
+    float x[16];
+    float mx = -INFINITY;
+    uint nn = 0;
+    for (uint j = 0; j < J; j++) {
+        uint e = lane + 32 * j;
+        x[j] = e < E ? l[e] : -INFINITY;
+        nn += isnan(x[j]) ? 1u : 0u;
+        mx = max(mx, x[j]);
+    }
+    mx = simd_max(mx);
+    nn = simd_sum(nn);
+    // which exponentials: 0 the candidates (cl, nc of them, one a lane), 1 every expert's (ex), 2 every expert's
+    // from the CPU's maximum (a NaN)
+    uint how = nn ? 2u : !p.mode ? 1u : 0u, nc = 0;
+    if (how == 2u) {
+        if (lane == 0) {
+            float m = l[0];
+            for (uint e = 1; e < E; e++) if (l[e] > m) m = l[e];
+            base[0] = m;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        mx = base[0];
+    }
+    if (how == 0u) {
+        // the K largest x = lg - max, the K-th of them xk; the candidates: every x within 2^-16 of it
+        uint taken = 0;
+        float xk = 0.f;
+        for (uint j = 0; j < J; j++) x[j] = lane + 32 * j < E ? x[j] - mx : -INFINITY;
+        for (uint z = 0; z < K; z++) {
+            float v = -INFINITY;
+            uint id = 0xffffffffu;
+            for (uint j = 0; j < J; j++)
+                if (!(taken >> j & 1u)) Q38_PICK(v, id, x[j], lane + 32 * j);
+            q38_simd_best(v, id);
+            if (id % 32 == lane) taken |= 1u << (id / 32);
+            xk = v;
+        }
+        uint cand = 0;
+        for (uint j = 0; j < J; j++) if (xk - x[j] < 0x1p-16f) cand |= 1u << j;
+        uint cnt = popcount(cand), at = simd_prefix_exclusive_sum(cnt);
+        nc = simd_sum(cnt);
+        if (!(xk >= -80.f) || nc > 32) how = 1u;
+        else for (uint j = 0; j < J; j++) if (cand >> j & 1u) cl[at++] = lane + 32 * j;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // the exponentials, the host's expf (one call site: a kernel that runs once a layer fetches its code cold)
+    float cv = -INFINITY;
+    uint ci = 0xffffffffu, n = how ? E : nc;
+    for (uint c = lane; c < n; c += 32) {
+        uint e = how ? c : cl[c];
+        float v = as_type<float>(q38_expf_bits(l[e] - mx));
+        if (how) ex[e] = v;
+        else { cv = v; ci = e; }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (how == 0u || how == 1u) {   // the K best in rank order: the candidates' (one a lane), or every one's
+        for (uint z = 0; z < K; z++) {
+            float v = cv;
+            uint id = ci;
+            if (how) {
+                v = -INFINITY; id = 0xffffffffu;
+                for (uint e = lane; e < E; e += 32) {
+                    bool used = false;
+                    for (uint k = 0; k < z; k++) used = used || chosen[k] == int(e);
+                    if (!used) Q38_PICK(v, id, ex[e], e);
+                }
+            }
+            q38_simd_best(v, id);
+            if (!how && id == ci) { cv = -INFINITY; ci = 0xffffffffu; }
+            if (lane == 0) { chosen[z] = int(id); val[z] = v; }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if (lane == 0) {         // a NaN: the CPU's loop, in order, its fallback for a rank no expert wins
+        for (uint z = 0; z < K; z++) {
+            int best = -1;
+            float bv = -1.f;
+            for (uint e = 0; e < E; e++) {
+                bool used = false;
+                for (uint j = 0; j < z; j++) used = used || chosen[j] == int(e);
+                if (!used && ex[e] > bv) { bv = ex[e]; best = int(e); }
+            }
+            chosen[z] = best >= 0 ? best : (z < E ? int(z) : 0);
+            val[z] = ex[chosen[z]];
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // the denominator: the K gates' sum, or every expert's, in doubles in order; with every one of the K at 2^-27
+    // or more, their sum is exact in doubles (under 8 with no bit under 2^-50): a sum of integers
+    struct q38_sd d = {0ul, 0, 0};
+    float v = lane < K ? val[lane] : 0.f;
+    uint vb = as_type<uint>(v);
+    bool exact_sum = p.mode && !simd_any(lane < K && (vb >> 23) < 100u);
+    if (exact_sum) {
+        ulong t = lane < K ? ulong((vb & 0x7fffffu) | 0x800000u) << ((vb >> 23) - 100u) : 0ul;
+        ulong S = 0;
+        for (uint z = 0; z < K; z++) S += q38_shuffle64(t, ushort(z));
+        if (S) { int lz = int(clz(S)) - 11; d.m = lz >= 0 ? S << lz : S >> (-lz); d.e = -50 - lz; }
+    } else {
+        if (lane == 0) {
+            uint m = p.mode ? K : E;
+            for (uint z = 0; z < m; z++) d = q38_sd_addp(d, q38_sd_of_float(as_type<uint>(p.mode ? val[z] : ex[z])));
+        }
+        d.m = q38_shuffle64(d.m, ushort(0));
+        d.e = simd_shuffle(d.e, ushort(0));
+    }
+    if (lane < K) {
+        ulong at = ulong(row) * K + lane;
+        int id = chosen[lane];
+        ids[at] = id;
+        gates[at] = nn || !d.m ? v / float(nn ? NAN : 0.f)
+                               : as_type<float>(q38_sd_float_bits(q38_sd_div(q38_sd_of_float(vb), d)));
+        if ((p.flags & 1u) && (id < 0 || uint(id) >= E || !present[p.k1 + uint(id)])) {
+            status[1] = p.k2;
+            status[0] = 1u;
+        }
+    }
 }

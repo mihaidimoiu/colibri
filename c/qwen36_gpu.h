@@ -39,6 +39,9 @@ q36_tensor *q36_tensor_new(size_t bytes);    /* zero filled */
 /* Zero filled too, cut from a heap shared with the other pooled tensors: for the many
  * tensors of one size that live as long as the process (the expert cache's slots). */
 q36_tensor *q36_tensor_new_pooled(size_t bytes);
+/* 1 when such a tensor of `bytes` would come from a heap already kept resident for the queue (no new heap:
+ * the batches committed before one is made could not read it) */
+int q36_pool_room(size_t bytes);
 q36_tensor *q36_tensor_view(q36_tensor *base, size_t offset, size_t bytes);
 void q36_tensor_free(q36_tensor *t);
 void *q36_tensor_data(q36_tensor *t);
@@ -333,6 +336,15 @@ int q36_expert_gate_up_gq_tab(q36_tensor *h, q36_tensor *x, q36_tensor *ids, q36
 int q36_expert_down_gq_tab(q36_tensor *y, q36_tensor *h, q36_tensor *ids, q36_tensor *table, q36_tensor *present,
                            q36_tensor *status, q36_tensor *factors, int base, int experts, int rows, int hidden,
                            int inter, int topk, const q36_gq_experts *t);
+/* qwen38's routing (q38_route_row's choices and gates, bit for bit: the host's expf and the CPU's double sums and
+ * divisions, emulated) of `rows` rows of router logits lg (experts a row, at most 512; topk at most 8): ids and
+ * gates topk a row; norm_topk as the model's. With present (and status: the gate, q36_gpu_gate), a choice whose
+ * expert key base + id is not present writes layer to status[1] and 1 to status[0], stopping every gated kernel
+ * after it. guess: only the ids of each row's topk (up to 16) largest logits (the first on a tie), no gates. */
+int q38k_route(q36_tensor *ids, q36_tensor *gates, q36_tensor *lg, q36_tensor *present, q36_tensor *status, int rows,
+               int experts, int topk, int norm_topk, int base, int layer, int guess);
+/* q38_route's expf of n floats: the bits of each, into y (n uints) */
+int q38k_expf(q36_tensor *y, q36_tensor *x, int n);
 
 #ifdef __cplusplus
 }

@@ -72,7 +72,7 @@ enum {
     K_Q38_RMSNORM, K_Q38_EW, K_Q38_HC_MIX, K_Q38_HC_APPLY, K_Q38_DOT_F32_SEQ, K_Q38_ATTN_PREP, K_Q38_ATTN_SCORES,
     K_Q38_ATTN_SOFTMAX, K_Q38_ATTN_VALUES, K_Q38_ATTN_COMBINE,
     K_Q38_DN_CONV, K_Q38_DN_REC, K_Q38_PLE_GATE, K_Q38_PLE_CONV, K_Q38_IDX_PREP, K_Q38_QSA_POOL, K_Q38_QSA_SCORE,
-    K_Q38_QSA_SELECT, K_Q38_DN_REC_TILE, K_Q38_DN_GNORM, K_COUNT
+    K_Q38_QSA_SELECT, K_Q38_DN_REC_TILE, K_Q38_DN_GNORM, K_Q38_ROUTE, K_Q38_EXPF, K_Q38_ROUTE_GUESS, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -106,7 +106,7 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q38_rmsnorm", "q38_ew", "q38_hc_mix", "q38_hc_apply", "q38_dot_f32_seq", "q38_attn_prep", "q38_attn_scores",
     "q38_attn_softmax", "q38_attn_values", "q38_attn_combine",
     "q38_dn_conv", "q38_dn_rec", "q38_ple_gate", "q38_ple_conv", "q38_idx_prep", "q38_qsa_pool", "q38_qsa_score",
-    "q38_qsa_select", "q38_dn_rec_tile", "q38_dn_gnorm",
+    "q38_qsa_select", "q38_dn_rec_tile", "q38_dn_gnorm", "q38_route", "q38_expf", "q38_route_guess",
 };
 
 static id<MTLDevice> g_device;
@@ -315,6 +315,7 @@ static NSMutableArray<id<MTLHeap>> *g_pool;
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_pool_on = -1;
 static id g_slot_residency;                     /* MTLResidencySet: q36_slot_table_commit */
+static NSUInteger g_slot_heaps;                 /* the pool's heaps g_slot_residency holds */
 
 q36_tensor *q36_tensor_new_pooled(size_t bytes) {
     if (!g_device || !bytes) return NULL;
@@ -351,6 +352,23 @@ q36_tensor *q36_tensor_new_pooled(size_t bytes) {
         memset(buffer.contents, 0, bytes);
         return q36_tensor_make(buffer, 0, bytes);
     }
+}
+
+/* Whether a pooled tensor of `bytes` would be cut from a heap already resident for the queue (in the slot
+ * table's residency set), with no new heap: one the batches committed before it could not read. */
+int q36_pool_room(size_t bytes) {
+    if (!g_device || !bytes || g_pool_on != 1) return 0;
+    int room = 0;
+    @autoreleasepool {
+        const MTLResourceOptions options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+        MTLSizeAndAlign need = [g_device heapBufferSizeAndAlignWithLength:bytes options:options];
+        pthread_mutex_lock(&g_pool_lock);
+        NSUInteger n = g_slot_residency ? g_slot_heaps : 0;
+        for (NSUInteger i = 0; i < n && i < g_pool.count && !room; i++)
+            room = [g_pool[i] maxAvailableSizeWithAlignment:need.align] >= need.size;
+        pthread_mutex_unlock(&g_pool_lock);
+    }
+    return room;
 }
 
 q36_tensor *q36_tensor_wrap(void *data, size_t bytes) {
@@ -490,6 +508,13 @@ static const char *const q36_gated[] = {
     "q36_expert_gate_up_tab", "q36_expert_sum", "q36_gate", "q36_rmsnorm_fast", "q36_rmsnorm_wide", "q36_rmsnorm",
     "q36_rmsnorm_row", "q36_router_select_row", "q36_router_softmax_fast", "q36_router_softmax_row",
     "q36_router_dot", "q36_router_dot2", "q36_scale_rows", "q36_shared_gate_row", "q36_silu_mul",
+    /* the int8 trunk's kernels of a verify's rows, and qwen38's (qwen38_metal.h's steps ahead of their routers) */
+    "q36_dot_i8", "q36_dot_i8_r4_rows", "q36_dot_i8_vec4_rows", "q36_dot_i8_vec4_rows2", "q36_dot_i8_vec4_rows3",
+    "q36_dot_i8_vec4_rows4", "q36_dot_i8_r8_rows2", "q36_dot_i8_r8_rows3", "q36_dot_i8_r8_rows4",
+    "q38_rmsnorm", "q38_ew", "q38_hc_mix", "q38_hc_apply", "q38_dot_f32_seq", "q38_attn_prep", "q38_attn_scores",
+    "q38_attn_softmax", "q38_attn_values", "q38_attn_combine", "q38_dn_conv", "q38_dn_rec", "q38_ple_gate",
+    "q38_ple_conv", "q38_idx_prep", "q38_qsa_pool", "q38_qsa_score", "q38_qsa_select", "q38_dn_rec_tile",
+    "q38_dn_gnorm", "q38_route", "q38_expf", "q38_route_guess",
 };
 
 q36_tensor *q36_gpu_gate(void) {
@@ -1693,7 +1718,6 @@ int q36_expert_sum(q36_tensor *out, q36_tensor *y, q36_tensor *weights, q36_tens
  * run. A slot must come from the pool's heaps (q36_tensor_new_pooled): the heaps are
  * what is kept resident for the kernels, in a residency set on the queue (macOS 15),
  * since nothing binds a slot's buffer. */
-static NSUInteger g_slot_heaps;                 /* the pool's heaps g_slot_residency holds */
 
 int q36_slot_table_supported(void) {
     if (!g_device || g_pool_on == 0) return 0;
@@ -2385,6 +2409,44 @@ int q38k_ple_conv(q36_tensor *hyper, q36_tensor *ring, q36_tensor *gated, q36_te
         [e setBytes:&a length:sizeof(a) atIndex:5];
         q36_bind(e, snap ? snap : ring, 6);
         q36_threads(e, W);
+    }
+    return 1;
+}
+
+/* qwen38's routing on the GPU (q38_route): the choices and gates of `rows` rows of router logits, q38_route_row's
+ * bits; with present, a choice not present sets the gate (status) with the layer; guess: the ids of the topk
+ * largest logits only. */
+int q38k_route(q36_tensor *ids, q36_tensor *gates, q36_tensor *lg, q36_tensor *present, q36_tensor *status, int rows,
+               int experts, int topk, int norm_topk, int base, int layer, int guess) {
+    uint64_t R = (uint64_t)rows;
+    if (rows < 1 || experts < 1 || experts > 512 || topk < 1 || topk > (guess ? 16 : 8) || topk > experts || base < 0 ||
+        layer < 0 ||
+        !q36_fits(lg, R * experts * F4) || !q36_fits(ids, R * topk * 4) || (!guess && !q36_fits(gates, R * topk * F4)) ||
+        (present && (!q36_fits(present, (uint64_t)base + experts) || !q36_fits(status, 8)))) return 0;
+    @autoreleasepool {
+        q38_args a = {0};
+        a.n = (uint32_t)experts; a.k0 = (uint32_t)topk; a.k1 = (uint32_t)base; a.k2 = (uint32_t)layer;
+        a.mode = norm_topk ? 1u : 0u; a.flags = present ? 1u : 0u; a.rows = (uint32_t)rows;
+        id<MTLComputeCommandEncoder> e = q36_encoder(guess ? K_Q38_ROUTE_GUESS : K_Q38_ROUTE);
+        q36_bind(e, lg, 0); q36_bind(e, ids, 1);
+        if (!guess) q36_bind(e, gates, 2);
+        [e setBytes:&a length:sizeof(a) atIndex:3];
+        if (!guess) { q36_bind(e, present ? present : lg, 4); q36_bind(e, present ? status : lg, 5); }
+        q38_tg(e, R, 32);
+    }
+    return 1;
+}
+
+/* The GPU's expf (q38_route's) of n floats, their bits into y: the start's check against the host's. */
+int q38k_expf(q36_tensor *y, q36_tensor *x, int n) {
+    if (n < 1 || !q36_fits(x, (uint64_t)n * F4) || !q36_fits(y, (uint64_t)n * 4)) return 0;
+    @autoreleasepool {
+        q38_args a = {0};
+        a.n = (uint32_t)n;
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_Q38_EXPF);
+        q36_bind(e, x, 0); q36_bind(e, y, 1);
+        [e setBytes:&a length:sizeof(a) atIndex:2];
+        q36_threads(e, (uint64_t)n);
     }
     return 1;
 }

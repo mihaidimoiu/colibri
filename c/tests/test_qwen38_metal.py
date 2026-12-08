@@ -52,6 +52,14 @@ on the GPU at every layer of its forwards (the `routed experts of <n> layers on 
 cache of SMALL_CACHE slots a layer too (misses read and slots evicted during the GPU's forwards; a prompt's
 experts in groups of half the cache), with CPU steps between, and with Q38_METAL_EXPERTS=0 (phase 1: the routed
 experts on the CPU). Prompt lookup is off in every run (COLI_LOOKUP=0) but the verifies' own.
+
+Ahead of the routers (phase 5, Q38_METAL_AHEAD): the GPU routes (q38_route, the CPU's choices and gates bit for bit)
+and the experts find their slots in a table, a choice not cached stopping what follows it (the gate). Against the
+same run that waits at every layer (Q38_METAL_AHEAD=0), the logits' bits: every expert cached (a step one batch, exact
+and fast), windows stopped in their middle by misses (Q38_METAL_AHEAD_WINDOW, the cache's hits and misses exactly the
+waiting run's), a small cache layer by layer with the guessed experts read ahead (Q38_METAL_AHEAD=1: every choice
+counted once, QSA's selections the CPU's), verifies (lookup's forced drafts, plain decoding's bits); a prompt routed
+on the GPU against the CPU routing it (Q38_METAL_ROUTE_ROWS=0). No kernel without the gate may be encoded ahead.
 """
 import json
 import math
@@ -331,6 +339,12 @@ CHECK = re.compile(r"\[qwen38-metal\] QSA check: (\d+) selections, (\d+) differ 
 KV_ROWS = re.compile(r"\[qwen38-metal\] KV rows on the GPU: ([\d.]+) MiB the host's own \(wrapped\), ([\d.]+) MiB "
                      r"mirrored")
 CHECK_ON = {"Q38_METAL_QSA_CHECK": "1"}
+AHEAD = re.compile(r"\[qwen38-metal\] ahead of their routers: (\d+) forwards \((\d+) pipelined\) in (\d+) windows, (\d+) "
+                   r"layers ran ahead, (\d+) stopped at an expert not cached")
+READ_AHEAD = re.compile(r"\[qwen38-metal\] read ahead: (\d+) experts \((\d+) of them routed to")
+HITS = re.compile(r"Expert cache hit rate: [\d.]+% \(hit=(\d+) miss=(\d+)\)")
+WAIT = {"Q38_METAL_AHEAD": "0"}   # every layer waits for the CPU's routing (phase 4)
+PIPE = {"Q38_METAL_AHEAD": "1"}   # with a cache short of a layer's experts: layer by layer, the guesses read ahead
 LOOKUP = re.compile(r"\[qwen38 lookup\] run: [^\n]*\((\d+)/(\d+) drafts in (\d+) verifies\)")
 # a cache of SMALL_CACHE experts a layer, of EXPERTS: a decode step reads experts from the file into slots the
 # GPU reads, and evicts others
@@ -400,6 +414,7 @@ def run_engine(prompt, n_new, *envs, cap=None, ties=False, ref=None):
         KV_ROWS.findall(err)
     chosen = re.search(rb"C engine : ([0-9 ]+)", p.stdout)
     lookup = LOOKUP.findall(err)
+    ahead, read_ahead, hits = AHEAD.findall(err), READ_AHEAD.findall(err), HITS.findall(err)
     return {"code": p.returncode, "text": p.stdout, "stderr": err, "rows": rows,
             "ids": [int(t) for t in chosen.group(1).split()] if chosen else None,
             "gpu_forwards": tuple(map(int, steps[-1][2:])) if steps else None,
@@ -410,7 +425,10 @@ def run_engine(prompt, n_new, *envs, cap=None, ties=False, ref=None):
             "moe_layers": tuple(map(int, moe[-1])) if moe else None,
             "qsa_layers": int(qsa[-1][0]) if qsa else 0,
             "check": tuple(map(int, check[-1])) if check else None,
-            "kv_mib": tuple(map(float, kv[-1])) if kv else None}
+            "kv_mib": tuple(map(float, kv[-1])) if kv else None,
+            "ahead": tuple(map(int, ahead[-1])) if ahead else None,
+            "read_ahead": tuple(map(int, read_ahead[-1])) if read_ahead else None,
+            "hits": tuple(map(int, hits[-1])) if hits else None}
 
 
 def qsa_rows(first, last):
@@ -799,6 +817,132 @@ class Qwen38MetalTest(Runs):
             self.assertEqual(spec["ids"], plain["ids"], force)
             gap, top = max_gap(plain["rows"], spec["rows"])
             self.assertLessEqual(gap, 1e-4 * top, f"{force}: {gap:.3g} of {top:.3g}")
+
+    # ---- phase 5: decode steps and verifies ahead of their routers (Q38_METAL_AHEAD) ----------------------
+
+    def assert_ahead_ok(self, run, what):
+        """No kernel without the gate encoded ahead, and the GPU's expf the host's on the start's sample."""
+        self.assertNotIn("has no gate", run["stderr"], what)
+        self.assertNotIn("differs from this host's", run["stderr"], what)
+        self.assertNotIn("Q38_METAL_AHEAD: the gate names", run["stderr"], what)
+
+    def ahead_pair(self, prompt, n_new, *envs, cap=None, on=None):
+        """The same run ahead of the routers (the default, or the env on) and waiting (Q38_METAL_AHEAD=0): (ahead,
+        waiting)."""
+        ahead = self.gpu_run(prompt, n_new, *envs, *([on] if on else []), cap=cap)
+        wait = self.gpu_run(prompt, n_new, *envs, WAIT, cap=cap)
+        self.assertIsNotNone(ahead["ahead"], "no ahead line\n" + ahead["stderr"][-3000:])
+        self.assertIsNone(wait["ahead"], "Q38_METAL_AHEAD=0 runs nothing ahead")
+        self.assert_ahead_ok(ahead, f"{prompt!r} {envs} cap {cap}")
+        return ahead, wait
+
+    def test_ahead_whole_step_bits(self):
+        """Every expert cached: a decode step is one batch, routed on the GPU (q38_route_row's bits) and its experts
+        found by the table; the logits the waiting path's bit for bit, exact and fast, and its cache's books."""
+        for mode in (GPU_EXACT, {}):
+            ahead, wait = self.ahead_pair(CROSS, N_CROSS, EXACT, mode)
+            what = f"whole steps {mode}"
+            self.assertEqual(ahead["rows"], wait["rows"], f"{what}: the logits' bits")
+            self.assert_same(ahead, wait, what)
+            forwards, pipelined, windows, layers, stops = ahead["ahead"]
+            self.assertEqual(forwards, N_CROSS - 1, what)
+            self.assertEqual(pipelined, 0, f"{what}: every layer's cache holds its experts")
+            self.assertEqual(layers + stops, forwards * LAYERS, what)
+            self.assertGreater(layers, stops, what)
+            self.assertLessEqual(windows, forwards + stops, what)
+            self.assertEqual(ahead["hits"], wait["hits"], f"{what}: the cache's books")
+            self.assertEqual(ahead["moe_layers"], wait["moe_layers"], what)
+
+    def test_ahead_windows_stop_at_misses(self):
+        """Q38_METAL_AHEAD_WINDOW=N: windows of N layers with a small cache, a miss in the middle of one stopping it
+        (the layers after it encoded again); the logits the waiting path's bit for bit, and the cache's hits and
+        misses exactly its own (the same loads and evictions in the same order); past the budget too, QSA's
+        selections the CPU's."""
+        for cap, window in ((SMALL_CACHE, 8), (20, 3), (26, 8)):
+            env = {"Q38_METAL_AHEAD_WINDOW": str(window)}
+            ahead, wait = self.ahead_pair(LONG, DROP_NEW, EXACT, GPU_EXACT, env, CHECK_ON, cap=cap)
+            what = f"cap {cap} windows of {window}"
+            self.assertEqual(ahead["rows"], wait["rows"], f"{what}: the logits' bits")
+            self.assertEqual(ahead["hits"], wait["hits"], f"{what}: the cache's books")
+            forwards, pipelined, windows, layers, stops = ahead["ahead"]
+            self.assertEqual(pipelined, 0, what)
+            self.assertGreater(stops, 0, what)
+            self.assertEqual(layers + stops, forwards * LAYERS, what)
+            self.assert_checked(ahead, what)
+            if cap > SMALL_CACHE:
+                self.assertGreater(layers, 0, what)
+
+    def test_ahead_pipelined_small_cache(self):
+        """Q38_METAL_AHEAD=1 with a cache of SMALL_CACHE or 20 slots a layer: layer by layer, each layer's experts
+        guessed early and the guessed misses read while its trunk runs, a choice still missing stopping the step;
+        the logits the waiting path's bit for bit, exact and fast, the CPU's within 1e-4 in exact mode; every
+        choice counted once (hits and misses add up to the waiting run's), the reads ahead that a router took
+        counted as misses. Unasked, a cache that short waits (no forward ahead)."""
+        unasked = self.gpu_run(LONG, DROP_NEW, EXACT, GPU_EXACT, cap=SMALL_CACHE)
+        self.assertIsNone(unasked["ahead"], "a short cache waits unless asked")
+        self.assertIn("they wait for their routers", unasked["stderr"])
+        for cap in (SMALL_CACHE, 20):
+            for mode in (GPU_EXACT, {}):
+                ahead, wait = self.ahead_pair(LONG, DROP_NEW, EXACT, mode, CHECK_ON, cap=cap, on=PIPE)
+                what = f"pipelined, cap {cap} {mode}"
+                self.assertEqual(ahead["rows"], wait["rows"], f"{what}: the logits' bits")
+                self.assert_same(ahead, wait, what)
+                forwards, pipelined, windows, layers, stops = ahead["ahead"]
+                self.assertEqual(pipelined, forwards, what)
+                self.assertEqual(forwards, DROP_NEW - 1, what)
+                self.assertGreater(stops, 0, what)
+                self.assertGreater(layers, 0, what)
+                self.assertEqual(sum(ahead["hits"]), sum(wait["hits"]), f"{what}: every choice counted once")
+                read, used = ahead["read_ahead"]
+                self.assertGreater(used, 0, what)
+                self.assertLessEqual(used, read, what)
+                self.assert_checked(ahead, what)
+            cpu = self.cpu_small_long(cap)
+            gap, top = max_gap(cpu["rows"], ahead["rows"])
+            self.assert_same(cpu, ahead, f"cap {cap}: the CPU's")
+            self.assertLessEqual(gap, 1e-4 * top, f"cap {cap}: {gap:.3g} of {top:.3g}")
+
+    def cpu_small_long(self, cap):
+        key = ("long", cap)
+        if key not in self.cpu:
+            run = run_engine(LONG, DROP_NEW, CPU, EXACT, cap=cap)
+            self.assert_ran(run)
+            self.cpu[key] = run
+        return self.cpu[key]
+
+    def test_ahead_verifies(self):
+        """Prompt lookup's verifies ahead of their routers (up to six rows a forward; the cache whole: windows, small:
+        pipelined, Q38_METAL_AHEAD=1): the tokens and the logits' bits of plain decoding ahead, which are the
+        waiting path's."""
+        text, n = LONG, 24
+        ref = self.lookup_ref(text, n)
+        for cap in (None, SMALL_CACHE):
+            plain = run_engine("", n, EXACT, GPU_EXACT, PIPE, ref=ref, cap=cap)
+            wait = run_engine("", n, EXACT, GPU_EXACT, WAIT, ref=ref, cap=cap)
+            self.assert_ran(plain)
+            self.assert_ran(wait)
+            self.assertEqual(plain["rows"], wait["rows"], f"cap {cap}: plain decoding ahead and waiting")
+            for force in ("mixed", "cycle"):
+                spec = run_engine("", n, EXACT, GPU_EXACT, PIPE, {"COLI_LOOKUP": "1", "COLI_LOOKUP_FORCE": force,
+                                                                 "COLI_SPEC_GATE": "0"}, ref=ref, cap=cap)
+                what = f"cap {cap} {force}"
+                self.assert_ran(spec)
+                self.assert_ahead_ok(spec, what)
+                right, verified, verifies = spec["lookup"]
+                self.assertGreater(verifies, 0, what)
+                self.assertEqual(spec["gpu_forwards"][1], verifies, what)
+                self.assertGreaterEqual(spec["ahead"][0], verifies, f"{what}: the verifies ran ahead too")
+                self.assertEqual(spec["ids"], plain["ids"], what)
+                self.assertEqual(spec["rows"], plain["rows"], f"{what}: the logits' bits")
+
+    def test_prompt_routed_on_the_gpu(self):
+        """A prompt's rows (Q38_METAL_ROUTE_ROWS and more) routed on the GPU, the CPU reading the choices: the same
+        bits as the CPU routing them (Q38_METAL_ROUTE_ROWS=0), with the cache whole and small."""
+        for cap in (None, SMALL_CACHE):
+            gpu = self.gpu_run(LONG, N_LONG, EXACT, GPU_EXACT, WAIT, cap=cap)
+            cpu = self.gpu_run(LONG, N_LONG, EXACT, GPU_EXACT, WAIT, {"Q38_METAL_ROUTE_ROWS": "0"}, cap=cap)
+            self.assertEqual(gpu["rows"], cpu["rows"], f"cap {cap}: the logits' bits")
+            self.assertEqual(gpu["hits"], cpu["hits"], f"cap {cap}: the cache's books")
 
     def test_exact_is_deterministic(self):
         a, b = self.gpu_run(SHORT, N_SHORT, EXACT, GPU_EXACT), self.gpu_run(SHORT, N_SHORT, EXACT, GPU_EXACT)

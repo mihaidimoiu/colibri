@@ -1,5 +1,5 @@
-/* qwen38_metal.h -- Qwen3.8 / Qwen4's forwards on a Mac's GPU (Metal), phase 4: decode steps,
- * prompts and verifies.
+/* qwen38_metal.h -- Qwen3.8 / Qwen4's forwards on a Mac's GPU (Metal), phase 5: decode steps,
+ * prompts and verifies; decode steps and verifies ahead of their routers (q38m_ahead_start's note).
  *
  * Included by qwen38_core.h in a `make qwen38 METAL=1` build (QWEN38_METAL_GRAPH). It reuses the
  * qwen36 engine's Metal library (qwen36_gpu.h, qwen36_metal.m, metal/qwen36.metal) unchanged, and
@@ -23,9 +23,13 @@
  *   One wait a layer: the GPU stops after the router's logits; while the CPU picks and loads the
  *   experts the GPU computes the shared expert; the routed experts are encoded with the next
  *   layer, which starts with the combination. A segment's rows route to most of a layer's
- *   experts: q38m_experts loads them all at once where the layer's cache holds them, else in
- *   groups of half the cache, the cached ones first, the GPU done with a group's slots before
- *   the group after the next one can take them.
+ *   experts: q38m_experts loads them all at once where the layer's cache holds them (the cached
+ *   ones' products encoded first, running while the misses are read), else in groups of half the
+ *   cache, the cached ones first, the GPU done with a group's slots before the group after the
+ *   next one can take them. A forward of Q38_METAL_ROUTE_ROWS rows or more (a prompt's segment)
+ *   is routed on the GPU (q38_route, the CPU's bits) and the CPU reads the choices.
+ *   Ahead of the routers (decode steps and verifies, every expert cached; any cache with
+ *   Q38_METAL_AHEAD=1): no wait but at an expert not cached (q38m_ahead_window, q38m_pipe).
  * The expert cache is the CPU engine's (a cache per layer, its LRU and its loader), its slots cut
  * from the Metal heaps the qwen36 graph's cache uses (q38m_slot_storage): the file's blocks, read
  * once, by the CPU's code and the GPU's kernels alike. Q38_METAL_EXPERTS=0 (or a model or cache the
@@ -126,7 +130,9 @@ typedef struct {
     q36_tensor *hyper, *hn, *low, *mix, *mixed, *inja, *injm, *blk, *q, *k, *v, *qo, *heads, *ip, *iq;
     q36_tensor *qkv, *z, *dnb, *dna, *convo, *dny, *lg, *sgv, *suv, *shv, *ds, *sgd, *routed;
     q36_tensor *emb, *keys, *val, *gated, *normv, *pkn, *pqn, *rot;
-    q36_tensor *pairs, *eh, *ey, *ew;          /* the routed experts on the GPU: choices, gate-up's, down's, gates */
+    q36_tensor *pairs, *eh, *ey, *ew, *rids;   /* the routed experts on the GPU: choices, gate-up's, down's, gates; the GPU's choices */
+    int route_rows;                            /* Q38_METAL_ROUTE_ROWS: forwards of more rows route on the GPU (0: never) */
+    double t_route;                            /* the CPU's routing in q38m_experts */
     float *host_routed, *lgh, *egate;          /* the CPU's routed sum; the router's logits and the gates, on the host */
     int *eidx, *ework;                         /* the choices (rows x K); the counts, order and places of E experts */
     void **eslot;                              /* their slots (E) */
@@ -147,6 +153,26 @@ typedef struct {
     double gpu_bytes;
     float *step_ms;                            /* QWEN38_METAL_PROFILE: every GPU step's time */
     int step_n, step_cap;
+    /* Q38_METAL_AHEAD: decode steps and verifies ahead of their routers (q38m_ahead_window) */
+    int ahead, ahead_window;                   /* on; a window's layers (0: by the layers' misses) */
+    q36_tensor *tab, *present, *factors;       /* the slot table: every layer's experts' slots by address */
+    q36_tensor *aids, *agates, **aidv, **agv;  /* the routers' choices and gates, by layer (views) */
+    uint64_t **slot_addr;                      /* each layer's slots' GPU addresses (0: not asked yet) */
+    float *miss_avg;                           /* how often each layer stopped a step lately */
+    int *pk_save;                              /* a window's block keys made, put back past a miss */
+    unsigned long long *qsa_save;              /* and its QSA counts (layer rows, prompts' rows) */
+    unsigned long long ahead_fw, ahead_windows, ahead_stops, ahead_layers;
+    unsigned long long exp_bad;                /* the start's sample: the GPU's expf against the host's */
+    /* the pipelined steps (q38m_pipe): each layer's experts guessed early and read ahead */
+    int pipe, guess_k;                         /* a short cache: 0 waits, 1 pipelined (Q38_METAL_AHEAD=1), 2 windows
+                                                * (Q38_METAL_AHEAD_WINDOW); the experts a row's guess names */
+    q36_tensor *gmixed, *glg, *gids, **gidv;   /* the guess's MoE read, logits and ids (by layer) */
+    uint8_t *pf, *pf_prot;                     /* layers x E: read ahead and not routed to since; a cache's protected slots */
+    int *pmark;                                /* a step's marks, by layer */
+    int *pk_at;                                /* the block keys made before each layer's trunk was encoded */
+    unsigned long long *qsa_at;                /* and the QSA counts */
+    unsigned long long pipe_fw, pf_loads, pf_used, pf_skipped;
+    double t_pf, t_gwait, t_penc, t_pstop, t_pend; /* the reads ahead; the waits for the guesses; encoding; stops; the last wait */
 } Q38Metal;
 static Q38Metal g_q38m;
 
@@ -255,10 +281,24 @@ static void q38m_report(void) {
                         "the GPU and %.2f s the CPU's %s\n",
                 g->t_prompt, g->prompt_rows, g->t_prompt > 0 ? g->prompt_rows / g->t_prompt : 0.0, g->t_pwait, g->t_pmoe,
                 g->experts_on ? "choice and loads of the routed experts" : "routed experts");
+    if (g->experts_on && g->profile)
+        fprintf(stderr, "[qwen38-metal] the routing of the forwards that wait: %.2f s on the CPU (choices read from the "
+                        "GPU's from %d rows)\n", g->t_route, g->route_rows);
     if (g->experts_on)
         fprintf(stderr, "[qwen38-metal] routed experts of %llu layers on the GPU, %llu on the CPU (%llu loaded in groups); "
                         "%.2f GiB of expert slots in Metal heaps\n", g->moe_gpu, g->moe_cpu, g->moe_groups,
                 (double)g->expert_bytes / 1073741824.0);
+    if (g->ahead_fw)
+        fprintf(stderr, "[qwen38-metal] ahead of their routers: %llu forwards (%llu pipelined) in %llu windows, %llu layers "
+                        "ran ahead, %llu stopped at an expert not cached (%.1f a forward)\n", g->ahead_fw, g->pipe_fw,
+                g->ahead_windows, g->ahead_layers, g->ahead_stops, (double)g->ahead_stops / (double)g->ahead_fw);
+    if (g->pipe_fw)
+        fprintf(stderr, "[qwen38-metal] read ahead: %llu experts (%llu of them routed to; %llu not, their cache "
+                        "growing past its heaps) in %.2f s; %.2f s waiting for the guesses\n", g->pf_loads, g->pf_used, g->pf_skipped,
+                g->t_pf, g->t_gwait);
+    if (g->pipe_fw && g->profile)
+        fprintf(stderr, "[qwen38-metal] pipelined: a forward %.2f ms encoding, %.2f ms the stops' experts, %.2f ms waiting for "
+                        "the last batch\n", 1e3 * g->t_penc / g->pipe_fw, 1e3 * g->t_pstop / g->pipe_fw, 1e3 * g->t_pend / g->pipe_fw);
     if (dec && g->profile)
         fprintf(stderr, "[qwen38-metal] the GPU's own time a step: %.1f ms\n", g->gpu_ms / (double)dec);
     if (g->step_n >= 4) {   /* the first steps against the rest (a prompt's state and slots taken up) */
@@ -373,19 +413,27 @@ static void q38m_slot_storage(Model *m, const gguf_tensor *const t[3], Slot *s) 
  * after the next one is loaded (the LRU takes the slots of the oldest: none of the group running nor
  * of the one loading). 1 done, 0 left to the CPU (a cache under the top-k, a slot on the host, a load
  * refused) with the GPU idle, -1 a kernel refused. */
-static int q38m_experts(Model *m, int layer, int n) {
+static int q38m_experts(Model *m, int layer, int n, int gpu_routed) {
     Q38Metal *g = &g_q38m; Cfg *c = &m->c;
     int H = c->hidden, I = c->inter, K = c->topk, E = c->experts, NK = n * K;
     LCache *lc = &m->cache[layer];
     if (lc->cap < K) return 0;   /* the RAM floor froze the cache under the top-k */
-    memcpy(g->lgh, q36_tensor_data(g->lg), (size_t)n * E * sizeof(float));
+    double t0 = now_s();
     int *idx = g->eidx;
     float *gates = g->egate;
-    for (int r = 0; r < n; r++) {
-        q38_route_row(m, layer, g->lgh + (size_t)r * E, idx + (size_t)r * K, gates + (size_t)r * K);
-        rt_route(layer, r, idx + (size_t)r * K, gates + (size_t)r * K, K);
+    if (gpu_routed) {   /* q38_route's choices and gates (the same bits) */
+        memcpy(idx, q36_tensor_data(g->rids), (size_t)NK * sizeof(int));
+        memcpy(gates, q36_tensor_data(g->ew), (size_t)NK * sizeof(float));
+        for (int r = 0; r < n; r++) rt_route(layer, r, idx + (size_t)r * K, gates + (size_t)r * K, K);
+    } else {
+        memcpy(g->lgh, q36_tensor_data(g->lg), (size_t)n * E * sizeof(float));
+        for (int r = 0; r < n; r++) {
+            q38_route_row(m, layer, g->lgh + (size_t)r * E, idx + (size_t)r * K, gates + (size_t)r * K);
+            rt_route(layer, r, idx + (size_t)r * K, gates + (size_t)r * K, K);
+        }
     }
     rt_trace_end();
+    g->t_route += now_s() - t0;
     /* the experts chosen, those the cache holds first; each one's choices together in the pairs */
     int *cnt = g->ework, *order = cnt + E, *start = order + E, *fill = start + E;
     memset(cnt, 0, (size_t)E * sizeof(int));
@@ -393,17 +441,23 @@ static int q38m_experts(Model *m, int layer, int n) {
         if (idx[p] < 0 || idx[p] >= E) return 0;
         cnt[idx[p]]++;
     }
-    int D = 0;
-    for (int pass = 0; pass < 2; pass++)
+    int D = 0, C = 0;
+    for (int pass = 0; pass < 2; pass++) {
         for (int e = 0; e < E; e++)
             if (cnt[e] && (lc->by_expert[e] >= 0) == !pass) order[D++] = e;
-    int gsz = D <= lc->cap ? D : lc->cap / 2 > 0 ? lc->cap / 2 : 1;
+        if (!pass) C = D;   /* the cached ones */
+    }
+    /* the groups: with the cache holding them all, the cached ones (their products running while the misses
+     * are read) then the misses, as one load takes them (the cached ones touched first, the victims the least
+     * recent others: the same slots and books); else groups of half the cache */
+    int gsz = D <= lc->cap ? D : lc->cap / 2 > 0 ? lc->cap / 2 : 1, split = D <= lc->cap && C > 0 && C < D ? C : 0;
     uint32_t *pairs = (uint32_t *)q36_tensor_data(g->pairs);
     float *w = (float *)q36_tensor_data(g->ew);
     for (int j = 0, at = 0; j < D; j++) {
         start[order[j]] = fill[order[j]] = at;
         at += cnt[order[j]];
-        cnt[order[j]] = (j % gsz) % 8;   /* from here on: the expert's slot of its eight */
+        int g0 = split ? (j < split ? 0 : split) : j - j % gsz;
+        cnt[order[j]] = (j - g0) % 8;   /* from here on: the expert's slot of its eight */
     }
     for (int p = 0; p < NK; p++) {
         pairs[fill[idx[p]]++] = ((uint32_t)cnt[idx[p]] << 28) | (uint32_t)p;
@@ -413,8 +467,8 @@ static int q38m_experts(Model *m, int layer, int n) {
     Slot **slot = (Slot **)g->eslot;
     int mk[2] = {0, 0};
     if (D > gsz) g->moe_groups++;
-    for (int gi = 0, g0 = 0; g0 < D; gi++, g0 += gsz) {
-        int gn = D - g0 < gsz ? D - g0 : gsz;
+    for (int gi = 0, g0 = 0, gn; g0 < D; gi++, g0 += gn) {
+        gn = split ? (gi ? D - split : split) : D - g0 < gsz ? D - g0 : gsz;
         if (gi >= 2 && !q36_gpu_wait_mark(mk[gi % 2])) return -1;   /* the group before the last: its slots free */
         if (gn > lc->cap) { q36_gpu_sync(); return 0; }   /* the cap fell (the RAM floor) */
         if (gn < 2 || !q38_expert_get_batch(m, layer, order + g0, gn, slot))
@@ -440,7 +494,7 @@ static void q38m_rows_free(void) {
     q36_tensor **t[] = {&g->hyper, &g->hn, &g->low, &g->mix, &g->mixed, &g->inja, &g->injm, &g->blk, &g->q, &g->k,
                         &g->v, &g->qo, &g->heads, &g->ip, &g->iq, &g->qkv, &g->z, &g->dnb, &g->dna, &g->convo, &g->dny,
                         &g->lg, &g->sgv, &g->suv, &g->shv, &g->ds, &g->sgd, &g->routed, &g->emb, &g->keys, &g->val,
-                        &g->gated, &g->normv, &g->pkn, &g->pqn, &g->rot, &g->pairs, &g->eh, &g->ey, &g->ew};
+                        &g->gated, &g->normv, &g->pkn, &g->pqn, &g->rot, &g->pairs, &g->eh, &g->ey, &g->ew, &g->rids};
     for (size_t k = 0; k < sizeof t / sizeof t[0]; k++) { q36_tensor_free(*t[k]); *t[k] = NULL; }
     free(g->host_routed); free(g->lgh); free(g->egate); free(g->eidx);
     g->host_routed = g->lgh = g->egate = NULL; g->eidx = NULL;
@@ -465,7 +519,7 @@ static int q38m_rows_reserve(Model *m, int rows) {
     Q38M_T(sgv, SI); Q38M_T(suv, SI); Q38M_T(shv, SI); Q38M_T(ds, H); Q38M_T(sgd, 1); Q38M_T(routed, H);
     Q38M_T(emb, c->ple_dim > 0 ? c->ple_dim : 1); Q38M_T(keys, W); Q38M_T(val, H); Q38M_T(gated, W);
     Q38M_T(normv, W); Q38M_T(pkn, W); Q38M_T(pqn, W); Q38M_T(rot, c->rotary_dim > 0 ? c->rotary_dim : 2);
-    Q38M_T(pairs, K); Q38M_T(ew, K);
+    Q38M_T(pairs, K); Q38M_T(ew, K); Q38M_T(rids, K);
     if (g->experts_on) { Q38M_T(eh, (size_t)K * c->inter); Q38M_T(ey, (size_t)K * H); }
 #undef Q38M_T
     ok = ok && (g->host_routed = (float *)malloc(n * H * sizeof(float))) &&
@@ -474,6 +528,197 @@ static int q38m_rows_reserve(Model *m, int rows) {
     if (!ok) { q38m_rows_free(); return 0; }
     g->rows_cap = rows;
     return 1;
+}
+
+/* ---- a decode step ahead of its routers (Q38_METAL_AHEAD) ----------------------------------
+ * A step that waits stops the GPU at every layer: the CPU reads the router's logits, routes, finds the
+ * experts' slots and encodes their kernels with them (q38m_experts). Here the GPU routes (q38_route:
+ * q38_route_row's bits, the host's expf and double sums emulated) and the experts' kernels find their
+ * slots in a table of GPU addresses, every layer's experts by key layer E + expert (q36_expert_*_gq_tab),
+ * so the layers of a window are encoded at once, before any router has run, and the GPU runs them
+ * without a wait. The table is the CPU's caches as they stand (q38m_table_sync, before each window: a
+ * slot's address where the layer's cache holds the expert and the slot is cut from the Metal heaps,
+ * else absent). A router that chooses an expert not in the table sets the gate (q36_gpu_gate) with its
+ * layer, and every kernel encoded after it does nothing: the state is as that layer's trunk, router and
+ * shared expert left it. After the window's wait the CPU takes the layers that ran into its books as a
+ * step that waits would have (the cache's recency and counts, q38m_ahead_books: the same calls, the
+ * same order), and the layer that stopped as such a step does (q38m_experts: the misses read from the
+ * file); the next window goes on from the layer after it. A window runs up to the first layer that has
+ * stopped a step more often than not lately (the whole step when every expert is cached), or
+ * Q38_METAL_AHEAD_WINDOW=N layers; the last window carries the final mixer and lm_head. Decode steps and
+ * verifies (8 rows at most, the experts' table kernels' limit); prompts wait (q38m_experts).
+ * When: every layer's cache holding all of its experts (nothing to read: a step is one batch); with a
+ * smaller cache only when asked, Q38_METAL_AHEAD=1 layer by layer with the experts read ahead (q38m_pipe,
+ * below) or Q38_METAL_AHEAD_WINDOW=N in windows: on Qwen4-35B-A3B with a cache of 165 of 256 a layer (a
+ * 32 GB M1 Max) neither decoded faster than the steps that wait (13.7 to 13.9 against 14.1 to 14.6 tok/s,
+ * 19.8 against 19.7 over 512 tokens): about a choice a layer misses, and the misses' reads (0.7 to 0.8 ms
+ * an expert) are as long as the GPU's work. Q38_METAL_AHEAD=0: every step waits. */
+static void q38m_ahead_start(Model *m) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    const char *ev = getenv("Q38_METAL_AHEAD"), *why = NULL;
+    int want = ev && *ev ? atoi(ev) : 1, asked = ev && *ev && want > 0;
+    const int E = c->experts, K = c->topk, keys = c->layers * E;
+    if (want <= 0) why = "Q38_METAL_AHEAD=0";
+    else if (!g->experts_on) why = "the routed experts are not on the GPU";
+    else if (E > 512 || K > 8) why = "more than 512 experts a layer or 8 a token";
+    else if (!q36_slot_table_supported() || !q36_slot_table_commit()) why = "it needs Metal 3, macOS 15 and the slots cut from heaps";
+    else if (!q36_gpu_gate()) why = "no gate";
+    if (why) { fprintf(stderr, "[qwen38-metal] decode steps wait for their routers: %s\n", why); return; }
+    size_t rk = (size_t)Q38_SPEC_ROWS * K;
+    g->tab = q36_tensor_new((size_t)keys * 8);
+    g->present = q36_tensor_new((size_t)keys);
+    g->factors = q36_tensor_new((size_t)keys * 3 * sizeof(float));
+    g->aids = q36_tensor_new((size_t)c->layers * rk * 4);
+    g->agates = q36_tensor_new((size_t)c->layers * rk * 4);
+    g->aidv = (q36_tensor **)calloc((size_t)c->layers, sizeof(q36_tensor *));
+    g->agv = (q36_tensor **)calloc((size_t)c->layers, sizeof(q36_tensor *));
+    g->slot_addr = (uint64_t **)calloc((size_t)c->layers, sizeof(uint64_t *));
+    g->miss_avg = (float *)calloc((size_t)c->layers, sizeof(float));
+    g->pk_save = (int *)calloc((size_t)c->layers, sizeof(int));
+    g->qsa_save = (unsigned long long *)calloc((size_t)2 * c->layers + 2, sizeof(unsigned long long));
+    int maxcap = 1;
+    for (int i = 0; i < c->layers; i++) if (m->cache[i].cap > maxcap) maxcap = m->cache[i].cap;
+    g->gmixed = q36_tensor_new((size_t)Q38_SPEC_ROWS * c->hidden * 4);
+    g->glg = q36_tensor_new((size_t)Q38_SPEC_ROWS * E * 4);
+    const char *gk = getenv("Q38_METAL_GUESS");
+    g->guess_k = gk && *gk ? atoi(gk) : K;
+    if (g->guess_k < 1) g->guess_k = 1;
+    if (g->guess_k > 16) g->guess_k = 16;
+    if (g->guess_k > E) g->guess_k = E;
+    size_t rg = (size_t)Q38_SPEC_ROWS * g->guess_k;
+    g->gids = q36_tensor_new((size_t)c->layers * rg * 4);
+    g->gidv = (q36_tensor **)calloc((size_t)c->layers, sizeof(q36_tensor *));
+    g->pf = (uint8_t *)calloc((size_t)keys, 1);
+    g->pf_prot = (uint8_t *)calloc((size_t)maxcap, 1);
+    g->pmark = (int *)calloc((size_t)c->layers + 2, sizeof(int));
+    g->pk_at = (int *)calloc((size_t)c->layers, sizeof(int));
+    g->qsa_at = (unsigned long long *)calloc((size_t)2 * c->layers, sizeof(unsigned long long));
+    int ok = g->tab && g->present && g->factors && g->aids && g->agates && g->aidv && g->agv && g->slot_addr &&
+             g->miss_avg && g->pk_save && g->qsa_save && g->gmixed && g->glg && g->gids && g->gidv && g->pf &&
+             g->pf_prot && g->pmark && g->pk_at && g->qsa_at;
+    for (int i = 0; ok && i < c->layers; i++)
+        ok = (g->aidv[i] = q36_tensor_view(g->aids, (size_t)i * rk * 4, rk * 4)) &&
+             (g->agv[i] = q36_tensor_view(g->agates, (size_t)i * rk * 4, rk * 4)) &&
+             (g->slot_addr[i] = (uint64_t *)calloc((size_t)(m->cache[i].cap > 0 ? m->cache[i].cap : 1), 8)) &&
+             (g->gidv[i] = q36_tensor_view(g->gids, (size_t)i * rg * 4, rg * 4));
+    if (ok) {   /* a GGUF has no ".scale" companions: every factor 1 */
+        float *f = (float *)q36_tensor_data(g->factors);
+        for (size_t k = 0; k < (size_t)keys * 3; k++) f[k] = 1.f;
+    }
+    /* the GPU's expf against the host's on a sample of the negative floats and the ends */
+    const int NS = 1 << 16;
+    q36_tensor *xs = ok ? q36_tensor_new((size_t)NS * 4) : NULL, *ys = xs ? q36_tensor_new((size_t)NS * 4) : NULL;
+    if (ys) {
+        float *x = (float *)q36_tensor_data(xs);
+        for (int i = 0; i < NS; i++) {
+            uint32_t b = 0x80000000u + (uint32_t)((uint64_t)i * 0x7f800001ull / (NS - 1));
+            if (i % 64 == 1) b = 0x80000000u + (uint32_t)i * 977u;   /* tiny ones, near 1 */
+            memcpy(&x[i], &b, 4);
+        }
+        if (q38k_expf(ys, xs, NS) && q36_gpu_sync()) {
+            const uint32_t *y = (const uint32_t *)q36_tensor_data(ys);
+            for (int i = 0; i < NS; i++) {
+                float e = expf(x[i]);
+                uint32_t eb;
+                memcpy(&eb, &e, 4);
+                g->exp_bad += eb != y[i];
+            }
+        } else ok = 0;
+    }
+    q36_tensor_free(xs); q36_tensor_free(ys);
+    if (!ok) { fprintf(stderr, "[qwen38-metal] decode steps wait for their routers: out of GPU memory\n"); return; }
+    if (g->exp_bad)
+        fprintf(stderr, "[qwen38-metal] the GPU's expf differs from this host's on %llu of %d floats: the routing on the GPU "
+                        "may give other gates' bits than the CPU's (another libm)\n", g->exp_bad, NS);
+    g->ahead = 1;
+    const char *wv = getenv("Q38_METAL_AHEAD_WINDOW");
+    int win = wv && *wv ? atoi(wv) : 0;
+    g->ahead_window = win > 0 ? (win < c->layers ? win : c->layers) : 0;
+    /* a cache short of a layer's experts: the steps wait (measured the faster there, q38m_pipe's note), unless
+     * asked: Q38_METAL_AHEAD=1 pipelined, Q38_METAL_AHEAD_WINDOW=N windows */
+    g->pipe = g->ahead_window ? 2 : asked ? 1 : 0;
+    char window[64] = "";
+    if (g->ahead_window) snprintf(window, sizeof window, "in windows of %d layers", g->ahead_window);
+    fprintf(stderr, "[qwen38-metal] decode steps and verifies ahead of their routers (routed on the GPU, the experts by a "
+                    "table): with every expert cached a step in one batch; with a smaller cache %s; Q38_METAL_AHEAD=0: "
+                    "every step waits\n",
+            g->pipe == 2 ? window : g->pipe ? "layer by layer, each layer's experts guessed early and read while the GPU "
+                                             "runs its trunk" : "they wait for their routers (Q38_METAL_AHEAD=1: ahead, "
+                                                                "layer by layer)");
+}
+
+/* Layers [i0, i1)'s table as their caches stand (the GPU idle): an expert's slot address where its layer's
+ * cache holds it in a slot cut from the heaps, else absent. */
+static void q38m_table_sync(Model *m, int i0, int i1) {
+    Q38Metal *g = &g_q38m; const int E = m->c.experts;
+    uint64_t *tab = (uint64_t *)q36_tensor_data(g->tab);
+    uint8_t *pr = (uint8_t *)q36_tensor_data(g->present);
+    for (int i = i0; i < i1; i++) {
+        LCache *lc = &m->cache[i];
+        uint64_t *sa = g->slot_addr[i];
+        for (int e = 0; e < E; e++) {
+            int si = lc->by_expert[e];
+            uint64_t a = 0;
+            if (si >= 0 && si < lc->n && lc->slots[si].eid == e && lc->slots[si].mtl) {
+                if (!sa[si]) sa[si] = q36_slot_address((q36_tensor *)lc->slots[si].mtl);
+                a = sa[si];
+            }
+            tab[(size_t)i * E + e] = a;
+            pr[(size_t)i * E + e] = a != 0;
+        }
+    }
+}
+
+/* The choices of a layer (n rows, ids) that were read ahead (q38m_prefetch) and are routed to now: they
+ * were read for this choice, a miss (the cache counted a hit), read ahead. */
+static void q38m_pf_note(Model *m, int layer, const int *ids, int nk) {
+    Q38Metal *g = &g_q38m; const int E = m->c.experts;
+    uint8_t *pf = g->pf + (size_t)layer * E;
+    for (int p = 0; p < nk; p++) {
+        int e = ids[p];
+        if (e < 0 || e >= E || !pf[e]) continue;
+        pf[e] = 0;
+        m->hits--; m->miss++;
+        g->pf_used++;
+    }
+}
+
+/* A layer that ran whole ahead: its rows' choices into the books as q38m_experts would have taken them
+ * (the route trace, the experts in the cache: every one a hit, in the same order, so the recency, the
+ * counts and the usage history are a waiting step's). 0 if one is not in the cache after all. */
+static int q38m_ahead_books(Model *m, int layer, int n) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    const int K = c->topk, E = c->experts, NK = n * K;
+    const int *idx = (const int *)q36_tensor_data(g->aidv[layer]);
+    const float *gates = (const float *)q36_tensor_data(g->agv[layer]);
+    for (int r = 0; r < n; r++) rt_route(layer, r, idx + (size_t)r * K, gates + (size_t)r * K, K);
+    rt_trace_end();
+    LCache *lc = &m->cache[layer];
+    int *cnt = g->ework, *order = cnt + E;
+    memset(cnt, 0, (size_t)E * sizeof(int));
+    for (int p = 0; p < NK; p++) {
+        if (idx[p] < 0 || idx[p] >= E || lc->by_expert[idx[p]] < 0) return 0;
+        cnt[idx[p]]++;
+    }
+    int D = 0;
+    for (int e = 0; e < E; e++) if (cnt[e]) order[D++] = e;
+    Slot **slot = (Slot **)g->eslot;
+    if (D < 2 || !q38_expert_get_batch(m, layer, order, D, slot))
+        for (int j = 0; j < D; j++) slot[j] = q38_expert_get(m, layer, order[j]);
+    q38m_pf_note(m, layer, order, D);
+    return 1;
+}
+
+/* The layer a window that starts at i0 ends before: Q38_METAL_AHEAD=N's N layers on, else the first layer
+ * that stopped a step more often than not lately (it is likely to stop this one, and the layers behind it
+ * would do nothing yet cost their dispatches), included. */
+static int q38m_ahead_end(int i0, int layers) {
+    Q38Metal *g = &g_q38m;
+    if (g->ahead_window) return i0 + g->ahead_window < layers ? i0 + g->ahead_window : layers;
+    int end = i0;
+    while (end < layers)
+        if (g->miss_avg[end++] > 0.5f) break;
+    return end;
 }
 
 /* The path on, or the reason it is not. Called once by qwen38.c's main after the weights are in
@@ -558,6 +803,9 @@ static void q38m_start(Model *m) {
         fprintf(stderr, "[qwen38-metal] off: out of GPU memory for a verify's rows\n");
         return;
     }
+    q38m_ahead_start(m);
+    const char *rr = getenv("Q38_METAL_ROUTE_ROWS");
+    g->route_rows = rr && *rr ? atoi(rr) : Q38_SPEC_ROWS + 1;
     const char *de = getenv("Q38_METAL_DECLINE_EVERY");
     g->decline_every = de && *de ? atoi(de) : 0;
     const char *pf = getenv("Q38_METAL_PROFILE");
@@ -872,23 +1120,26 @@ static void q38m_ple_rows(Model *m, const int *ids, int s0, int n, float *emb) {
 }
 
 /* ---- a forward's rows ------------------------------------------------------------------- */
-/* q38_gr_read of n rows: mixed (and with inj the inject weights) from the streams */
-static int q38m_gr_read(Model *m, const Q38mGr *r, q36_tensor *inj, int n) {
+/* q38_gr_read of n rows: out (and with inj the inject weights) from the streams */
+static int q38m_gr_read_to(Model *m, const Q38mGr *r, q36_tensor *inj, int n, q36_tensor *out) {
     Q38Metal *g = &g_q38m; Cfg *c = &m->c;
     int H = c->hidden, C = c->hc_count, R = c->hc_rank;
     int ok = q38k_rmsnorm(g->hn, g->hyper, r->norm, n * C, H, H, H, H, C, 0, c->eps) && q38m_mm(g->low, g->hn, &r->down, n) &&
              q38k_ew(g->low, g->low, NULL, n * R, 0, (float)C) && q38m_mm(g->mix, g->low, &r->up, n) &&
-             q38k_hc_mix(g->mixed, g->mix, g->hn, n, C, H);
+             q38k_hc_mix(out, g->mix, g->hn, n, C, H);
     if (ok && inj) ok = q38m_mm(inj, g->hn, &r->inject, n) && q38k_ew(inj, inj, NULL, n * C, 1, (float)C);
     return ok;
 }
+static int q38m_gr_read(Model *m, const Q38mGr *r, q36_tensor *inj, int n) {
+    return q38m_gr_read_to(m, r, inj, n, g_q38m.mixed);
+}
 
 /* The MoE's output of n rows (pending: 1 the CPU's routed sum in g->routed, 2 the GPU's experts in
- * g->ey) plus the gated shared expert, applied to the streams */
-static int q38m_moe_apply(Model *m, int pending, int n) {
+ * g->ey with their gates in w) plus the gated shared expert, applied to the streams */
+static int q38m_moe_apply(Model *m, int pending, q36_tensor *w, int n) {
     Q38Metal *g = &g_q38m; Cfg *c = &m->c;
     if (pending == 2)
-        return q38k_hc_apply_moe(g->hyper, g->injm, g->ey, g->ew, c->topk, g->ds, g->sgd, n, c->hc_count, c->hidden);
+        return q38k_hc_apply_moe(g->hyper, g->injm, g->ey, w, c->topk, g->ds, g->sgd, n, c->hc_count, c->hidden);
     return q38k_hc_apply(g->hyper, g->injm, g->routed, g->ds, g->sgd, n, c->hc_count, c->hidden);
 }
 
@@ -924,7 +1175,9 @@ static int q38m_attention(Model *m, int i, int n, int pos0) {
         if (g->in_prompt) g->qsa_prompt += (unsigned long long)sel_rows;
         if (ok && sel_rows && g->check) {   /* every selection of these rows on the host, the GPU idle */
             ok = q36_gpu_sync();
-            for (int r = 0; ok && r < an; r++)
+            /* a step ahead that stopped before this layer: it did nothing, and runs again (q38m_ahead_window) */
+            int stopped = g->ahead && ((const uint32_t *)q36_tensor_data(q36_gpu_gate()))[0];
+            for (int r = 0; ok && !stopped && r < an; r++)
                 if ((p0 + r + 1) / R > take)
                     q38m_qsa_check(m, i, p0 + r, (const float *)q36_tensor_data(g->ip) + (size_t)(a0 + r) * (IQ + 1) * ID,
                                    (const float *)q36_tensor_data(g->iq) + (size_t)(a0 + r) * IQ * ID,
@@ -972,13 +1225,370 @@ static int q38m_ple(Model *m, int n, int ns) {
     return ok;
 }
 
+/* The layer's shared expert and its gate (n rows of g->mixed) */
+static int q38m_shared(Model *m, int i, int n) {
+    Q38Metal *g = &g_q38m; Q38mLayer *L = &g->L[i];
+    return q38m_mm(g->sgv, g->mixed, &L->sg, n) && q38m_mm(g->suv, g->mixed, &L->su, n) &&
+           q38k_ew(g->shv, g->sgv, g->suv, n * m->c.shared_inter, 2, 1.f) && q38m_mm(g->ds, g->shv, &L->sd, n) &&
+           q38m_mm(g->sgd, g->mixed, &L->sgate, n);
+}
+
+/* Layer i up to its router's logits (g->lg): the last layer's MoE applied (pending, its gates w), the PLE,
+ * the HC read, attention or DeltaNet, the HC apply and the MoE's HC read */
+static int q38m_trunk(Model *m, int i, int n, int pos0, int ns, int pending, q36_tensor *w) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c; Q38mLayer *L = &g->L[i];
+    int ok = !pending || q38m_moe_apply(m, pending, w, n);
+    if (ok && i == c->ple_layer) ok = q38m_ple(m, n, ns);
+    ok = ok && q38m_gr_read(m, &L->ag, g->inja, n);
+    ok = ok && (c->is_attn[i] ? q38m_attention(m, i, n, pos0) : q38m_deltanet(m, i, n, ns));
+    return ok && q38k_hc_apply(g->hyper, g->inja, g->blk, NULL, NULL, n, c->hc_count, c->hidden) &&
+           q38m_gr_read(m, &L->mg, g->injm, n) && q38m_mm(g->lg, g->mixed, &L->router, n);
+}
+
+/* The last layer's MoE applied, and with nl > 0 the final mixer and lm_head of the last nl rows into
+ * g->logits (*view: a view to free once the GPU is through) */
+static int q38m_tail(Model *m, int n, int nl, int pending, q36_tensor *w, q36_tensor **view) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    int ok = q38m_moe_apply(m, pending, w, n);
+    if (ok && nl > 0) {
+        q36_tensor *x = g->mixed;
+        if (nl < n) x = *view = q36_tensor_view(g->mixed, (size_t)(n - nl) * c->hidden * 4, (size_t)nl * c->hidden * 4);
+        ok = x && q38m_gr_read(m, &g->fg, NULL, n) && q38m_mm(g->logits, x, &g->head, nl);
+    }
+    return ok;
+}
+
+/* Layers [i0, end) of n <= 8 rows ahead of their routers, in one batch (q38m_ahead_start), with the tail
+ * behind the last layer. *pending and *w: the MoE the first layer applies, then the one the layer after
+ * the window's does; *tail: the tail ran. Returns the layer to go on from (end, or the one after the layer
+ * that stopped the window: its experts encoded as a waiting step encodes them), -1 when the GPU failed. */
+static int q38m_ahead_window(Model *m, int i0, int end, int n, int pos0, int ns, int nl, int *pending, q36_tensor **w,
+                             int *tail, double *t_wait, double *t_moe) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    const int E = c->experts, K = c->topk, layers = c->layers;
+    uint32_t *gate = (uint32_t *)q36_tensor_data(q36_gpu_gate());
+    q38m_table_sync(m, i0, end);
+    for (int j = i0; j < end; j++) g->pk_save[j] = g->pk_valid[j];
+    gate[0] = gate[1] = 0;
+    q36_gpu_gate_scope(1);
+    int ok = 1, p = *pending;
+    q36_tensor *pw = *w, *view = NULL;
+    unsigned long long *qs = g->qsa_save;   /* the QSA counts before each layer of the window */
+    for (int j = i0; ok && j < end; j++) {
+        qs[2 * (j - i0)] = g->qsa_layers; qs[2 * (j - i0) + 1] = g->qsa_prompt;
+        ok = q38m_trunk(m, j, n, pos0, ns, p, pw) && q38m_shared(m, j, n) &&
+             q38k_route(g->aidv[j], g->agv[j], g->lg, g->present, q36_gpu_gate(), n, E, K, c->norm_topk, j * E, j, 0) &&
+             q36_expert_gate_up_gq_tab(g->eh, g->mixed, g->aidv[j], g->tab, g->present, q36_gpu_gate(), g->factors,
+                                       j * E, E, n, c->hidden, c->inter, K, &g->et[j]) &&
+             q36_expert_down_gq_tab(g->ey, g->eh, g->aidv[j], g->tab, g->present, q36_gpu_gate(), g->factors, j * E, E,
+                                    n, c->hidden, c->inter, K, &g->et[j]);
+        p = 2; pw = g->agv[j];
+    }
+    int with_tail = ok && end == layers;
+    if (with_tail) ok = q38m_tail(m, n, nl, p, pw, &view);
+    q36_gpu_gate_scope(0);
+    if (ok && g->profile && n == 1) ok = q36_gpu_flush_timed(&g->gpu_ms);
+    double tw = now_s();
+    ok = q36_gpu_sync() && ok;
+    *t_wait += now_s() - tw;
+    q36_tensor_free(view);
+    g->ahead_windows++;
+    if (!ok) return -1;
+    const char *bare = q36_gpu_gate_violation();
+    if (bare) {
+        fprintf(stderr, "[qwen38-metal] Q38_METAL_AHEAD: off, the kernel %s has no gate\n", bare);
+        g->ahead = 0;
+        if (gate[0]) {   /* it ran after a miss: the state is no layer's */
+            fprintf(stderr, "[qwen38-metal] Q38_METAL_AHEAD: and it ran after a miss; run with Q38_METAL_AHEAD=0\n");
+            return -1;
+        }
+    }
+    int missed = gate[0] ? (int)gate[1] : end;
+    if (missed < i0 || missed > end || (gate[0] && missed == end)) {
+        fprintf(stderr, "[qwen38-metal] Q38_METAL_AHEAD: the gate names layer %d of a window of %d .. %d\n", missed, i0, end - 1);
+        return -1;
+    }
+    double tm = now_s();
+    for (int j = i0; j < missed; j++) {
+        if (!q38m_ahead_books(m, j, n)) {
+            fprintf(stderr, "[qwen38-metal] Q38_METAL_AHEAD: layer %d chose an expert its cache does not hold\n", j);
+            return -1;
+        }
+        g->miss_avg[j] *= 0.75f;
+        g->moe_gpu++;
+        g->ahead_layers++;
+    }
+    if (missed == end) {
+        *pending = 2; *w = g->agv[end - 1]; *tail = with_tail;
+        *t_moe += now_s() - tm;
+        return end;
+    }
+    /* layer `missed`: its trunk, router and shared expert ran, a choice is not cached. The layers after it
+     * did nothing: their block keys and QSA counts as before them, the gate cleared. Its experts as a step
+     * that waits takes them, the CPU routing its logits (the same choices and gates) and reading the misses. */
+    g->ahead_stops++;
+    g->miss_avg[missed] = g->miss_avg[missed] * 0.75f + 0.25f;
+    for (int j = missed + 1; j < end; j++) g->pk_valid[j] = g->pk_save[j];
+    if (missed + 1 < end) { g->qsa_layers = qs[2 * (missed + 1 - i0)]; g->qsa_prompt = qs[2 * (missed + 1 - i0) + 1]; }
+    gate[0] = gate[1] = 0;
+    int on_gpu = q38m_experts(m, missed, n, 0);
+    if (on_gpu < 0) return -1;
+    if (on_gpu) {
+        g->moe_gpu++;
+        *pending = 2; *w = g->ew;
+    } else {   /* the GPU idle: the CPU may take any slot */
+        q38_moe_ex(m, &m->L[missed], missed, (const float *)q36_tensor_data(g->mixed), n, g->host_routed,
+                   (const float *)q36_tensor_data(g->lg), 1);
+        memcpy(q36_tensor_data(g->routed), g->host_routed, (size_t)n * c->hidden * sizeof(float));
+        g->moe_cpu++;
+        *pending = 1;
+    }
+    *t_moe += now_s() - tm;
+    return missed + 1;
+}
+
+/* ---- the pipelined step (q38m_pipe) ------------------------------------------------------
+ * With a cache that does not hold every expert, about one choice a layer is a miss on Qwen4-35B-A3B
+ * (cache 165 of 256 a layer, 88% of the choices hits): a window would stop at almost every layer, and the
+ * misses' reads (about 0.8 ms an expert from the SSD) cost as much as the GPU's work. Here a layer's experts
+ * are guessed early and the guessed ones the cache lacks are read while the GPU runs the layer's trunk: at
+ * the start of layer i the GPU reads the streams as the MoE will (the MoE's HC read of the streams before
+ * the attention) and routes them by the layer's router (q38_route's guess: the K largest logits; on the
+ * real model 79% of the choices and two in three of the misses). The CPU, woken by the end of that batch
+ * (a mark), reads the guessed experts its cache lacks into slots of the layer's cache (q38m_prefetch: the
+ * GPU's trunk reads none of them), and only then encodes the layer's route (q38_route, every choice in the
+ * table or the gate) and experts by the table, the next layer's guess and trunk behind them. A choice
+ * still missing stops the step there (the gate); the CPU takes that layer's experts as a step that waits
+ * does and goes on. The batches, the CPU a layer ahead of the GPU:
+ *   [P_0] [Q_0] | [R_0 P_1] [Q_1] | [R_1 P_2] [Q_2] | ... | [R_L-1 tail]
+ * P_i: the last layer's MoE applied, the PLE, the guess of layer i (a mark after it); Q_i: the rest of the
+ * trunk, the router and the shared expert; R_i: the route and the experts.
+ * Measured on Qwen4-35B-A3B (cache 165 a layer, 128 tokens): 85% of the layers run ahead, 5.8 stops a step,
+ * 19 experts a step read ahead (75% of them routed to); but the GPU's own time a step grows from 29.3 to
+ * 35.9 ms (the guesses, the routes, the stops' layers again) and a stop costs 1.5 ms, so a step is 52 to
+ * 54 ms against the waiting step's 54 to 56: no faster. Off unless asked (Q38_METAL_AHEAD=1). */
+
+/* Layer `layer`'s guessed experts the cache does not hold, read into slots of its cache now (the GPU
+ * reads none of the layer's slots before its route, which the CPU encodes after this): the least recently
+ * used slot not guessed, or a new slot whose buffer an already resident heap holds (a heap made now would
+ * be resident only for the batches committed after it, and the trunk's are in flight). Not counted as the
+ * cache's misses until routed to (q38m_pf_note). */
+static void q38m_prefetch(Model *m, int layer, int n) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    const int K = c->topk, E = c->experts;
+    LCache *lc = &m->cache[layer];
+    q38_cache_grow_ok(lc);   /* low RAM freezes the cap first, as a load would */
+    if (lc->cap <= K) return;
+    const int *gi = (const int *)q36_tensor_data(g->gidv[layer]);
+    uint8_t *prot = g->pf_prot, *pf = g->pf + (size_t)layer * E;
+    memset(prot, 0, (size_t)lc->cap);
+    int want[16 * Q38_SPEC_ROWS], nw = 0;
+    for (int p = 0; p < n * g->guess_k; p++) {
+        int e = gi[p];
+        if (e < 0 || e >= E) continue;
+        int si = lc->by_expert[e];
+        if (si >= 0) { prot[si] = 1; continue; }
+        int dup = 0;
+        for (int j = 0; j < nw; j++) dup |= want[j] == e;
+        if (!dup) want[nw++] = e;
+    }
+    if (!nw) return;
+    double t0 = now_s();
+    Slot *slot[16 * Q38_SPEC_ROWS];
+    int ns = 0;
+    const gguf_tensor *ggt[3];
+    q38_gg_expert_tensors(m, layer, ggt);
+    size_t sb = 0;   /* a slot's bytes (gate | up | down, q38m_slot_storage) */
+    for (int k = 0; k < 3; k++)
+        sb += (size_t)q36_gq_row_bytes(ggt[k]->type, k < 2 ? c->hidden : c->inter) * (k < 2 ? c->inter : c->hidden);
+    for (int j = 0; j < nw; j++) {
+        Slot *sl;
+        if (lc->n < lc->cap) {   /* a new slot: its buffer from a heap already resident, else none read ahead */
+            if (!q36_pool_room(sb)) { g->pf_skipped++; break; }
+            sl = &lc->slots[lc->n];
+            sl->eid = -1;
+            q38m_slot_storage(m, ggt, sl);
+            if (!sl->mtl) { g->pf_skipped++; break; }
+            lc->n++;
+        } else {
+            int v;
+            while ((v = q38_victim(lc, layer, prot)) >= 0 && !lc->slots[v].mtl) prot[v] = 1;
+            if (v < 0) break;
+            sl = &lc->slots[v];
+            if (sl->eid >= 0) { lc->by_expert[sl->eid] = -1; pf[sl->eid] = 0; }
+            sl->eid = -1;
+        }
+        prot[sl - lc->slots] = 1;
+        slot[ns++] = sl;
+    }
+    if (ns > 1 && q38_read_split()) {
+        #pragma omp parallel for schedule(static)
+        for (int jk = 0; jk < 3 * ns; jk++) q38_gg_read_expert_k(m, ggt, want[jk / 3], slot[jk / 3], jk % 3);
+    } else if (ns > 1) {
+        #pragma omp parallel for schedule(static)
+        for (int j = 0; j < ns; j++) q38_gg_read_expert(m, ggt, want[j], slot[j]);
+    } else if (ns == 1) q38_gg_read_expert(m, ggt, want[0], slot[0]);
+    for (int j = 0; j < ns; j++) {
+        slot[j]->eid = want[j];
+        slot[j]->used = ++m->clock;
+        lc->by_expert[want[j]] = (int)(slot[j] - lc->slots);
+        pf[want[j]] = 1;
+    }
+    m->expert_weight_reads += (uint64_t)ns * 3;
+    g->pf_loads += (unsigned long long)ns;
+    g->t_pf += now_s() - t0;
+}
+
+/* P_i: the last layer's MoE applied (pending, its gates w), the PLE, and layer i's guess (its MoE read of the
+ * streams before the trunk, its router, the K largest logits) */
+static int q38m_pipe_p(Model *m, int i, int n, int ns, int pending, q36_tensor *w) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c; Q38mLayer *L = &g->L[i];
+    int ok = !pending || q38m_moe_apply(m, pending, w, n);
+    if (ok && i == c->ple_layer) ok = q38m_ple(m, n, ns);
+    return ok && q38m_gr_read_to(m, &L->mg, NULL, n, g->gmixed) && q38m_mm(g->glg, g->gmixed, &L->router, n) &&
+           q38k_route(g->gidv[i], NULL, g->glg, NULL, NULL, n, c->experts, g->guess_k, c->norm_topk, 0, i, 1);
+}
+
+/* Q_i: the trunk after the HC read for the attention: attention or DeltaNet, the MoE's HC read, the router and
+ * the shared expert (the layer's block keys and QSA counts kept before it, for a stop) */
+static int q38m_pipe_q(Model *m, int i, int n, int pos0, int ns) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c; Q38mLayer *L = &g->L[i];
+    g->pk_at[i] = g->pk_valid[i];
+    g->qsa_at[2 * i] = g->qsa_layers; g->qsa_at[2 * i + 1] = g->qsa_prompt;
+    return q38m_gr_read(m, &L->ag, g->inja, n) &&
+           (c->is_attn[i] ? q38m_attention(m, i, n, pos0) : q38m_deltanet(m, i, n, ns)) &&
+           q38k_hc_apply(g->hyper, g->inja, g->blk, NULL, NULL, n, c->hc_count, c->hidden) &&
+           q38m_gr_read(m, &L->mg, g->injm, n) && q38m_mm(g->lg, g->mixed, &L->router, n) && q38m_shared(m, i, n);
+}
+
+/* R_i: the route of layer i (the gate on a choice not in the table) and its experts by the table */
+static int q38m_pipe_r(Model *m, int i, int n) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    const int E = c->experts, K = c->topk;
+    return q38k_route(g->aidv[i], g->agv[i], g->lg, g->present, q36_gpu_gate(), n, E, K, c->norm_topk, i * E, i, 0) &&
+           q36_expert_gate_up_gq_tab(g->eh, g->mixed, g->aidv[i], g->tab, g->present, q36_gpu_gate(), g->factors, i * E, E,
+                                     n, c->hidden, c->inter, K, &g->et[i]) &&
+           q36_expert_down_gq_tab(g->ey, g->eh, g->aidv[i], g->tab, g->present, q36_gpu_gate(), g->factors, i * E, E, n,
+                                  c->hidden, c->inter, K, &g->et[i]);
+}
+
+/* A mark (a flush), and a flush, their batches timed with Q38_METAL_PROFILE (the GPU's own time a step) */
+static int q38m_pmark(void) {
+    if (g_q38m.profile && !q36_gpu_flush_timed(&g_q38m.gpu_ms)) return 0;
+    return q36_gpu_mark();
+}
+static int q38m_pflush(void) { return g_q38m.profile ? q36_gpu_flush_timed(&g_q38m.gpu_ms) : q36_gpu_flush(); }
+
+/* A forward of n <= 8 rows, layer by layer with the layers' experts read ahead (above). The GPU idle on entry
+ * and at the end. 1 done, 0 the GPU failed or a kernel refused. */
+static int q38m_pipe(Model *m, int n, int pos0, int ns, int nl, double *t_wait, double *t_moe) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    const int layers = c->layers;
+    uint32_t *gate = (uint32_t *)q36_tensor_data(q36_gpu_gate());
+    q36_tensor *view = NULL;
+    int pending = 0, i0 = 0;   /* the MoE P_i0 applies; the layer the run starts at (after a stop: the next) */
+    q36_tensor *pw = g->ew;
+    g->pipe_fw++;
+    gate[0] = gate[1] = 0;
+    q36_gpu_gate_scope(1);
+    int ok = q38m_pipe_p(m, 0, n, ns, 0, pw) && (g->pmark[0] = q38m_pmark()) != 0 && q38m_pipe_q(m, 0, n, pos0, ns) &&
+             q38m_pflush();
+    for (int i = 0; ok && i <= layers; i++) {
+        /* P_i done (layer i's guess; R_i-1 before it), or at i = layers the tail */
+        double tw = now_s();
+        ok = q36_gpu_wait_mark(g->pmark[i]);
+        double tm = now_s();
+        *t_wait += tm - tw;
+        if (i < layers) g->t_gwait += tm - tw; else g->t_pend += tm - tw;
+        if (!ok) break;
+        if (gate[0]) {
+            /* R_i-1 stopped the step: layer i-1's trunk, router and shared expert ran, a choice is not cached. What
+             * followed did nothing (layer i's block keys and QSA counts as before it). Its experts as a step that
+             * waits takes them, then layer i's guess and trunk again. */
+            int missed = (int)gate[1];
+            q36_gpu_gate_scope(0);
+            ok = q36_gpu_sync();
+            *t_wait += now_s() - tm;
+            tm = now_s();
+            if (!ok || missed != i - 1 || i - 1 < i0) {
+                fprintf(stderr, "[qwen38-metal] Q38_METAL_AHEAD: the gate names layer %d after layer %d's route\n", missed, i - 1);
+                ok = 0;
+                break;
+            }
+            g->ahead_stops++;
+            if (i < layers) {
+                g->pk_valid[i] = g->pk_at[i];
+                g->qsa_layers = g->qsa_at[2 * i]; g->qsa_prompt = g->qsa_at[2 * i + 1];
+            }
+            gate[0] = gate[1] = 0;
+            int on_gpu = q38m_experts(m, missed, n, 0);
+            if (on_gpu < 0) { ok = 0; break; }
+            q38m_pf_note(m, missed, g->eidx, n * c->topk);
+            if (on_gpu) {
+                g->moe_gpu++;
+                pending = 2; pw = g->ew;
+            } else {   /* the GPU idle: the CPU may take any slot */
+                q38_moe_ex(m, &m->L[missed], missed, (const float *)q36_tensor_data(g->mixed), n, g->host_routed,
+                           (const float *)q36_tensor_data(g->lg), 1);
+                memcpy(q36_tensor_data(g->routed), g->host_routed, (size_t)n * c->hidden * sizeof(float));
+                g->moe_cpu++;
+                pending = 1;
+            }
+            g->t_pstop += now_s() - tm;
+            *t_moe += now_s() - tm;
+            q36_tensor_free(view); view = NULL;
+            if (i == layers) {   /* the tail */
+                ok = q38m_tail(m, n, nl, pending, pw, &view) && (g->pmark[layers] = q38m_pmark()) != 0;
+            } else {
+                q36_gpu_gate_scope(1);
+                ok = q38m_pipe_p(m, i, n, ns, pending, pw) && (g->pmark[i] = q38m_pmark()) != 0 &&
+                     q38m_pipe_q(m, i, n, pos0, ns) && q38m_pflush();
+            }
+            i0 = i;
+            i--;   /* wait for P_i again (or the tail) */
+            continue;
+        }
+        q36_gpu_gate_scope(0);
+        if (i > i0 && !q38m_ahead_books(m, i - 1, n)) {
+            fprintf(stderr, "[qwen38-metal] Q38_METAL_AHEAD: layer %d chose an expert its cache does not hold\n", i - 1);
+            ok = 0;
+            break;
+        }
+        if (i > i0) { g->moe_gpu++; g->ahead_layers++; }
+        if (i == layers) break;   /* the tail ran */
+        q38m_prefetch(m, i, n);
+        q38m_table_sync(m, i, i + 1);
+        *t_moe += now_s() - tm;
+        double te = now_s();
+        q36_gpu_gate_scope(1);
+        ok = q38m_pipe_r(m, i, n);
+        if (ok && i + 1 < layers)
+            ok = q38m_pipe_p(m, i + 1, n, ns, 2, g->agv[i]) && (g->pmark[i + 1] = q38m_pmark()) != 0 &&
+                 q38m_pipe_q(m, i + 1, n, pos0, ns) && q38m_pflush();
+        else if (ok)
+            ok = q38m_tail(m, n, nl, 2, g->agv[i], &view) && (g->pmark[layers] = q38m_pmark()) != 0;
+        g->t_penc += now_s() - te;
+    }
+    q36_gpu_gate_scope(0);
+    double tw = now_s();
+    ok = q36_gpu_sync() && ok;
+    *t_wait += now_s() - tw;
+    q36_tensor_free(view);
+    const char *bare = q36_gpu_gate_violation();
+    if (bare && g->ahead) {   /* encoded where a miss could have run it: the steps wait from here on */
+        fprintf(stderr, "[qwen38-metal] Q38_METAL_AHEAD: off, the kernel %s has no gate\n", bare);
+        g->ahead = 0;
+    }
+    return ok;
+}
+
 /* The forward's rows s0 .. s0 + n - 1 (positions pos_base + s0 ..) through every layer on the GPU;
  * with nl > 0 the final mixer and lm_head of its last nl rows into g->logits. ns: the verify's rows
  * whose state is copied. The GPU idle at the end. 1 done, 0 a kernel refused or the GPU failed. */
 static int q38m_rows(Model *m, const int *ids, int s0, int n, int pos_base, int nl, int ns, double *t_wait,
                      double *t_moe) {
     Q38Metal *g = &g_q38m; Cfg *c = &m->c;
-    int SI = c->shared_inter, half = c->rotary_dim / 2, pos0 = pos_base + s0;
+    int half = c->rotary_dim / 2, pos0 = pos_base + s0;
     int timed = g->profile && n == 1;
     if (half) {   /* q38_rope's angles: theta^(2i / rotary_dim), the same powf, cosf and sinf */
         float *rot = q36_tensor_data(g->rot);
@@ -991,31 +1601,47 @@ static int q38m_rows(Model *m, const int *ids, int s0, int n, int pos_base, int 
     if (c->ple_layer >= 0) q38m_ple_rows(m, ids, s0, n, q36_tensor_data(g->emb));
     /* no q36_gpu_keepalive: measured on an M1 Max, its dispatches beside these batches took the GPU's own
      * time of a step from 24 to 42 ms */
-    int ok = 1, pending = 0;   /* the last layer's routed experts: 1 in g->routed (the CPU's), 2 in g->ey (the GPU's) */
-    for (int i = 0; i < c->layers && ok; i++) {
-        Layer *l = &m->L[i]; Q38mLayer *L = &g->L[i];
-        if (pending) ok = q38m_moe_apply(m, pending, n);
-        if (ok && i == c->ple_layer) ok = q38m_ple(m, n, ns);
-        ok = ok && q38m_gr_read(m, &L->ag, g->inja, n);
-        ok = ok && (c->is_attn[i] ? q38m_attention(m, i, n, pos0) : q38m_deltanet(m, i, n, ns));
-        ok = ok && q38k_hc_apply(g->hyper, g->inja, g->blk, NULL, NULL, n, c->hc_count, c->hidden) &&
-             q38m_gr_read(m, &L->mg, g->injm, n) && q38m_mm(g->lg, g->mixed, &L->router, n);
+    int ok = 1, pending = 0, tail = 0;   /* the last layer's routed experts: 1 in g->routed (the CPU's), 2 in g->ey (the GPU's) */
+    q36_tensor *pw = g->ew;               /* their gates (2) */
+    int ahead = g->ahead && n <= Q38_SPEC_ROWS;
+    if (ahead) {   /* a cache short of a layer's experts: pipelined (asked), windows (asked) or waiting */
+        int whole = 1;
+        for (int i = 0; whole && i < c->layers; i++) whole = m->cache[i].cap >= c->experts;
+        if (!whole && g->pipe == 1) {
+            g->ahead_fw++;
+            return q38m_pipe(m, n, pos0, ns, nl, t_wait, t_moe);
+        }
+        if (!whole && !g->pipe) ahead = 0;
+    }
+    if (ahead) g->ahead_fw++;
+    for (int i = 0; i < c->layers && ok;) {
+        if (ahead && g->ahead) {
+            int next = q38m_ahead_window(m, i, q38m_ahead_end(i, c->layers), n, pos0, ns, nl, &pending, &pw, &tail,
+                                         t_wait, t_moe);
+            if (next < 0) { ok = 0; break; }
+            i = next;
+            continue;
+        }
+        Layer *l = &m->L[i];
+        ok = q38m_trunk(m, i, n, pos0, ns, pending, pw);
+        /* a prompt's rows routed on the GPU (q38_route_row's bits), the CPU reading the choices */
+        int gpu_routed = g->experts_on && g->route_rows > 0 && n >= g->route_rows && c->experts <= 512 && c->topk <= 8;
+        if (ok && gpu_routed)
+            ok = q38k_route(g->rids, g->ew, g->lg, NULL, NULL, n, c->experts, c->topk, c->norm_topk, 0, i, 0);
         if (ok && timed) ok = q36_gpu_flush_timed(&g->gpu_ms);
         int mark = ok ? q36_gpu_mark() : 0;   /* the GPU runs up to the router's logits */
         /* the shared expert and its gate while the CPU computes the routed experts */
-        ok = mark && q38m_mm(g->sgv, g->mixed, &L->sg, n) && q38m_mm(g->suv, g->mixed, &L->su, n) &&
-             q38k_ew(g->shv, g->sgv, g->suv, n * SI, 2, 1.f) && q38m_mm(g->ds, g->shv, &L->sd, n) &&
-             q38m_mm(g->sgd, g->mixed, &L->sgate, n) && (timed ? q36_gpu_flush_timed(&g->gpu_ms) : q36_gpu_flush());
+        ok = mark && q38m_shared(m, i, n) && (timed ? q36_gpu_flush_timed(&g->gpu_ms) : q36_gpu_flush());
         double tw = now_s();
         ok = ok && q36_gpu_wait_mark(mark);
         double tm = now_s();
         *t_wait += tm - tw;
         if (!ok) break;
-        int on_gpu = g->experts_on ? q38m_experts(m, i, n) : 0;
+        int on_gpu = g->experts_on ? q38m_experts(m, i, n, gpu_routed) : 0;
         if (on_gpu < 0) { ok = 0; break; }
         if (on_gpu) {
             g->moe_gpu++;
-            pending = 2;
+            pending = 2; pw = g->ew;
         } else {   /* the GPU idle: the CPU may take any slot */
             q38_moe_ex(m, l, i, (const float *)q36_tensor_data(g->mixed), n, g->host_routed,
                        (const float *)q36_tensor_data(g->lg), 1);
@@ -1024,22 +1650,16 @@ static int q38m_rows(Model *m, const int *ids, int s0, int n, int pos_base, int 
             pending = 1;
         }
         *t_moe += now_s() - tm;
+        i++;
     }
-    ok = ok && q38m_moe_apply(m, pending, n);
-    if (ok && nl > 0) {   /* the final mixer, and lm_head on the last nl rows */
-        q36_tensor *x = g->mixed, *view = NULL;
-        if (nl < n) x = view = q36_tensor_view(g->mixed, (size_t)(n - nl) * c->hidden * 4, (size_t)nl * c->hidden * 4);
-        ok = x && q38m_gr_read(m, &g->fg, NULL, n) && q38m_mm(g->logits, x, &g->head, nl);
-        if (ok && timed) ok = q36_gpu_flush_timed(&g->gpu_ms);
-        double tw = now_s();
-        ok = q36_gpu_sync() && ok;
-        *t_wait += now_s() - tw;
-        q36_tensor_free(view);
-        return ok;
-    }
+    if (tail) return ok;   /* the last window ran the tail; the GPU is idle */
+    q36_tensor *view = NULL;
+    ok = ok && q38m_tail(m, n, nl, pending, pw, &view);
+    if (ok && timed) ok = q36_gpu_flush_timed(&g->gpu_ms);
     double tw = now_s();
     ok = q36_gpu_sync() && ok;
     *t_wait += now_s() - tw;
+    q36_tensor_free(view);
     return ok;
 }
 

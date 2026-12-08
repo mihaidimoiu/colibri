@@ -349,6 +349,76 @@ last bits and grows with the rows computed that way (3.2e-5 after 63 GPU rows, 1
 Not a wrong result, but exact mode is not the CPU's arithmetic past a few hundred GPU rows; an
 exact-mode attention summing in the CPU's order would close it (a follow-up, for the tests' sake).
 
+## Route A, phase 5 (2026-12-08): decode steps ahead of their routers
+
+`Q38_METAL_AHEAD`, `c/qwen38_metal.h` (`q38m_ahead_start`'s note), after the qwen36 graph's
+`QWEN36_DECODE_AHEAD`. The GPU routes each layer itself (`q38_route`) and the experts' kernels find their
+slots in a table of GPU addresses, every layer's experts by key layer E + expert (`q36_expert_*_gq_tab`,
+the table brought up to the CPU's per-layer LRU caches before each window, `q38m_table_sync`), so the
+layers of a window are encoded before any router has run. A choice whose expert the layer's cache lacks
+sets the gate (buffer 30, `q36_gpu_gate`) with its layer: every q38 kernel (and the int8 trunk's small-batch
+kernels a verify uses) checks it and does nothing, so the state is as that layer's trunk, router and shared
+expert left it; the CPU then takes that layer as a step that waits does (`q38m_experts`: its routing of the
+same logits, the misses read) and goes on from the next. The layers that ran go into the cache's books as a
+waiting step would have put them (`q38m_ahead_books`: the same `q38_expert_get_batch` calls in the same
+order, so the recency, the hits and misses, the route trace and the usage history are the waiting path's).
+A gated scope (`q36_gpu_gate_scope`) names any kernel encoded ahead without the check.
+
+`q38_route` is `q38_route_row` bit for bit. Its softmax's exponentials are Apple libm's `expf`, which is
+not correctly rounded (1.19 million of the 1.12 billion floats in [-104, 0] differ from the double
+`exp` rounded) and which Metal's `exp` misses on 21.9 million: it is, disassembled (`dyld_info
+-disassemble` of `libsystem_m`), k = rint(x 128 / ln 2) by an fma against 1.5 2^52, r = x 128 / ln 2 - k
+fused, 2^(k / 128) from a 128-entry table, and 1 + r (c1 + c0 r) in three more fmas, rounded to float. The
+kernel runs those six double operations in integers (`q38_sd`: m 2^e, a 128-bit fma rounded once to
+nearest even), and the CPU's double sums and divisions of the gates the same way. Checked: every negative
+float (2,139,095,041) through the engine's `q38_expf` against the host's `expf`, none differs (the engine
+also checks 65,536 of them at start and says so if another libm differs); the emulated sums and
+divisions against the CPU's on 1.6e8 random cases and the fast division against the long one on 5e7; the
+kernel's choices and gates against `q38_route_row` on 160,000 choices of random and tie-crafted logits,
+none differs. The exponentials it computes exactly are the few that can rank (every x within 2^-16 of the
+K-th largest: Apple's `expf` is non-decreasing, and from x >= -80 strictly smaller that far below, checked
+on every float), one a lane of a SIMD group; the K gates' sum is exact in doubles when each is 2^-27 or
+more (an integer sum). About 36 to 45 us a dispatch on the M1 Max.
+
+Two ways with a cache that does not hold every expert, both measured, neither faster here:
+
+- Windows (`Q38_METAL_AHEAD_WINDOW=N`): about a choice a layer misses (88% of the choices hits), so a window
+  stops almost every layer, and the layers encoded behind a miss cost their dispatches.
+- Layer by layer with the experts read ahead (`Q38_METAL_AHEAD=1`, `q38m_pipe`): at the start of layer i
+  the GPU reads the streams as the MoE will and routes them by the layer's router (a guess); the CPU,
+  woken by that batch's end, reads the guessed experts its cache lacks while the GPU runs the layer's
+  trunk, and only then encodes the route and the experts. The guess's quality on the real model over
+  128 tokens, of the choices and of the misses it names: the MoE's HC read before the attention 79% and
+  67%; the previous layer's MoE input by this layer's router 59% and 40%. Of the experts read ahead, the
+  share then chosen: that MoE read 75%, the attention's HC read 52%, the MoE read with the last step's
+  mixing of the streams (no matrices) 66%. More names (`Q38_METAL_GUESS` 10, 12) read more and stop less,
+  at the same speed.
+
+Measured on the UD-Q4_K_XL, cache 165 a layer, a 32 GB M1 Max:
+
+| | |
+|---|---|
+| exact (`QWEN36_METAL_EXACT=1`, the CPU's exact settings, `Q38_MTP=0`), the France question, 32 tokens | layer by layer, windows of 4 and the default: the waiting path's logits bit for bit (31 forwards, a verify among them); against the CPU 1.91e-6 of the largest logit, argmax 32 of 32, the same text |
+| short prompt, 128 tokens, default settings, waiting and ahead (layer by layer) alternated after a warm-up | waiting 14.14 and 14.55 tok/s; ahead 13.71 and 13.92 |
+| the same, prompt lookup off, the last 64 steps | waiting 54.4 ms a step (29.3 of it the GPU's own), layer by layer 52.4 (35.9: the guesses, the routes, the stopped layers again), windows of 4 53.6 (34.3) |
+| 512 tokens | waiting 19.69 tok/s, layer by layer 19.83 |
+| layer by layer, a step | 85% of the layers ahead, 5.8 stops (1.5 ms each), 19 experts read ahead (75% then chosen), 14 ms of reads beside the trunks |
+| 3,852-token prompt, time to the first token | 21.4 s, its rows routed on the GPU (the CPU's routing 0.77 s to 0.03 s); 21.6 with the CPU routing them; phase 4 21.9 |
+| decode after it, 128 tokens | 17.0 to 18.5 tok/s, waiting or ahead (the runs' spread) |
+| peak footprint | the default as phase 4 (16.9 GB short, 20.9 GB the long prompt); layer by layer 17.7 GB short (the reads ahead not chosen fill the caches sooner); swap 3,059 MB at the start, 3,099 after the first long-prompt run, no growth in the others |
+
+Why no gain: the misses' reads (0.7 to 0.8 ms a 1.8 MB expert from the SSD; reading each tensor in four
+chunks at once was slower) take as long as the GPU's work (about 19 of a step's 55 ms against 29), and only a layer's
+trunk (about 0.5 ms) is there to hide them behind, while going ahead costs the GPU 5 to 7 ms a step.
+So the default runs ahead only when every layer's cache holds all of its experts, where nothing is read
+and a step is one batch (the qwen36 graph measured +27% so, on Qwen3.6); that case is tested on the
+fixture, not on this 32 GB machine (the slots would need 18.5 GB). With a shorter cache the steps wait,
+as in phase 4, with two changes that keep the bits: a layer's cached experts' products run while its
+misses are read (`q38m_experts` splits them), and a prompt's rows are routed on the GPU
+(`Q38_METAL_ROUTE_ROWS`). Layer-major prompts (each layer's experts read once per prompt instead of once
+per segment) would cut the prompt's reads but hold every row's eight expert outputs (252 MB at 3,852
+rows), so they are not done.
+
 ## Recommendation as first written
 
 

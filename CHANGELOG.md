@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Qwen4-35B-A3B's decode steps ahead of their routers on a Mac's GPU** (`qwen38` with `METAL=1`,
+  `Q38_METAL_AHEAD`). The GPU routes each layer itself (`q38_route`: the CPU's `q38_route_row` choices and
+  gates bit for bit, Apple libm's `expf` and the double sums and divisions emulated in integers, checked on
+  every negative float) and the routed experts find their slots in a table of GPU addresses, so a step's
+  layers are encoded before their routers run; a choice not cached sets a gate that stops what follows, and
+  the CPU reads the misses and goes on. The logits are the waiting path's bit for bit and the cache's books
+  its own. With every expert cached a step is one batch (on by default there); with a 32 GB M1 Max's cache
+  of 165 of 256 experts a layer, windows and a layer-by-layer mode reading each layer's guessed experts
+  while its trunk runs (`Q38_METAL_AHEAD=1`) were measured no faster than waiting (the misses' reads take as
+  long as the GPU's work), so such a cache waits unless asked. A prompt's rows are routed on the GPU
+  (`Q38_METAL_ROUTE_ROWS`), and a layer's cached experts compute while its misses are read
+  ([the research](docs/research/qwen4-on-metal.md)).
 - **Qwen4-35B-A3B's prompts and verifies on a Mac's GPU** (`qwen38` with `METAL=1`, `c/qwen38_metal.h`).
   Every q38 kernel takes rows, and a prompt runs on the GPU in segments of `Q38_METAL_PROMPT_ROWS`
   (1024) rows: the CPU routes each layer's rows and loads their experts (all at once where the layer's
