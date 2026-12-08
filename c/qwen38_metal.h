@@ -1,5 +1,6 @@
-/* qwen38_metal.h -- Qwen3.8 / Qwen4's forwards on a Mac's GPU (Metal), phase 5: decode steps,
- * prompts and verifies; decode steps and verifies ahead of their routers (q38m_ahead_start's note).
+/* qwen38_metal.h -- Qwen3.8 / Qwen4's forwards on a Mac's GPU (Metal), phase 6: decode steps,
+ * prompts (layer by layer) and verifies; decode steps and verifies ahead of their routers
+ * (q38m_ahead_start's note).
  *
  * Included by qwen38_core.h in a `make qwen38 METAL=1` build (QWEN38_METAL_GRAPH). It reuses the
  * qwen36 engine's Metal library (qwen36_gpu.h, qwen36_metal.m, metal/qwen36.metal) unchanged, and
@@ -8,7 +9,9 @@
  * the others, so a decode step is the one-row case).
  *
  * What runs where, per forward of S rows (a decode step S = 1, a verify S = k + 1 <= 8, a prompt
- * more; q38m_forward cuts a prompt into segments of Q38_METAL_PROMPT_ROWS rows, q38m_rows runs one):
+ * more; q38m_forward cuts a prompt into segments of Q38_METAL_PROMPT_ROWS rows, q38m_rows runs one;
+ * a prompt of several segments runs layer by layer over chunks of Q38_METAL_LAYER_ROWS rows,
+ * q38m_rows_lm: each layer's experts found once a chunk):
  *   host: the tokens' embeddings (the four streams), the RoPE angles of the positions, the PLE's
  *         n-gram rows (q38m_ple_rows, as the Vulkan chain's q38c_ple_rows), and at every layer
  *         the routing of every row: the softmax and top-k of the router's logits (q38_route_row,
@@ -83,6 +86,8 @@ enum { Q38M_GQ = 1, Q38M_F32, Q38M_I8 };
 /* a prompt's rows a segment (Q38_METAL_PROMPT_ROWS), and the rows its attention runs at once */
 #define Q38M_PROMPT_ROWS 1024
 #define Q38M_ATT_ROWS 32
+/* a prompt's rows layer by layer at most (Q38_METAL_LAYER_ROWS; 0: segment by segment), q38m_rows_lm */
+#define Q38M_LAYER_ROWS 4096
 /* a prompt's attention sums its values in chunks of this many rows (a decode step's and a
  * verify's: Q38_ATTN_CHUNK); Q38M_ATT_ROWS x Q38_ATTN_ROWS / Q38M_ATT_CHUNK chunks of scratch is
  * Q38_SPEC_ROWS x Q38_ATTN_ROWS / Q38_ATTN_CHUNK, a verify's */
@@ -125,8 +130,13 @@ typedef struct {
     Q38mLayer *L;
     Q38mGr fg;
     Q38mW head;
-    /* the rows' buffers, rows_cap rows each (q38m_rows_reserve) */
-    int rows_cap;
+    /* the rows' buffers (q38m_rows_reserve): the segment's scratch rows_cap rows each; those a layer's
+     * segments share in a prompt run layer by layer (q38m_rows_lm: the streams hrows_cap, the rest prows_cap) */
+    int rows_cap, prows_cap, hrows_cap;
+    int lm_rows;                               /* Q38_METAL_LAYER_ROWS: the most rows a prompt runs layer by layer */
+    float *hyper_own;                          /* the host's streams of a prompt, page aligned (q38m_hyper_alloc) */
+    size_t hyper_own_n;
+    unsigned long long lm_chunks, lm_segments, lm_wrapped;
     q36_tensor *hyper, *hn, *low, *mix, *mixed, *inja, *injm, *blk, *q, *k, *v, *qo, *heads, *ip, *iq;
     q36_tensor *qkv, *z, *dnb, *dna, *convo, *dny, *lg, *sgv, *suv, *shv, *ds, *sgd, *routed;
     q36_tensor *emb, *keys, *val, *gated, *normv, *pkn, *pqn, *rot;
@@ -308,6 +318,10 @@ static void q38m_report(void) {
         fprintf(stderr, "[qwen38-metal] GPU steps: the first three %.1f, %.1f and %.1f ms; the last %d %.1f ms each\n",
                 g->step_ms[0], g->step_ms[1], g->step_ms[2], n - h, late / (n - h));
     }
+    if (g->lm_chunks)
+        fprintf(stderr, "[qwen38-metal] prompts layer by layer: %llu chunks of up to %d rows in %llu segments (%llu with the "
+                        "host's streams in place)\n", g->lm_chunks, g->lm_rows / g->seg_rows * g->seg_rows, g->lm_segments,
+                g->lm_wrapped);
     if (g->qsa_layers)
         fprintf(stderr, "[qwen38-metal] QSA's selection on the GPU: %llu layer rows (%llu of them prompts')\n",
                 g->qsa_layers, g->qsa_prompt);
@@ -498,35 +512,49 @@ static void q38m_rows_free(void) {
     for (size_t k = 0; k < sizeof t / sizeof t[0]; k++) { q36_tensor_free(*t[k]); *t[k] = NULL; }
     free(g->host_routed); free(g->lgh); free(g->egate); free(g->eidx);
     g->host_routed = g->lgh = g->egate = NULL; g->eidx = NULL;
-    g->rows_cap = 0;
+    g->rows_cap = g->prows_cap = g->hrows_cap = 0;
 }
-/* Every row's buffer for `rows` rows (none when they hold that many already; with the GPU idle when
- * they grow or shrink). 0 when out of memory: none is left. */
-static int q38m_rows_reserve(Model *m, int rows) {
+/* Every row's buffer (none when they hold as many already; with the GPU idle when they grow or shrink):
+ * a segment's scratch for `rows` rows; the buffers a layer's segments share in a prompt run layer by layer
+ * (q38m_seg_bind's: the MoE's input, its pending output and gates, the router's logits, the n-gram rows,
+ * the angles, the choices) for `prows` rows, the streams for `hrows` (a prompt's streams the host's own,
+ * wrapped: a segment's). A prompt in segments: all three the segment's. 0 when out of memory: none is
+ * left. */
+static int q38m_rows_reserve(Model *m, int rows, int prows, int hrows) {
     Q38Metal *g = &g_q38m; Cfg *c = &m->c;
-    if (rows == g->rows_cap) return 1;
+    if (prows < rows) prows = rows;
+    if (hrows < rows) hrows = rows;
+    if (rows == g->rows_cap && prows == g->prows_cap && hrows == g->hrows_cap) return 1;
     q38m_rows_free();
-    size_t n = (size_t)rows;
+    size_t n = (size_t)rows, np = (size_t)prows, nh = (size_t)hrows;
     int H = c->hidden, W = c->hc_width, C = c->hc_count, D = c->head_dim, K = c->topk > 0 ? c->topk : 1;
     int V = c->dn_vheads * c->dn_vdim, CD = c->dn_conv_dim, KVD = c->kv_heads * D, QD = c->q_heads * D;
     int IQ = c->idx_qheads, ID = c->idx_dim, E = c->experts > 0 ? c->experts : 1, SI = c->shared_inter;
     int ok = 1;
 #define Q38M_T(f, k) (ok = ok && (g->f = q36_tensor_new(n * (size_t)(k) * sizeof(float))) != NULL)
-    Q38M_T(hyper, W); Q38M_T(hn, W); Q38M_T(low, c->hc_rank); Q38M_T(mix, W); Q38M_T(mixed, H); Q38M_T(inja, C);
-    Q38M_T(injm, C); Q38M_T(blk, H); Q38M_T(q, 2 * QD); Q38M_T(k, KVD); Q38M_T(v, KVD); Q38M_T(qo, QD);
+#define Q38M_P(f, k) (ok = ok && (g->f = q36_tensor_new(np * (size_t)(k) * sizeof(float))) != NULL)
+    ok = ok && (g->hyper = q36_tensor_new(nh * (size_t)W * sizeof(float))) != NULL;
+    Q38M_T(hn, W); Q38M_T(low, c->hc_rank); Q38M_T(mix, W); Q38M_P(mixed, H); Q38M_T(inja, C);
+    Q38M_P(injm, C); Q38M_T(blk, H); Q38M_T(q, 2 * QD); Q38M_T(k, KVD); Q38M_T(v, KVD); Q38M_T(qo, QD);
     Q38M_T(heads, QD); Q38M_T(ip, (IQ + 1) * ID); Q38M_T(iq, IQ * ID); Q38M_T(qkv, CD); Q38M_T(z, V);
-    Q38M_T(dnb, c->dn_vheads); Q38M_T(dna, c->dn_vheads); Q38M_T(convo, CD); Q38M_T(dny, V); Q38M_T(lg, E);
-    Q38M_T(sgv, SI); Q38M_T(suv, SI); Q38M_T(shv, SI); Q38M_T(ds, H); Q38M_T(sgd, 1); Q38M_T(routed, H);
-    Q38M_T(emb, c->ple_dim > 0 ? c->ple_dim : 1); Q38M_T(keys, W); Q38M_T(val, H); Q38M_T(gated, W);
-    Q38M_T(normv, W); Q38M_T(pkn, W); Q38M_T(pqn, W); Q38M_T(rot, c->rotary_dim > 0 ? c->rotary_dim : 2);
-    Q38M_T(pairs, K); Q38M_T(ew, K); Q38M_T(rids, K);
-    if (g->experts_on) { Q38M_T(eh, (size_t)K * c->inter); Q38M_T(ey, (size_t)K * H); }
+    Q38M_T(dnb, c->dn_vheads); Q38M_T(dna, c->dn_vheads); Q38M_T(convo, CD); Q38M_T(dny, V); Q38M_P(lg, E);
+    Q38M_T(sgv, SI); Q38M_T(suv, SI); Q38M_T(shv, SI); Q38M_P(ds, H); Q38M_P(sgd, 1);
+    Q38M_P(emb, c->ple_dim > 0 ? c->ple_dim : 1); Q38M_T(keys, W); Q38M_T(val, H); Q38M_T(gated, W);
+    Q38M_T(normv, W); Q38M_T(pkn, W); Q38M_T(pqn, W); Q38M_P(rot, c->rotary_dim > 0 ? c->rotary_dim : 2);
+    Q38M_P(pairs, K); Q38M_P(ew, K); Q38M_P(rids, K);
+    if (g->experts_on) {
+        Q38M_P(eh, (size_t)K * c->inter); Q38M_P(ey, (size_t)K * H);
+        /* the CPU's routed sum (a layer the GPU's experts could not take) in the experts' outputs' bytes:
+         * the HC apply reads one or the other, and the experts after it write them once it has */
+        ok = ok && (g->routed = q36_tensor_view(g->ey, 0, np * H * sizeof(float))) != NULL;
+    } else Q38M_P(routed, H);
 #undef Q38M_T
-    ok = ok && (g->host_routed = (float *)malloc(n * H * sizeof(float))) &&
-         (g->lgh = (float *)malloc(n * E * sizeof(float))) && (g->egate = (float *)malloc(n * K * sizeof(float))) &&
-         (g->eidx = (int *)malloc(n * K * sizeof(int)));
+#undef Q38M_P
+    ok = ok && (g->host_routed = (float *)malloc(np * H * sizeof(float))) &&
+         (g->lgh = (float *)malloc(np * E * sizeof(float))) && (g->egate = (float *)malloc(np * K * sizeof(float))) &&
+         (g->eidx = (int *)malloc(np * K * sizeof(int)));
     if (!ok) { q38m_rows_free(); return 0; }
-    g->rows_cap = rows;
+    g->rows_cap = rows; g->prows_cap = prows; g->hrows_cap = hrows;
     return 1;
 }
 
@@ -799,7 +827,7 @@ static void q38m_start(Model *m) {
         return;
     }
     if (!q38m_experts_start(m)) return;
-    if (!q38m_rows_reserve(m, Q38_SPEC_ROWS)) {
+    if (!q38m_rows_reserve(m, Q38_SPEC_ROWS, Q38_SPEC_ROWS, Q38_SPEC_ROWS)) {
         fprintf(stderr, "[qwen38-metal] off: out of GPU memory for a verify's rows\n");
         return;
     }
@@ -820,6 +848,10 @@ static void q38m_start(Model *m) {
     g->seg_rows = se && *se ? atoi(se) : Q38M_PROMPT_ROWS;
     if (g->seg_rows < Q38_SPEC_ROWS) g->seg_rows = Q38_SPEC_ROWS;
     if (g->seg_rows > 8192) g->seg_rows = 8192;
+    const char *le = getenv("Q38_METAL_LAYER_ROWS");
+    g->lm_rows = le && *le ? atoi(le) : Q38M_LAYER_ROWS;
+    if (g->lm_rows < 0) g->lm_rows = 0;
+    if (g->lm_rows > 65536) g->lm_rows = 65536;
     g->on = 1;
     g->dn_where = Q38M_HOST; g->host_zero = 1;
     atexit(q38m_report);
@@ -925,6 +957,15 @@ static float *q38_kv_falloc(int64_t n) {
     if (posix_memalign(&p, Q38M_PAGE, q38m_kv_bytes(n ? n : 1))) { fprintf(stderr, "OOM allocating %lld floats\n", (long long)n); exit(1); }
     return (float *)p;
 }
+/* A prompt's streams on the host, page aligned and a whole number of pages (q38_forward's, when the path is
+ * on), so a prompt run layer by layer reads and writes them in place (q38m_forward wraps them): no copy of
+ * every row's four streams on the GPU. */
+static float *q38m_hyper_alloc(int64_t n) {
+    float *p = q38_kv_falloc(n);
+    g_q38m.hyper_own = p; g_q38m.hyper_own_n = (size_t)n;
+    return p;
+}
+
 static void q38m_kv_drop(Q38mLayer *L) {
     q36_tensor_free(L->kc); q36_tensor_free(L->vc); q36_tensor_free(L->ikc); q36_tensor_free(L->bk);
     L->kc = L->vc = L->ikc = L->bk = NULL;
@@ -1663,6 +1704,125 @@ static int q38m_rows(Model *m, const int *ids, int s0, int n, int pos_base, int 
     return ok;
 }
 
+/* ---- a prompt layer by layer (q38m_rows_lm) ----------------------------------------------
+ * A prompt in segments runs every layer on a segment's rows before the next segment: each layer's experts
+ * are found (and its misses read from the file) once a segment. Layer by layer instead, every segment of a
+ * chunk of the prompt (Q38_METAL_LAYER_ROWS rows) goes through a layer before the next layer starts: the
+ * segments' trunks one after the other (their DeltaNet, PLE and KV rows carried from one to the next, as
+ * between segments), the chunk's rows routed at once, one wait, the layer's experts found and loaded once
+ * for all of them (q38m_experts on the chunk's rows: groups of half the cache where the cache holds fewer
+ * than the chunk chose), their products, and the next layer. A segment's rows get the same kernels on the
+ * same rows as in segments; only the experts' products run on more rows a call (a choice's bits do not
+ * depend on the others in exact mode). What the segments share lives for the chunk: the MoE's input, its
+ * pending outputs (topk rows of hidden a row: 64 KiB a row on Qwen4-35B-A3B) and gates, the shared expert's
+ * output, the router's logits, the n-gram rows and the angles (q38m_rows_reserve's prows); the streams are
+ * the host's own (q38m_hyper_alloc, wrapped), else the chunk's in a buffer. A segment's kernels read and
+ * write views of them (q38m_seg_bind). */
+enum { Q38M_SV = 11 };
+/* the fields a segment's views stand in for, and their floats a row */
+static void q38m_seg_fields(Model *m, q36_tensor **f[Q38M_SV], size_t per[Q38M_SV]) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    q36_tensor **ff[Q38M_SV] = {&g->hyper, &g->mixed, &g->injm, &g->lg, &g->ds, &g->sgd, &g->ew, &g->ey, &g->emb,
+                                &g->rot, &g->routed};
+    size_t pp[Q38M_SV] = {(size_t)c->hc_width, (size_t)c->hidden, (size_t)c->hc_count, (size_t)c->experts,
+                          (size_t)c->hidden, 1, (size_t)c->topk, (size_t)c->topk * c->hidden,
+                          (size_t)(c->ple_dim > 0 ? c->ple_dim : 1), (size_t)(c->rotary_dim > 0 ? c->rotary_dim : 2),
+                          (size_t)c->hidden};
+    memcpy(f, ff, sizeof ff);
+    memcpy(per, pp, sizeof pp);
+}
+/* segment k's views (sv[k * Q38M_SV + j]) bound in place of the tensors, or the tensors back (k < 0: orig) */
+static void q38m_seg_bind(Model *m, q36_tensor **orig, q36_tensor **sv, int k) {
+    q36_tensor **f[Q38M_SV]; size_t per[Q38M_SV];
+    q38m_seg_fields(m, f, per);
+    for (int j = 0; j < Q38M_SV; j++) *f[j] = k < 0 ? orig[j] : sv[(size_t)k * Q38M_SV + j];
+}
+
+/* The forward's rows s0 .. s0 + n - 1 (a prompt's chunk: n > the segment's rows) layer by layer, in segments of
+ * seg_rows; hyp: the chunk's streams (n rows, in and out). With nl > 0 the final mixer and lm_head of its last
+ * nl rows into g->logits. The GPU idle at the end. 1 done, 0 a kernel refused or the GPU failed, 2 stopped by a
+ * served prompt's STOP between two layers (the state partway: the caller puts it back). */
+static int q38m_rows_lm(Model *m, const int *ids, int s0, int n, int pos_base, int nl, q36_tensor *hyp, double *t_wait,
+                        double *t_moe) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    int seg = g->seg_rows, nseg = (n + seg - 1) / seg, half = c->rotary_dim / 2, pos0 = pos_base + s0;
+    if (half) {   /* q38_rope's angles of every row of the chunk */
+        float *rot = q36_tensor_data(g->rot);
+        for (int r = 0; r < n; r++)
+            for (int k = 0; k < half; k++) {
+                float ang = (float)(pos0 + r) / powf(c->theta, (float)(2 * k) / c->rotary_dim);
+                rot[((size_t)r * half + k) * 2] = cosf(ang); rot[((size_t)r * half + k) * 2 + 1] = sinf(ang);
+            }
+    }
+    if (c->ple_layer >= 0) q38m_ple_rows(m, ids, s0, n, q36_tensor_data(g->emb));
+    q36_tensor **f[Q38M_SV], *base[Q38M_SV], *orig[Q38M_SV];   /* the views' bases; the tensors as they were */
+    size_t per[Q38M_SV];
+    q38m_seg_fields(m, f, per);
+    for (int j = 0; j < Q38M_SV; j++) base[j] = orig[j] = *f[j];
+    base[0] = hyp;
+    q36_tensor **sv = (q36_tensor **)calloc((size_t)nseg * Q38M_SV, sizeof(q36_tensor *));
+    int ok = sv != NULL, stopped = 0;
+    for (int k = 0; ok && k < nseg; k++) {
+        int nk = n - k * seg < seg ? n - k * seg : seg;
+        for (int j = 0; ok && j < Q38M_SV; j++)
+            ok = (sv[(size_t)k * Q38M_SV + j] = q36_tensor_view(base[j], (size_t)k * seg * per[j] * 4,
+                                                                (size_t)nk * per[j] * 4)) != NULL;
+    }
+    int pending = 0;   /* the last layer's routed experts: 1 in routed (the CPU's), 2 in ey (the GPU's), gates in ew */
+    int gpu_routed = g->route_rows > 0 && n >= g->route_rows && c->experts <= 512 && c->topk <= 8;
+    for (int i = 0; ok && i < c->layers; i++) {
+        if (i && coli_prompt_break()) { stopped = 1; break; }   /* a served prompt's STOP, between two layers */
+        for (int k = 0; ok && k < nseg; k++) {
+            int nk = n - k * seg < seg ? n - k * seg : seg;
+            q38m_seg_bind(m, orig, sv, k);
+            ok = q38m_trunk(m, i, nk, pos0 + k * seg, 0, pending, g->ew);
+        }
+        q38m_seg_bind(m, orig, sv, -1);
+        if (ok && gpu_routed)
+            ok = q38k_route(g->rids, g->ew, g->lg, NULL, NULL, n, c->experts, c->topk, c->norm_topk, 0, i, 0);
+        int mark = ok ? q36_gpu_mark() : 0;   /* the GPU runs up to the routers' logits */
+        ok = mark != 0;
+        for (int k = 0; ok && k < nseg; k++) {   /* the shared expert while the CPU finds the routed ones */
+            q38m_seg_bind(m, orig, sv, k);
+            ok = q38m_shared(m, i, n - k * seg < seg ? n - k * seg : seg);
+        }
+        q38m_seg_bind(m, orig, sv, -1);
+        ok = ok && q36_gpu_flush();
+        double tw = now_s();
+        ok = ok && q36_gpu_wait_mark(mark);
+        double tm = now_s();
+        *t_wait += tm - tw;
+        if (!ok) break;
+        int on_gpu = q38m_experts(m, i, n, gpu_routed);
+        if (on_gpu < 0) { ok = 0; break; }
+        if (on_gpu) {
+            g->moe_gpu++;
+            pending = 2;
+        } else {   /* the GPU idle: the CPU may take any slot */
+            q38_moe_ex(m, &m->L[i], i, (const float *)q36_tensor_data(g->mixed), n, g->host_routed,
+                       (const float *)q36_tensor_data(g->lg), 1);
+            memcpy(q36_tensor_data(g->routed), g->host_routed, (size_t)n * c->hidden * sizeof(float));
+            g->moe_cpu++;
+            pending = 1;
+        }
+        *t_moe += now_s() - tm;
+    }
+    q36_tensor *view = NULL;
+    for (int k = 0; ok && !stopped && k < nseg; k++) {   /* the last layer's MoE; the head on the last segment */
+        q38m_seg_bind(m, orig, sv, k);
+        ok = q38m_tail(m, n - k * seg < seg ? n - k * seg : seg, k == nseg - 1 ? nl : 0, pending, g->ew, &view);
+    }
+    q38m_seg_bind(m, orig, sv, -1);
+    double tw = now_s();
+    ok = q36_gpu_sync() && ok;
+    *t_wait += now_s() - tw;
+    q36_tensor_free(view);
+    for (size_t k = 0; sv && k < (size_t)nseg * Q38M_SV; k++) q36_tensor_free(sv[k]);
+    free(sv);
+    g->lm_chunks++; g->lm_segments += (unsigned long long)nseg;
+    return !ok ? 0 : stopped ? 2 : 1;
+}
+
 /* The forward of ids[0..S) at pos_base on the GPU: 1 done (the last nlogits rows' logits in logit,
  * every row's final streams in hyper_h with want_streams), 0 declined with nothing changed (or
  * stopped by a served prompt's STOP between two segments: the CPU's loop sees it next). hyper_h
@@ -1674,15 +1834,22 @@ static int q38m_forward(Model *m, const int *ids, int S, int pos_base, int nlogi
     Cfg *c = &m->c;
     int ns = m->snap_rows > 0 ? m->snap_rows : 0, verify = ns > 0, prompt = S > 1 && !verify;
     int seg = S < g->seg_rows ? S : g->seg_rows, last = S - (S - 1) / seg * seg;   /* the last segment's rows */
+    /* a prompt of more than a segment layer by layer (q38m_rows_lm), in chunks of a whole number of segments */
+    int chunk = seg, lm = g->lm_rows / g->seg_rows * g->seg_rows;
+    if (prompt && g->experts_on && lm > g->seg_rows && S > g->seg_rows) chunk = S < lm ? S : lm;
+    int W = c->hc_width;
+    q36_tensor *hw = NULL;   /* the host's streams, wrapped (q38m_hyper_alloc's) */
     int decline = g->failed || S < 1 || nlogits < 1 || nlogits > Q38_SPEC_ROWS || nlogits > last ||
                   pos_base + S > m->kv_cap || m->mux_rows || m->mpos || m->vis_map || echo ||
                   (prompt && !g->prompts) || (verify && (!g->verifies || ns > Q38_SPEC_SNAPS || ns >= S || S > seg));
     if (!decline && S == 1 && !verify && g->decline_every > 0 && ++g->decode_asked % (unsigned)g->decline_every == 0)
         decline = 1;
-    if (!decline && g->rows_cap != (seg > Q38_SPEC_ROWS ? seg : Q38_SPEC_ROWS) &&
-        !q38m_rows_reserve(m, seg > Q38_SPEC_ROWS ? seg : Q38_SPEC_ROWS)) {   /* a prompt's, or back to a verify's */
-        fprintf(stderr, "[qwen38-metal] out of GPU memory for %d rows: the CPU runs the forward at %d\n", seg, pos_base);
-        if (!q38m_rows_reserve(m, Q38_SPEC_ROWS)) g->failed = 1;
+    if (!decline && chunk > seg && !g->no_wrap && hyper_h == g->hyper_own && g->hyper_own_n >= (size_t)S * W)
+        hw = q36_tensor_wrap(hyper_h, q38m_kv_bytes((int64_t)S * W));
+    int rows = seg > Q38_SPEC_ROWS ? seg : Q38_SPEC_ROWS;   /* a prompt's, or back to a verify's */
+    if (!decline && !q38m_rows_reserve(m, rows, chunk > seg ? chunk : rows, chunk > seg && !hw ? chunk : rows)) {
+        fprintf(stderr, "[qwen38-metal] out of GPU memory for %d rows: the CPU runs the forward at %d\n", chunk, pos_base);
+        if (!q38m_rows_reserve(m, Q38_SPEC_ROWS, Q38_SPEC_ROWS, Q38_SPEC_ROWS)) g->failed = 1;
         decline = 1;
     }
     if (!decline && verify && !q38m_snaps(m, ns)) {
@@ -1694,8 +1861,8 @@ static int q38m_forward(Model *m, const int *ids, int S, int pos_base, int nlogi
         fprintf(stderr, "[qwen38-metal] out of GPU memory for the KV rows at position %d: the CPU runs the forward\n", pos_base);
         decline = 1;
     }
-    if (decline) { g->declined++; return 0; }
-    int W = c->hc_width, KVH = c->kv_heads, D = c->head_dim, ID = c->idx_dim, cap = m->kv_cap;
+    if (decline) { q36_tensor_free(hw); g->declined++; return 0; }
+    int KVH = c->kv_heads, D = c->head_dim, ID = c->idx_dim, cap = m->kv_cap;
     double t0 = now_s(), tw = 0, tm = 0;
     tb = t0 - tb;
     Q36WaitStats ws0;
@@ -1705,14 +1872,25 @@ static int q38m_forward(Model *m, const int *ids, int S, int pos_base, int nlogi
     int ok = 1, stopped = 0;
     g->snap_valid = 0;
     g->in_prompt = prompt;
-    for (int s0 = 0; ok && s0 < S; s0 += seg) {
-        int n = S - s0 < seg ? S - s0 : seg;
+    for (int s0 = 0; ok && s0 < S; s0 += chunk) {
+        int n = S - s0 < chunk ? S - s0 : chunk;
         if (s0 && coli_prompt_break()) { stopped = 1; break; }   /* a served prompt's STOP, between two segments */
-        memcpy(q36_tensor_data(g->hyper), hyper_h + (size_t)s0 * W, (size_t)n * W * sizeof(float));
-        ok = q38m_rows(m, ids, s0, n, pos_base, s0 + n == S ? nlogits : 0, ns, &tw, &tm);
-        if (ok && want_streams) memcpy(hyper_h + (size_t)s0 * W, q36_tensor_data(g->hyper), (size_t)n * W * sizeof(float));
-        g->segments += prompt;
+        if (!hw) memcpy(q36_tensor_data(g->hyper), hyper_h + (size_t)s0 * W, (size_t)n * W * sizeof(float));
+        if (n > seg) {   /* layer by layer */
+            q36_tensor *hyp = hw ? q36_tensor_view(hw, (size_t)s0 * W * 4, (size_t)n * W * 4) : g->hyper;
+            int r = hyp ? q38m_rows_lm(m, ids, s0, n, pos_base, s0 + n == S ? nlogits : 0, hyp, &tw, &tm) : 0;
+            if (hw) q36_tensor_free(hyp);
+            if (r == 2) { stopped = 1; break; }
+            ok = r == 1;
+            g->segments += (unsigned long long)((n + seg - 1) / seg);
+        } else {
+            ok = q38m_rows(m, ids, s0, n, pos_base, s0 + n == S ? nlogits : 0, ns, &tw, &tm);
+            g->segments += prompt;
+        }
+        if (ok && want_streams && !hw)
+            memcpy(hyper_h + (size_t)s0 * W, q36_tensor_data(g->hyper), (size_t)n * W * sizeof(float));
     }
+    if (hw) { g->lm_wrapped++; q36_tensor_free(hw); }
     if (!ok) {
         /* a kernel refused or the GPU failed partway: the state is neither the host's nor whole.
          * Nothing here can be replayed, so the run stops rather than continue from a wrong state. */

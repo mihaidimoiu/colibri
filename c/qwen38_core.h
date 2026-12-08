@@ -6219,7 +6219,12 @@ static void q38_embed_row(Model *m,int id,int abs_pos,float *out) {
 static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits,float **streams) {
     Cfg *c=&m->c;int H=c->hidden,W=c->hc_width,C=c->hc_count;
     m->timers.forwards++;
+#ifdef QWEN38_METAL_GRAPH
+    /* a prompt's streams page aligned: the GPU reads and writes them in place (q38m_hyper_alloc) */
+    float *hyper=g_q38m.on&&S>Q38_SPEC_ROWS?q38m_hyper_alloc((int64_t)S*W):falloc((int64_t)S*W);
+#else
     float *hyper=falloc((int64_t)S*W);
+#endif
     /* Le righe PLE partono ADESSO, non al layer 2 dove servono: sono note dagli
      * id dei token soltanto, e i due layer che le precedono danno il tempo di
      * farle arrivare dal disco. */

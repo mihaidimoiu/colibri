@@ -417,7 +417,48 @@ as in phase 4, with two changes that keep the bits: a layer's cached experts' pr
 misses are read (`q38m_experts` splits them), and a prompt's rows are routed on the GPU
 (`Q38_METAL_ROUTE_ROWS`). Layer-major prompts (each layer's experts read once per prompt instead of once
 per segment) would cut the prompt's reads but hold every row's eight expert outputs (252 MB at 3,852
-rows), so they are not done.
+rows), so they are not done (phase 6 did them).
+
+## Route A, phase 6 (2026-12-08): prompts layer by layer
+
+`Q38_METAL_LAYER_ROWS` (4096), `c/qwen38_metal.h` (`q38m_rows_lm`). A prompt of more than one segment
+(`Q38_METAL_PROMPT_ROWS`, 1024) no longer runs every layer on a segment before the next segment: every
+segment of a chunk of up to 4,096 rows goes through a layer, then the chunk's rows are routed at once (on
+the GPU), one wait, and the CPU finds and loads the layer's experts once for the chunk (`q38m_experts` on
+all its rows: groups of half the cache where the layer's cache holds fewer than the chunk chose), their
+products run on all the chunk's rows, then the next layer. A segment's trunk is the same kernels on the
+same rows as before (the DeltaNet, PLE and KV rows carried from segment to segment as between segments);
+only the experts' products take more rows a call. What the segments of a layer share lives for the chunk
+(`q38m_rows_reserve`'s `prows`): the MoE's input, its pending outputs (top-k rows of hidden a row) and
+gates, the shared expert's output, the router's logits, the n-gram rows and the angles, about 108 KB a row
+here (0.42 GB at 4,096 rows); a segment's kernels read views of them (`q38m_seg_bind`). The streams are the
+host's own: `q38_forward` allocates a prompt's page aligned (`q38m_hyper_alloc`) and the GPU wraps them, so
+the chunk's four streams (126 MB at 3,852 rows) are not copied. The CPU's routed sum (a layer left to the
+CPU) now lives in the experts' output buffer, which the HC apply reads instead. A longer prompt runs in
+chunks of whole segments; `0` keeps segment by segment. A served prompt's STOP is checked between layers.
+
+Measured on the UD-Q4_K_XL, cache 165 a layer, the 3,852-token prompt, 8 new tokens, alternated after a
+warm-up, nothing else running:
+
+| | time to the first token | the prompt on the GPU: waiting / the CPU's choice and loads | misses | peak footprint |
+|---|---|---|---|---|
+| segment by segment (`Q38_METAL_LAYER_ROWS=0`) | 20.53, 20.62 s | 13.0 / 7.2 s | 14,481 | 20.85 GB |
+| layer by layer, one chunk (default) | 15.78, 16.15, 16.04 s | 11.0 / 4.5 s | 9,650 | 21.15 GB |
+| chunks of 2,048 rows | 18.01 s | 11.7 / 6.0 s | | 20.96 GB |
+
+(The misses are the run's, its 7 decode steps included.) Swap: 2,915 MB before the first run, 3,213 after
+it (the warm-up), 3,381 to 3,413 MB over the rest with no growth from a run. The GPU's part shrinks too
+(13.0 to 11.0 s): fewer, larger expert batches and one wait a layer instead of four.
+
+Exactness: in exact mode (`QWEN36_METAL_EXACT=1`, the CPU's exact settings) the 3,852-token prompt's
+logits layer by layer are segment by segment's bit for bit (3 rows; 134.5 s each in exact mode); in the
+default settings too (3 rows, `cmp` equal). On the fixture (`test_prompt_layer_by_layer`): LONG in segments
+of 8 rows, one chunk of 64 or chunks of 24, the host's streams wrapped or copied, every expert cached or 10
+a layer: the CPU's tokens and logits within 1e-6, every prompt row's QSA selection the CPU's, and the
+logits' bits of the segment-by-segment run, with fewer misses (1,970 or 2,302 against 2,928 with 10 a
+layer). In fast mode on the fixture's 8-row segments the experts' products move from the one-row kernels
+to the matrix units' tiles (more than 8 rows a call), 3e-7 of the largest logit from segment by segment,
+the same tokens; at the real prompt's 1,024-row segments both use the tiles, and the bits were equal.
 
 ## Recommendation as first written
 

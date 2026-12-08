@@ -60,6 +60,9 @@ and fast), windows stopped in their middle by misses (Q38_METAL_AHEAD_WINDOW, th
 waiting run's), a small cache layer by layer with the guessed experts read ahead (Q38_METAL_AHEAD=1: every choice
 counted once, QSA's selections the CPU's), verifies (lookup's forced drafts, plain decoding's bits); a prompt routed
 on the GPU against the CPU routing it (Q38_METAL_ROUTE_ROWS=0). No kernel without the gate may be encoded ahead.
+
+Layer by layer (phase 6, Q38_METAL_LAYER_ROWS): a prompt of several segments runs each layer over a chunk's segments
+before the next layer, the layer's experts found once a chunk; exact, the bits of the same prompt segment by segment.
 """
 import json
 import math
@@ -346,6 +349,10 @@ HITS = re.compile(r"Expert cache hit rate: [\d.]+% \(hit=(\d+) miss=(\d+)\)")
 WAIT = {"Q38_METAL_AHEAD": "0"}   # every layer waits for the CPU's routing (phase 4)
 PIPE = {"Q38_METAL_AHEAD": "1"}   # with a cache short of a layer's experts: layer by layer, the guesses read ahead
 LOOKUP = re.compile(r"\[qwen38 lookup\] run: [^\n]*\((\d+)/(\d+) drafts in (\d+) verifies\)")
+SEGMENTS = {"Q38_METAL_PROMPT_ROWS": "8"}   # LONG's 57 prompt rows in 8 segments
+BY_SEGMENT = {"Q38_METAL_LAYER_ROWS": "0"}   # a prompt segment by segment (every layer on a segment, then the next)
+LAYER_MAJOR = re.compile(r"\[qwen38-metal\] prompts layer by layer: (\d+) chunks of up to \d+ rows in (\d+) segments "
+                         r"\((\d+) with the host's streams in place\)")
 # a cache of SMALL_CACHE experts a layer, of EXPERTS: a decode step reads experts from the file into slots the
 # GPU reads, and evicts others
 SMALL_CACHE = 10
@@ -728,12 +735,49 @@ class Qwen38MetalTest(Runs):
     def test_prompt_in_segments(self):
         """Q38_METAL_PROMPT_ROWS=8: LONG's 57 rows in 8 segments, the DeltaNet and PLE state, the KV rows and the
         block keys carried from one to the next; every prompt row's selection the CPU's."""
-        gpu = self.assert_exact(LONG, DROP_NEW, False, CHECK_ON, {"Q38_METAL_PROMPT_ROWS": "8"})
+        gpu = self.assert_exact(LONG, DROP_NEW, False, CHECK_ON, SEGMENTS, BY_SEGMENT)
         self.assertEqual(gpu["gpu_steps"], (DROP_NEW, 0), gpu["stderr"][-3000:])
         self.assertEqual(gpu["gpu_forwards"], (DROP_NEW - 1, 0, 1, gpu["prompt_tokens"], -(-gpu["prompt_tokens"] // 8)))
         self.assert_qsa(gpu, "a prompt in segments")
         self.assert_checked(gpu, "a prompt in segments")
         self.assertEqual(gpu["moe_layers"], ((DROP_NEW - 1 + gpu["gpu_forwards"][4]) * LAYERS, 0))
+
+    def test_prompt_layer_by_layer(self):
+        """Q38_METAL_LAYER_ROWS: LONG's 57 rows in segments of 8, every segment through a layer before the next layer
+        (one chunk of 64 rows, or chunks of 24: 24, 24, 9), the layer's experts found once a chunk. Exact: the CPU's
+        tokens and logits, every prompt row's selection the CPU's, and the bits of the same prompt segment by segment
+        (Q38_METAL_LAYER_ROWS=0), with every expert cached and with SMALL_CACHE (groups of half the cache over the
+        chunk's rows; fewer misses than segment by segment); the host's streams wrapped in place, or copied
+        (Q38_METAL_KV_WRAP=0)."""
+        for cap in (None, SMALL_CACHE):
+            cpu = self.cpu_small_long(cap)
+            seg = self.gpu_run(LONG, DROP_NEW, EXACT, GPU_EXACT, SEGMENTS, BY_SEGMENT, cap=cap)
+            self.assertIsNone(LAYER_MAJOR.search(seg["stderr"]), "Q38_METAL_LAYER_ROWS=0: segment by segment")
+            for rows, chunks in (("64", 1), ("24", 3)):
+                for env in ({}, {"Q38_METAL_KV_WRAP": "0"}):
+                    what = f"cap {cap}, chunks of {rows} rows {env}"
+                    gpu = self.assert_exact(LONG, DROP_NEW, False, CHECK_ON, SEGMENTS, {"Q38_METAL_LAYER_ROWS": rows},
+                                            env, cpu=cpu, cap=cap)
+                    self.assertEqual(gpu["gpu_steps"], (DROP_NEW, 0), what)
+                    self.assertEqual(gpu["gpu_forwards"], (DROP_NEW - 1, 0, 1, gpu["prompt_tokens"], 8), what)
+                    self.assert_checked(gpu, what)
+                    lm = LAYER_MAJOR.search(gpu["stderr"])
+                    self.assertIsNotNone(lm, what + "\n" + gpu["stderr"][-3000:])
+                    self.assertEqual(tuple(map(int, lm.groups())), (chunks, 8, 0 if env else 1), what)
+                    self.assertEqual(gpu["moe_layers"], ((DROP_NEW - 1 + chunks) * LAYERS, 0), what)
+                    self.assertEqual(gpu["rows"], seg["rows"], f"{what}: the logits' bits segment by segment")
+                    if cap:
+                        self.assertLess(gpu["hits"][1], seg["hits"][1], f"{what}: misses {gpu['hits']} {seg['hits']}")
+
+    def test_prompt_layer_by_layer_fast(self):
+        """The fast kernels layer by layer: the experts' products on a chunk's rows (the matrix units' tiles), within
+        FAST_TOL of the CPU while the tokens are its, and the segments' tokens."""
+        cpu = self.cpu_exact(LONG, DROP_NEW)
+        seg = self.gpu_run(LONG, DROP_NEW, EXACT, SEGMENTS, BY_SEGMENT)
+        gpu = self.gpu_run(LONG, DROP_NEW, EXACT, SEGMENTS, {"Q38_METAL_LAYER_ROWS": "64"})
+        self.assertIsNotNone(LAYER_MAJOR.search(gpu["stderr"]), gpu["stderr"][-3000:])
+        self.assert_near(cpu, gpu, FAST_TOL, "the GPU's fast kernels layer by layer")
+        self.assertEqual(gpu["tokens"], seg["tokens"])
 
     def test_prompt_on_the_cpu_then_decode_on_the_gpu(self):
         """Q38_METAL_PROMPT=0: the prompt the CPU's (its DeltaNet and PLE state, KV rows and n-gram history handed

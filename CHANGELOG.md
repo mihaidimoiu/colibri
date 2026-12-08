@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Qwen4-35B-A3B's prompts layer by layer on a Mac's GPU** (`qwen38` with `METAL=1`,
+  `Q38_METAL_LAYER_ROWS`, 4096). A prompt of more than one segment runs every segment through a layer
+  before the next layer, so each layer's experts are found and read from the file once a chunk of up to
+  4,096 rows instead of once a 1,024-row segment. A 3,852-token prompt's first token after 15.8 to 16.2 s
+  against 20.5 to 20.6 s segment by segment (32 GB M1 Max, cache 165 a layer), peak footprint 21.15 GB
+  against 20.85 (the chunk's pending expert outputs; the prompt's streams are the host's, wrapped). Exact
+  mode's logits are segment by segment's bit for bit. `0` keeps segment by segment
+  ([the research](docs/research/qwen4-on-metal.md)).
 - **Qwen4-35B-A3B's decode steps ahead of their routers on a Mac's GPU** (`qwen38` with `METAL=1`,
   `Q38_METAL_AHEAD`). The GPU routes each layer itself (`q38_route`: the CPU's `q38_route_row` choices and
   gates bit for bit, Apple libm's `expf` and the double sums and divisions emulated in integers, checked on
