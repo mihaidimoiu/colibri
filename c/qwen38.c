@@ -4038,11 +4038,13 @@ int main(int argc, char **argv) {
 #endif
 #ifdef QWEN38_METAL_GRAPH
     /* METAL=1: the forwards on the GPU (qwen38_metal.h: prompts, decode steps and verifies), its
-     * weights the host's bytes moved into Metal buffers. The MTP head's layer runs on the CPU (each
-     * draft a CPU pass of a whole layer, not measured here): unset, Q38_MTP leaves it off beside the
-     * GPU, as beside the chains. Prompt lookup's drafts are the host's tables and stay on. */
+     * weights the host's bytes moved into Metal buffers, and the MTP head's passes (q38m_mtp_rows).
+     * Its drafts are on as on the CPU: Qwen4-35B-A3B on a 32 GB M1 Max (cache 165 a layer) decoded
+     * 15.5 to 15.7 tok/s with them against 14.2 to 14.5 without. With the head on the CPU (each draft
+     * a CPU pass of a whole layer and of the whole vocabulary's lm_head: 13.9 tok/s) unset Q38_MTP
+     * leaves it off. Prompt lookup's drafts are the host's tables and stay on. */
     q38m_start(&m);
-    if (g_q38m.on && m.mtp && !(getenv("Q38_MTP") && *getenv("Q38_MTP"))) {
+    if (g_q38m.on && m.mtp && !g_q38m.mtp_on && !(getenv("Q38_MTP") && *getenv("Q38_MTP"))) {
         m.mtp = 0;
         fprintf(stderr, "[qwen38-metal] speculative decoding with the MTP head: off (its head would run on the CPU; "
                         "Q38_MTP=1 drafts anyway, COLI_METAL=0 runs everything on the CPU)\n");

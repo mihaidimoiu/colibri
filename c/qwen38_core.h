@@ -6651,6 +6651,20 @@ static void q38_mtp_rows(Model *m,const float *streams,const int *next,int S,int
         q38cc_mtp_host(m,pos_base);
     }
 #endif
+#ifdef QWEN38_METAL_GRAPH
+    {   /* the GPU runs the head's layer (qwen38_metal.h): its draft from the whole vocabulary's logits */
+        float *lo=draft?falloc(c->vocab):NULL;
+        int ran=q38m_mtp_rows(m,streams,next,S,pos_base,lo,hidden,1);
+        if(ran&&draft){
+            *draft=q38_argmax(lo,c->vocab);
+            m->mtp_p=q38_draft_p(lo,c->vocab,*draft);
+            if(g_q38_mtp_dump)q38_mtp_dump_record(m,lo,(Q38MtpDumpRow){pos_base+S-1,next[S-1]});
+        }
+        free(lo);
+        if(ran)return;
+        q38m_mtp_host(m,pos_base);   /* the head's rows from here are the host's */
+    }
+#endif
     int cap=q38_bounded_prefill_rows(S,0,(uint64_t)(3*W+2*H+C)*sizeof(float));
     float *hyper=falloc((int64_t)cap*W),*mixed=falloc((int64_t)cap*H);
     float *inject=falloc((int64_t)cap*C),*block=falloc((int64_t)cap*H);
@@ -6736,6 +6750,14 @@ static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row) {
         if(rc){int d=q38_argmax(lo,c->vocab);m->mtp_p=q38_draft_p(lo,c->vocab,d);free(lo);return d;}
         free(lo);
         q38cc_mtp_host(m,row);
+    }
+#endif
+#ifdef QWEN38_METAL_GRAPH
+    {   /* the GPU runs the head's layer: its tail row at `row`, hidden in and out */
+        float *lo=falloc(c->vocab);
+        if(q38m_mtp_rows(m,hidden,&tok,1,row,lo,hidden,0)){int d=q38_argmax(lo,c->vocab);m->mtp_p=q38_draft_p(lo,c->vocab,d);free(lo);return d;}
+        free(lo);
+        q38m_mtp_host(m,row);
     }
 #endif
     float *hyper=falloc(W),*mixed=falloc(H),*inject=falloc(C),*block=falloc(H);

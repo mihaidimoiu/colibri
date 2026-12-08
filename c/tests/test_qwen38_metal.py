@@ -12,7 +12,8 @@ tokenizer_config.json next to model.gguf. Its geometry is within the shared Meta
   4 query heads on 2 KV heads of 128, rotary 32; an indexer of 4 heads of 64 with a budget of 32 positions
   in blocks of 4 (small, so a prompt can pass it); DeltaNet 2 key heads and 4 value heads of 128;
   32 routed experts of 256, 8 a token, a shared expert of 256; the n-gram embedding (PLE) at layer 1
-  (ple.layers [1], 16 heads of 32); a byte-level vocabulary of 320 with the chat tokens; no MTP head.
+  (ple.layers [1], 16 heads of 32); a byte-level vocabulary of 320 with the chat tokens; no MTP head (write_fixture's
+  mtp variant adds one, blk.8, as the real file's blk.40).
 
 Each tensor class has the real file's ggml type: the dense matrices Q8_0 (hyper-connections, DeltaNet,
 attention, shared expert, the output hyper-connection), the routers, norms and DeltaNet vectors F32, the
@@ -63,6 +64,9 @@ on the GPU against the CPU routing it (Q38_METAL_ROUTE_ROWS=0). No kernel withou
 
 Layer by layer (phase 6, Q38_METAL_LAYER_ROWS): a prompt of several segments runs each layer over a chunk's segments
 before the next layer, the layer's experts found once a chunk; exact, the bits of the same prompt segment by segment.
+The MTP head on the GPU (phase 6, q38m_mtp_rows; the mtp fixture, Q38_MTP=1): exact, its draft logits (Q38_MTP_DUMP)
+within 1e-5 of the CPU head's; its forced drafts (Q38_MTP_FORCE) give plain decoding's tokens and logits' bits on the
+GPU; Q38_METAL_MTP=0 leaves its passes to the CPU.
 """
 import json
 import math
@@ -192,9 +196,11 @@ def expert_types(layer):
     return ("Q4_K" if layer < LAYERS * 6 // 10 else "Q5_K"), ("Q5_K" if layer < LAYERS * 4 // 10 else "Q6_K")
 
 
-def write_fixture(folder, ties=False):
+def write_fixture(folder, ties=False, mtp=False):
     """model.gguf in folder, then the model folder around it as tools/gguf_link.py makes one. ties: the indexer's
-    query rows the negated key rows (each head), the rest as without (the same random draws)."""
+    query rows the negated key rows (each head), the rest as without (the same random draws). mtp: an MTP head
+    too, blk.<LAYERS> as the real file has it (an attention layer with QSA and the MoE, nextn.eh_proj, its norms
+    and its mixer, every matrix Q5_K), drawn after the model's tensors (the model's the same draws)."""
     rng = random.Random(1)
     tensors = []
 
@@ -266,19 +272,49 @@ def write_fixture(folder, ties=False):
         matrix(p + "ffn_gate_exps.weight", [HIDDEN, INTER, EXPERTS], HIDDEN ** -0.5, gate_up)
         matrix(p + "ffn_up_exps.weight", [HIDDEN, INTER, EXPERTS], HIDDEN ** -0.5, gate_up)
         matrix(p + "ffn_down_exps.weight", [INTER, HIDDEN, EXPERTS], INTER ** -0.5, down)
+    if mtp:   # the head: blk.<LAYERS>, its matrices Q5_K as the real file's
+        p, q5 = f"blk.{LAYERS}.", "Q5_K"
+        for hc in ("attn", "ffn"):
+            norm(p + f"hc_{hc}_norm.weight", WIDTH)
+            matrix(p + f"hc_{hc}_down_inject.weight", [WIDTH, HC_RANK + HC], WIDTH ** -0.5, q5)
+            matrix(p + f"hc_{hc}_up.weight", [HC_RANK, WIDTH], HC_RANK ** -0.5, q5)
+        norm(p + "attn_q_norm.weight", HEAD_DIM)
+        norm(p + "attn_k_norm.weight", HEAD_DIM)
+        matrix(p + "attn_q.weight", [HIDDEN, Q_HEADS * HEAD_DIM * 2], HIDDEN ** -0.5, q5)
+        matrix(p + "attn_k.weight", [HIDDEN, KV_HEADS * HEAD_DIM], HIDDEN ** -0.5, q5)
+        matrix(p + "attn_v.weight", [HIDDEN, KV_HEADS * HEAD_DIM], HIDDEN ** -0.5, q5)
+        matrix(p + "attn_output.weight", [Q_HEADS * HEAD_DIM, HIDDEN], (Q_HEADS * HEAD_DIM) ** -0.5, q5)
+        matrix(p + "indexer.q_proj.weight", [HIDDEN, IDX_HEADS * IDX_DIM], HIDDEN ** -0.5, "BF16")
+        matrix(p + "indexer.k_proj.weight", [HIDDEN, IDX_DIM], HIDDEN ** -0.5, "BF16")
+        norm(p + "indexer.q_norm.weight", IDX_DIM)
+        norm(p + "indexer.k_norm.weight", IDX_DIM)
+        matrix(p + "ffn_gate_inp.weight", [HIDDEN, EXPERTS], 3 * HIDDEN ** -0.5, "F32")
+        raw(p + "ffn_gate_inp_shexp.weight", [HIDDEN], "F32", floats(HIDDEN, HIDDEN ** -0.5))
+        matrix(p + "ffn_gate_shexp.weight", [HIDDEN, SHARED], HIDDEN ** -0.5, q5)
+        matrix(p + "ffn_up_shexp.weight", [HIDDEN, SHARED], HIDDEN ** -0.5, q5)
+        matrix(p + "ffn_down_shexp.weight", [SHARED, HIDDEN], SHARED ** -0.5, q5)
+        matrix(p + "ffn_gate_exps.weight", [HIDDEN, INTER, EXPERTS], HIDDEN ** -0.5, q5)
+        matrix(p + "ffn_up_exps.weight", [HIDDEN, INTER, EXPERTS], HIDDEN ** -0.5, q5)
+        matrix(p + "ffn_down_exps.weight", [INTER, HIDDEN, EXPERTS], INTER ** -0.5, q5)
+        matrix(p + "nextn.eh_proj.weight", [2 * HIDDEN, HIDDEN], (2 * HIDDEN) ** -0.5, q5)   # [embedding | hidden]
+        norm(p + "nextn.enorm.weight", HIDDEN)
+        norm(p + "nextn.hnorm.weight", WIDTH)
+        norm(p + "nextn.hc_head_norm.weight", WIDTH)
+        matrix(p + "nextn.hc_head_down.weight", [WIDTH, HC_RANK], WIDTH ** -0.5, q5)
+        matrix(p + "nextn.hc_head_up.weight", [HC_RANK, WIDTH], HC_RANK ** -0.5, q5)
     a = "qwen4exp."
-    recurrent = [i not in ATTN for i in range(LAYERS)]
+    recurrent = [i not in ATTN for i in range(LAYERS)] + [False] * mtp
     metadata = [
         ("general.architecture", STR, "qwen4exp"), ("general.type", STR, "model"),
         ("general.name", STR, "Qwen4-Tiny-Test"), ("general.size_label", STR, f"{EXPERTS}x0.01B"),
-        (a + "block_count", U32, LAYERS), (a + "context_length", U32, 1048576),
+        (a + "block_count", U32, LAYERS + mtp), (a + "context_length", U32, 1048576),
         (a + "embedding_length", U32, HIDDEN), (a + "attention.head_count", U32, Q_HEADS),
         (a + "attention.head_count_kv", U32, KV_HEADS), (a + "rope.dimension_sections", ARR, (I32, [6, 5, 5, 0])),
         (a + "rope.freq_base", F32_KV, 10000000.0), (a + "attention.layer_norm_rms_epsilon", F32_KV, 1e-6),
         (a + "expert_count", U32, EXPERTS), (a + "expert_used_count", U32, TOPK),
         (a + "attention.key_length", U32, HEAD_DIM), (a + "attention.value_length", U32, HEAD_DIM),
         (a + "expert_feed_forward_length", U32, INTER), (a + "expert_shared_feed_forward_length", U32, SHARED),
-        (a + "nextn_predict_layers", U32, 0),
+        (a + "nextn_predict_layers", U32, int(mtp)),
         (a + "ssm.conv_kernel", U32, DN_CONVK), (a + "ssm.state_size", U32, DN_KDIM),
         (a + "ssm.group_count", U32, DN_KHEADS), (a + "ssm.time_step_rank", U32, DN_VHEADS),
         (a + "ssm.inner_size", U32, DN_VHEADS * DN_VDIM),
@@ -349,6 +385,11 @@ HITS = re.compile(r"Expert cache hit rate: [\d.]+% \(hit=(\d+) miss=(\d+)\)")
 WAIT = {"Q38_METAL_AHEAD": "0"}   # every layer waits for the CPU's routing (phase 4)
 PIPE = {"Q38_METAL_AHEAD": "1"}   # with a cache short of a layer's experts: layer by layer, the guesses read ahead
 LOOKUP = re.compile(r"\[qwen38 lookup\] run: [^\n]*\((\d+)/(\d+) drafts in (\d+) verifies\)")
+MTP_RUN = re.compile(r"\[qwen38 MTP\] run: [^\n]*acceptance [\d.]+% \((\d+)/(\d+) drafts\)")
+MTP_GPU = re.compile(r"\[qwen38-metal\] MTP head on the GPU: (\d+) passes \((\d+) rows, (\d+) drafts\)[^\n]*; (\d+) passes "
+                     r"the CPU's")
+MTP_ON = {"Q38_MTP": "1", "Q38_MTP_DUMP": "auto", "COLI_SPEC_GATE": "0"}   # the head drafts, its records kept
+MTP_OFF = {"Q38_MTP": "0"}
 SEGMENTS = {"Q38_METAL_PROMPT_ROWS": "8"}   # LONG's 57 prompt rows in 8 segments
 BY_SEGMENT = {"Q38_METAL_LAYER_ROWS": "0"}   # a prompt segment by segment (every layer on a segment, then the next)
 LAYER_MAJOR = re.compile(r"\[qwen38-metal\] prompts layer by layer: (\d+) chunks of up to \d+ rows in (\d+) segments "
@@ -360,8 +401,8 @@ SMALL_CACHE = 10
 _fixture = {}
 
 
-def fixture(ties=False):
-    """The model folder (ties: write_fixture's ties variant), written once for the module."""
+def fixture(ties=False, mtp=False):
+    """The model folder (ties: write_fixture's ties variant; mtp: with an MTP head), written once for the module."""
     if "snap" not in _fixture:
         d = tempfile.mkdtemp(prefix="qwen38-metal-")
         unittest.addModuleCleanup(shutil.rmtree, d, True)
@@ -374,7 +415,12 @@ def fixture(ties=False):
         os.mkdir(snap)
         write_fixture(snap, ties=True)
         _fixture["ties"] = snap
-    return _fixture["ties" if ties else "snap"]
+    if mtp and "mtp" not in _fixture:
+        snap = os.path.join(_fixture["dir"], "mtp")
+        os.mkdir(snap)
+        write_fixture(snap, mtp=True)
+        _fixture["mtp"] = snap
+    return _fixture["ties" if ties else "mtp" if mtp else "snap"]
 
 
 def floats_of(path):
@@ -384,7 +430,7 @@ def floats_of(path):
     return data
 
 
-def run_engine(prompt, n_new, *envs, cap=None, ties=False, ref=None):
+def run_engine(prompt, n_new, *envs, cap=None, ties=False, ref=None, mtp=False):
     """A run on the prompt's text: its exit code, text (stdout), stderr, logits rows (DUMP) and their argmax
     (the greedy tokens), the prompt's token count, the GPU's decode steps (None without the line) and the
     layers whose routed experts ran on the GPU and on the CPU (None without the line), the layer steps of QSA's
@@ -394,7 +440,7 @@ def run_engine(prompt, n_new, *envs, cap=None, ties=False, ref=None):
     prints the ids it chose, `C engine : ...`, its exit code 1 where they are not the full ids'). Prompt lookup is off
     (COLI_LOOKUP=0) unless an env turns it on. gpu_steps: (forwards on the GPU, declined); gpu_forwards: (decode
     steps, verifies, prompts, prompt rows, segments); qsa_prompt: the prompts' rows of qsa_layers."""
-    snap = fixture(ties)
+    snap = fixture(ties, mtp)
     _fixture["runs"] += 1
     out = os.path.join(_fixture["dir"], f"run{_fixture['runs']}")
     os.mkdir(out)
@@ -407,6 +453,8 @@ def run_engine(prompt, n_new, *envs, cap=None, ties=False, ref=None):
     for e in envs:
         env.update(e)
     env = {k: v for k, v in env.items() if v is not None}   # None takes a variable out
+    if env.get("Q38_MTP_DUMP") == "auto":   # the MTP head's draft records (mtp_records)
+        env["Q38_MTP_DUMP"] = os.path.join(out, "mtp.bin")
     if ref is not None:   # a ref.json: the prompt's ids and the ids to follow (prompt lookup's forced drafts)
         path = os.path.join(out, "ref.json")
         with open(path, "w") as f:
@@ -422,6 +470,15 @@ def run_engine(prompt, n_new, *envs, cap=None, ties=False, ref=None):
     chosen = re.search(rb"C engine : ([0-9 ]+)", p.stdout)
     lookup = LOOKUP.findall(err)
     ahead, read_ahead, hits = AHEAD.findall(err), READ_AHEAD.findall(err), HITS.findall(err)
+    mtp, mtp_gpu = MTP_RUN.findall(err), MTP_GPU.findall(err)
+    records = []
+    if env.get("Q38_MTP_DUMP") and os.path.exists(env["Q38_MTP_DUMP"]):
+        with open(env["Q38_MTP_DUMP"], "rb") as f:
+            data = f.read()
+        size = 8 + 4 * VOCAB
+        for i in range(len(data) // size):
+            row, token = struct.unpack_from("<ii", data, i * size)
+            records.append((row, token, array("f", data[i * size + 8:(i + 1) * size])))
     return {"code": p.returncode, "text": p.stdout, "stderr": err, "rows": rows,
             "ids": [int(t) for t in chosen.group(1).split()] if chosen else None,
             "gpu_forwards": tuple(map(int, steps[-1][2:])) if steps else None,
@@ -435,7 +492,9 @@ def run_engine(prompt, n_new, *envs, cap=None, ties=False, ref=None):
             "kv_mib": tuple(map(float, kv[-1])) if kv else None,
             "ahead": tuple(map(int, ahead[-1])) if ahead else None,
             "read_ahead": tuple(map(int, read_ahead[-1])) if read_ahead else None,
-            "hits": tuple(map(int, hits[-1])) if hits else None}
+            "hits": tuple(map(int, hits[-1])) if hits else None,
+            "mtp": tuple(map(int, mtp[-1])) if mtp else None,
+            "mtp_gpu": tuple(map(int, mtp_gpu[-1])) if mtp_gpu else None, "mtp_records": records}
 
 
 def qsa_rows(first, last):
@@ -987,6 +1046,104 @@ class Qwen38MetalTest(Runs):
             cpu = self.gpu_run(LONG, N_LONG, EXACT, GPU_EXACT, WAIT, {"Q38_METAL_ROUTE_ROWS": "0"}, cap=cap)
             self.assertEqual(gpu["rows"], cpu["rows"], f"cap {cap}: the logits' bits")
             self.assertEqual(gpu["hits"], cpu["hits"], f"cap {cap}: the cache's books")
+
+    # ---- phase 6: the MTP head on the GPU (q38m_mtp_rows) -------------------------------------------------
+
+    def assert_records(self, cpu, gpu, what):
+        """The head's draft records (Q38_MTP_DUMP): as many, at the same rows with the same tokens, each record's
+        logits within 1e-5 of its largest |logit| of the CPU's."""
+        self.assertGreater(len(cpu["mtp_records"]), 0, what + ": no draft records\n" + cpu["stderr"][-2000:])
+        self.assertEqual([r[:2] for r in gpu["mtp_records"]], [r[:2] for r in cpu["mtp_records"]], what)
+        for (row, _, a), (_, _, b) in zip(cpu["mtp_records"], gpu["mtp_records"]):
+            gap, top = max_gap([a], [b])
+            self.assertLessEqual(gap, 1e-5 * top, f"{what}: the draft at row {row}: {gap:.3g} of {top:.3g}")
+
+    def assert_head_on_gpu(self, run, what):
+        """Every pass of the MTP head on the GPU (the `MTP head on the GPU` exit line), the drafts the run verified
+        made there (a first draft's pass writes a record, a deeper one's none)."""
+        self.assertIsNotNone(run["mtp_gpu"], what + "\n" + run["stderr"][-3000:])
+        passes, rows, drafts, host = run["mtp_gpu"]
+        self.assertGreater(passes, 0, what)
+        self.assertGreaterEqual(rows, passes, what)
+        self.assertEqual(host, 0, what)
+        self.assertEqual(drafts, run["mtp"][1], what)
+        self.assertGreaterEqual(drafts, len(run["mtp_records"]), what)
+
+    def mtp_ref(self, text, n):
+        """(prompt ids, full ids) on the fixture with an MTP head: the n ids the exact CPU chooses after text (the
+        forced modes' oracle, Q38_MTP_FORCE)."""
+        key = ("mtp ref", text, n)
+        if key not in self.cpu:
+            ids = byte_ids(text)
+            probe = run_engine("", n, CPU, EXACT, MTP_OFF, ref=(ids, ids + [0] * n), mtp=True)
+            self.assertIsNotNone(probe["ids"], probe["stderr"][-3000:])
+            self.cpu[key] = (ids, ids + probe["ids"])
+        return self.cpu[key]
+
+    def test_mtp_head_exact(self):
+        """The MTP head's passes on the GPU (Q38_MTP=1, the fixture with a head): its input, its attention layer
+        past the budget (QSA's selection over its own index keys), its routed experts from its own cache's slots,
+        its mixer and lm_head. Exact: its draft logits within 1e-5 of the CPU head's at every draft, the model's
+        tokens, text and logits the CPU's; with mirrored KV rows and with SMALL_CACHE slots a layer too."""
+        cpu = run_engine(LONG, 24, CPU, EXACT, MTP_ON, mtp=True)
+        self.assert_ran(cpu)
+        self.assertIsNotNone(cpu["mtp"], cpu["stderr"][-3000:])
+        for extra, cap in (({}, None), ({"Q38_METAL_KV_WRAP": "0"}, None), ({}, SMALL_CACHE)):
+            what = f"{extra} cap {cap}"
+            gpu = run_engine(LONG, 24, EXACT, GPU_EXACT, MTP_ON, extra, cap=cap, mtp=True)
+            self.assert_ran(gpu)
+            self.assert_head_on_gpu(gpu, what)
+            self.assert_same(cpu, gpu, what)
+            gap, top = max_gap(cpu["rows"], gpu["rows"])
+            self.assertLessEqual(gap, 1e-4 * top, f"{what}: {gap:.3g} of {top:.3g}")
+            self.assertEqual(gpu["mtp"], cpu["mtp"], what)
+            self.assert_records(cpu, gpu, what)
+
+    def test_mtp_drafts_on_the_gpu(self):
+        """The head's drafts forced (Q38_MTP_FORCE: every one right, every other first wrong, every one rejected, a
+        wrong row that moves): verifies on the GPU, a rejected draft rolling the DeltaNet and PLE state back on the
+        GPU, the head's tail rows (a deeper draft's) written again by the settled pairs. The tokens and the logits'
+        bits of plain decoding on the GPU (Q38_MTP=0), in exact and fast mode; exact, the head's draft logits within
+        1e-5 of the CPU head's under the same forcing."""
+        n = 24
+        ref = self.mtp_ref(LONG, n)
+        for mode in (GPU_EXACT, {}):
+            plain = run_engine("", n, EXACT, mode, MTP_OFF, ref=ref, mtp=True)
+            self.assert_ran(plain)
+            self.assertEqual(plain["ids"], ref[1][len(ref[0]):], f"{mode}")
+            for force in ("accept", "mixed", "reject", "cycle"):
+                what = f"{mode} {force}"
+                spec = run_engine("", n, EXACT, mode, MTP_ON, {"Q38_MTP_FORCE": force}, ref=ref, mtp=True)
+                self.assert_ran(spec)
+                self.assert_head_on_gpu(spec, what)
+                right, drafts = spec["mtp"]
+                self.assertGreater(drafts, 0, what)
+                if force == "accept":
+                    self.assertEqual(right, drafts, what)
+                elif force == "reject":
+                    self.assertEqual(right, 0, what)
+                else:
+                    self.assertTrue(0 < right < drafts, f"{what}: {right} of {drafts}")
+                self.assertEqual(spec["gpu_steps"][1], 0, f"{what}: every forward on the GPU")
+                self.assertGreater(spec["gpu_forwards"][1], 0, f"{what}: verifies")
+                self.assertEqual(spec["ids"], plain["ids"], what)
+                self.assertEqual(spec["rows"], plain["rows"], f"{what}: the logits' bits")
+                if mode and force in ("mixed", "reject"):
+                    cpu = run_engine("", n, CPU, EXACT, MTP_ON, {"Q38_MTP_FORCE": force}, ref=ref, mtp=True)
+                    self.assert_ran(cpu)
+                    self.assertEqual(cpu["mtp"], spec["mtp"], what)
+                    self.assert_records(cpu, spec, what)
+
+    def test_mtp_head_on_the_cpu(self):
+        """Q38_METAL_MTP=0: the head's passes the CPU's beside the GPU's forwards (the head's KV rows the host's,
+        the streams the GPU's): the same tokens and text, the CPU head's drafts."""
+        cpu = run_engine(LONG, 24, CPU, EXACT, MTP_ON, mtp=True)
+        gpu = run_engine(LONG, 24, EXACT, GPU_EXACT, MTP_ON, {"Q38_METAL_MTP": "0"}, mtp=True)
+        self.assert_ran(gpu)
+        self.assertIn("the MTP head's passes stay on the CPU: Q38_METAL_MTP=0", gpu["stderr"])
+        self.assertIsNone(gpu["mtp_gpu"], gpu["stderr"][-3000:])
+        self.assert_same(cpu, gpu, "the head on the CPU")
+        self.assert_records(cpu, gpu, "the head on the CPU")
 
     def test_exact_is_deterministic(self):
         a, b = self.gpu_run(SHORT, N_SHORT, EXACT, GPU_EXACT), self.gpu_run(SHORT, N_SHORT, EXACT, GPU_EXACT)

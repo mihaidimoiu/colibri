@@ -460,6 +460,53 @@ layer). In fast mode on the fixture's 8-row segments the experts' products move 
 to the matrix units' tiles (more than 8 rows a call), 3e-7 of the largest logit from segment by segment,
 the same tokens; at the real prompt's 1,024-row segments both use the tiles, and the bits were equal.
 
+### Phase 6, the MTP head on the GPU (2026-12-08)
+
+Before: under Metal the head (one HC layer with QSA and the MoE, 38 MiB of dense weights here, its own
+expert cache) ran on the CPU and was off unless `Q38_MTP=1`. Each draft was then a CPU pass of the layer
+and of the whole vocabulary's lm_head (the GPU path keeps the lm_head as the file's Q6_K, so the CPU has
+no int8 rows to score a draft list from). Measured, the France question, 128 tokens, default settings,
+alternated after a warm-up: off 14.65 and 14.37 tok/s, `Q38_MTP=1` 13.86 and 13.94 (2.44 tokens a forward,
+72.1% of the drafts accepted, peak footprint 17.66 GB against 16.86).
+
+Now `q38m_mtp_rows` runs the head's passes on the GPU, as the Vulkan chain's `q38c_mtp_rows`: the token's
+embedding (the host's row) normed and through fc_embedding, added to each stream normed and through
+fc_hidden (`q38k_hc_apply` with inject weights of 1: the CPU's one addition), then `q38m_trunk` at index
+`c.layers` (the head's KV and index-key rows are the host's, wrapped, and QSA's selection runs past the
+budget), its shared expert, its routed experts through `q38m_experts` on its own cache's slots (cut from
+the Metal heaps like the model's), their sum in the HC apply; with a draft, the last row's mixer and
+lm_head over the whole vocabulary, the CPU taking the argmax; a deeper draft's pass reads and returns the
+head's streams. Every pass makes the head's block keys from its first row on again, so a deeper draft's
+tail row, overwritten later by the settled pair, leaves no stale key. The head's arrays are the model's
+with a row more (`q38m_nl`). `Q38_METAL_MTP=0` keeps the head's passes on the CPU. With the head on the
+GPU, `Q38_MTP` unset now drafts under Metal as on the CPU.
+
+| | |
+|---|---|
+| exact (`QWEN36_METAL_EXACT=1` and the CPU's exact settings, `Q38_MTP=1`), the France question, 32 tokens | the head's 11 first-draft records (`Q38_MTP_DUMP`) within 2.21e-6 of the CPU head's largest logit, argmax 11 of 11; the model's logits within 3.41e-6, the same text, the same acceptance (19 of 22) |
+| default, 128 tokens, off / on alternated after a warm-up | off 14.22 and 14.47 tok/s; the head's drafts on the GPU 15.47 and 15.66 (+8%; 2.44 tokens a forward, 52 verifies of three rows); again with the final build, the head on by default: 15.57 and 15.61 against `Q38_MTP=0` 14.47 and 14.44 |
+| one draft a verify (`Q38_MTP_DRAFTS=1`), one run | 15.44 tok/s (1.79 tokens a forward) |
+| the gate picking the depth (`Q38_MTP_DRAFTS=0`), one run | 14.99 tok/s (1.76 tokens a forward) |
+| the head's passes | 105 a run (195 rows, 104 drafts) in 0.50 to 0.52 s: about 5 ms a pass, 3.5 of them waiting on the GPU, 1.2 the CPU's loads of its experts |
+| default text | the same with the head on the GPU, on the CPU and off (128 tokens) |
+| the 3,852-token prompt, 128 tokens | first token 17.34 s against 16.36 s off (the head reads the prompt's 3,851 rows, about 1 s); the decoding after it 20.0 tok/s against 17.3 (prompt lookup, 1.15 tokens a forward); the 128 tokens' total the same, 23.7 s |
+| peak footprint | 17.69 GB against 16.81 (short), 21.52 against 21.10 (the long prompt; the prompt had filled the caches); swap 3,325 MB before and after |
+
+Why the gain is small: a verify of three rows took about 115 ms against a decode step's 57. Its rows
+choose about 20 experts a layer, so it reads about 105 misses from the SSD where a step reads 40, and the
+run's misses barely change (5,474 with the head, 5,038 without): the SSD's reads, not the GPU's work, are
+most of a token's time with 165 of 256 experts cached, and drafts only save the GPU's per-forward part.
+So the default changed for a measured 8% on short prompts and the same total on the long one; the
+footprint grows by the head's cache (up to 0.33 GiB) and the verifies' copies.
+
+On the fixture with a head (`write_fixture(mtp=True)`, its matrices Q5_K): exact, the head's draft
+records within 1e-5 of the CPU head's (measured 9.7e-7), with mirrored KV rows and a cache of 10 a layer
+too; the forced drafts (all right, every other wrong, all rejected, a moving wrong row) give plain
+decoding's tokens and logits' bits on the GPU in exact and fast mode, and under the forcing the head's
+records are the CPU head's. Not done: the head's prompt rows layer by layer with the model's (they are a
+second pass over the prompt, in segments); a draft list scored on the GPU (it scores the whole
+vocabulary); deeper drafts' logits are not dumped (`Q38_MTP_DUMP` records first drafts, as on the CPU).
+
 ## Recommendation as first written
 
 

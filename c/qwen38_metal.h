@@ -1,6 +1,6 @@
 /* qwen38_metal.h -- Qwen3.8 / Qwen4's forwards on a Mac's GPU (Metal), phase 6: decode steps,
  * prompts (layer by layer) and verifies; decode steps and verifies ahead of their routers
- * (q38m_ahead_start's note).
+ * (q38m_ahead_start's note); the MTP head's passes (q38m_mtp_rows).
  *
  * Included by qwen38_core.h in a `make qwen38 METAL=1` build (QWEN38_METAL_GRAPH). It reuses the
  * qwen36 engine's Metal library (qwen36_gpu.h, qwen36_metal.m, metal/qwen36.metal) unchanged, and
@@ -45,6 +45,8 @@
  * (q38m_rollback), as the Vulkan chain's q38c_rollback. Its rows get a decode step's bits: every
  * matrix of 8 rows or fewer runs the one-row kernels' arithmetic, and the attention sums its
  * values in Q38_ATTN_CHUNK rows as a decode step does.
+ * The MTP head's passes (its layer at index c.layers; the arrays by layer have a row more) run here too,
+ * q38m_mtp_rows (below), from the streams the model's forward returned; its KV rows are the host's.
  * Declined (0: the CPU runs the forward, the GPU's state synced back first): several
  * conversations (KV_SLOTS), pictures, the echo's read-out (every row's logits), rows past the
  * host's KV rows, Q38_METAL_PROMPT=0's prompts, Q38_METAL_VERIFY=0's verifies, and
@@ -183,8 +185,21 @@ typedef struct {
     unsigned long long *qsa_at;                /* and the QSA counts */
     unsigned long long pipe_fw, pf_loads, pf_used, pf_skipped;
     double t_pf, t_gwait, t_penc, t_pstop, t_pend; /* the reads ahead; the waits for the guesses; encoding; stops; the last wait */
+    /* the MTP head (q38m_mtp_rows): its layer is L[c.layers] (the arrays by layer have a row more); its input
+     * (fc_embedding, fc_hidden and their norms) and its mixer; ones: a row's inject weights of 1 a stream */
+    int mtp_on, mtp_cpu_experts;
+    Q38mW mfe, mfh;
+    q36_tensor *mne, *mnh, *ones;
+    Q38mGr mmix;
+    unsigned long long mtp_passes, mtp_rows, mtp_drafts, mtp_host, mtp_moe_gpu, mtp_moe_cpu, mtp_qsa;
+    double t_mtp, t_mtp_wait, t_mtp_moe;
 } Q38Metal;
 static Q38Metal g_q38m;
+
+/* layer i attends (the MTP head's, index c.layers, does) */
+static int q38m_attn(const Cfg *c, int i) { return i >= c->layers || c->is_attn[i]; }
+/* the layers the GPU keeps rows of: the model's and, with the MTP head attached, the head's */
+static int q38m_nl(const Model *m) { return m->c.layers + (m->mtp ? 1 : 0); }
 
 /* ---- weights ----------------------------------------------------------------------------- */
 /* A tensor of a host array: the bytes moved into a Metal buffer the host then reads them from
@@ -318,6 +333,11 @@ static void q38m_report(void) {
         fprintf(stderr, "[qwen38-metal] GPU steps: the first three %.1f, %.1f and %.1f ms; the last %d %.1f ms each\n",
                 g->step_ms[0], g->step_ms[1], g->step_ms[2], n - h, late / (n - h));
     }
+    if (g->mtp_passes || g->mtp_host)
+        fprintf(stderr, "[qwen38-metal] MTP head on the GPU: %llu passes (%llu rows, %llu drafts) in %.2f s, of which %.2f s "
+                        "waiting on the GPU and %.2f s the CPU's choice and loads of its experts; its routed experts on the "
+                        "GPU in %llu passes' segments, on the CPU in %llu; %llu passes the CPU's\n", g->mtp_passes, g->mtp_rows,
+                g->mtp_drafts, g->t_mtp, g->t_mtp_wait, g->t_mtp_moe, g->mtp_moe_gpu, g->mtp_moe_cpu, g->mtp_host);
     if (g->lm_chunks)
         fprintf(stderr, "[qwen38-metal] prompts layer by layer: %llu chunks of up to %d rows in %llu segments (%llu with the "
                         "host's streams in place)\n", g->lm_chunks, g->lm_rows / g->seg_rows * g->seg_rows, g->lm_segments,
@@ -366,7 +386,7 @@ static int q38m_experts_start(Model *m) {
     if (ev && *ev && !atoi(ev)) why = "Q38_METAL_EXPERTS=0";
     else if (!g_q38_gguf) why = "not a GGUF's experts";
     else if (K < 1 || K > 8) why = "more than 8 experts a token";
-    g->et = why ? NULL : (q36_gq_experts *)calloc((size_t)c->layers, sizeof(q36_gq_experts));
+    g->et = why ? NULL : (q36_gq_experts *)calloc((size_t)c->layers + 1, sizeof(q36_gq_experts));
     for (int i = 0; !why && i < c->layers; i++) {
         if (!g->et) why = "out of memory";
         else if (m->cache[i].cap < K) why = "an expert cache smaller than the experts of a token";
@@ -378,6 +398,10 @@ static int q38m_experts_start(Model *m) {
         return 1;
     }
     g->experts_on = 1;
+    /* the MTP head's routed experts: on the GPU where its cache and types allow, else the CPU's (q38_moe_ex) */
+    const char *hwhy = NULL;
+    if (m->mtp && (m->cache[c->layers].cap < K || !q38m_expert_types(m, c->layers, &g->et[c->layers], &hwhy)))
+        g->mtp_cpu_experts = 1;
     /* the heaps kept resident for the queue (QWEN36_SLOT_RESIDENCY, on unless 0): measured on the qwen36
      * graph, without it macOS made them resident again for every batch under memory pressure */
     q36_slot_residency();
@@ -508,7 +532,8 @@ static void q38m_rows_free(void) {
     q36_tensor **t[] = {&g->hyper, &g->hn, &g->low, &g->mix, &g->mixed, &g->inja, &g->injm, &g->blk, &g->q, &g->k,
                         &g->v, &g->qo, &g->heads, &g->ip, &g->iq, &g->qkv, &g->z, &g->dnb, &g->dna, &g->convo, &g->dny,
                         &g->lg, &g->sgv, &g->suv, &g->shv, &g->ds, &g->sgd, &g->routed, &g->emb, &g->keys, &g->val,
-                        &g->gated, &g->normv, &g->pkn, &g->pqn, &g->rot, &g->pairs, &g->eh, &g->ey, &g->ew, &g->rids};
+                        &g->gated, &g->normv, &g->pkn, &g->pqn, &g->rot, &g->pairs, &g->eh, &g->ey, &g->ew, &g->rids,
+                        &g->ones};
     for (size_t k = 0; k < sizeof t / sizeof t[0]; k++) { q36_tensor_free(*t[k]); *t[k] = NULL; }
     free(g->host_routed); free(g->lgh); free(g->egate); free(g->eidx);
     g->host_routed = g->lgh = g->egate = NULL; g->eidx = NULL;
@@ -541,7 +566,7 @@ static int q38m_rows_reserve(Model *m, int rows, int prows, int hrows) {
     Q38M_T(sgv, SI); Q38M_T(suv, SI); Q38M_T(shv, SI); Q38M_P(ds, H); Q38M_P(sgd, 1);
     Q38M_P(emb, c->ple_dim > 0 ? c->ple_dim : 1); Q38M_T(keys, W); Q38M_T(val, H); Q38M_T(gated, W);
     Q38M_T(normv, W); Q38M_T(pkn, W); Q38M_T(pqn, W); Q38M_P(rot, c->rotary_dim > 0 ? c->rotary_dim : 2);
-    Q38M_P(pairs, K); Q38M_P(ew, K); Q38M_P(rids, K);
+    Q38M_P(pairs, K); Q38M_P(ew, K); Q38M_P(rids, K); Q38M_T(ones, C);
     if (g->experts_on) {
         Q38M_P(eh, (size_t)K * c->inter); Q38M_P(ey, (size_t)K * H);
         /* the CPU's routed sum (a layer the GPU's experts could not take) in the experts' outputs' bytes:
@@ -554,6 +579,8 @@ static int q38m_rows_reserve(Model *m, int rows, int prows, int hrows) {
          (g->lgh = (float *)malloc(np * E * sizeof(float))) && (g->egate = (float *)malloc(np * K * sizeof(float))) &&
          (g->eidx = (int *)malloc(np * K * sizeof(int)));
     if (!ok) { q38m_rows_free(); return 0; }
+    float *one = (float *)q36_tensor_data(g->ones);
+    for (size_t k = 0; k < n * (size_t)C; k++) one[k] = 1.f;
     g->rows_cap = rows; g->prows_cap = prows; g->hrows_cap = hrows;
     return 1;
 }
@@ -749,6 +776,35 @@ static int q38m_ahead_end(int i0, int layers) {
     return end;
 }
 
+/* The MTP head's layer (index c.layers: attention with QSA, the MoE) and its input and mixer as the GPU reads
+ * them (mtp_on), with the model's: q38m_mtp_rows runs the head's passes. Its routed experts go through the
+ * same slots of its own cache (the CPU's books), on the GPU where its types allow. Off with a reason (the
+ * head's passes stay the CPU's) where a weight's form or its RoPE base is not the model's. */
+static void q38m_mtp_start(Model *m) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    if (!m->mtp) return;
+    int L = c->layers, H = c->hidden, W = c->hc_width, D = c->head_dim, ID = c->idx_dim;
+    Layer *l = &m->L[L]; Q38mLayer *HL = &g->L[L];
+    const char *why = NULL;
+    const char *ev = getenv("Q38_METAL_MTP");
+    if (ev && *ev && !atoi(ev)) why = "Q38_METAL_MTP=0";
+    else if (c->mtp_theta != c->theta) why = "its own RoPE base";
+    else if (!(q38m_gr(&HL->ag, &l->attn_gr, W, 1, &why) && q38m_gr(&HL->mg, &l->mlp_gr, W, 1, &why) &&
+               q38m_weight(&HL->router, &l->router, 0, 0, &why) && q38m_weight(&HL->sg, &l->sh_g, 0, 0, &why) &&
+               q38m_weight(&HL->su, &l->sh_u, 0, 0, &why) && q38m_weight(&HL->sd, &l->sh_d, 0, 0, &why) &&
+               q38m_rowvec(&HL->sgate, l->sh_gate, H) && q38m_weight(&HL->q, &l->q, 0, 0, &why) &&
+               q38m_weight(&HL->k, &l->k, 0, 0, &why) && q38m_weight(&HL->v, &l->v, 0, 0, &why) &&
+               q38m_weight(&HL->o, &l->o, 0, 0, &why) && q38m_weight(&HL->ik, &l->idx_qk, 0, 0, &why) &&
+               (HL->qn = q38m_vec(l->qn, (size_t)D)) && (HL->kn = q38m_vec(l->kn, (size_t)D)) &&
+               (HL->iqn = q38m_vec(l->idx_qn, (size_t)ID)) && (HL->ikn = q38m_vec(l->idx_kn, (size_t)ID)) &&
+               q38m_weight(&g->mfe, &m->mtp_fc_emb, 0, 0, &why) && q38m_weight(&g->mfh, &m->mtp_fc_hid, 0, 0, &why) &&
+               (g->mne = q38m_vec(m->mtp_norm_emb, (size_t)H)) && (g->mnh = q38m_vec(m->mtp_norm_hid, (size_t)W)) &&
+               q38m_gr(&g->mmix, &m->mtp_mixer, W, 0, &why)))
+        why = why ? why : "out of GPU memory";
+    g->mtp_on = !why;
+    if (why) fprintf(stderr, "[qwen38-metal] the MTP head's passes stay on the CPU: %s\n", why);
+}
+
 /* The path on, or the reason it is not. Called once by qwen38.c's main after the weights are in
  * their final form (the int8 trunk made), before anything interleaves them for the CPU. */
 static void q38m_start(Model *m) {
@@ -772,9 +828,9 @@ static void q38m_start(Model *m) {
     else if (!q36_gpu_init()) why = "no usable Metal device";
     if (why) { fprintf(stderr, "[qwen38-metal] off: %s\n", why); return; }
     double t0 = now_s();
-    g->L = (Q38mLayer *)calloc((size_t)c->layers, sizeof(Q38mLayer));
-    g->kv_valid = (int *)calloc((size_t)c->layers, sizeof(int));
-    g->pk_valid = (int *)calloc((size_t)c->layers, sizeof(int));
+    g->L = (Q38mLayer *)calloc((size_t)c->layers + 1, sizeof(Q38mLayer));   /* + the MTP head's */
+    g->kv_valid = (int *)calloc((size_t)c->layers + 1, sizeof(int));
+    g->pk_valid = (int *)calloc((size_t)c->layers + 1, sizeof(int));
     int ok = g->L && g->kv_valid && g->pk_valid;
     int V = c->dn_vheads * c->dn_vdim, CD = c->dn_conv_dim, KVD = c->kv_heads * D, QD = c->q_heads * D;
     int IQ = c->idx_qheads, ID = c->idx_dim, SL = (c->ple_convk - 1) * c->ngram_size;
@@ -826,6 +882,7 @@ static void q38m_start(Model *m) {
         fprintf(stderr, "[qwen38-metal] off: %s\n", why ? why : "out of GPU memory");
         return;
     }
+    q38m_mtp_start(m);
     if (!q38m_experts_start(m)) return;
     if (!q38m_rows_reserve(m, Q38_SPEC_ROWS, Q38_SPEC_ROWS, Q38_SPEC_ROWS)) {
         fprintf(stderr, "[qwen38-metal] off: out of GPU memory for a verify's rows\n");
@@ -891,11 +948,12 @@ static void q38m_host_wrote(Model *m, int zero) {
     g_q38m.dn_where = Q38M_HOST; g_q38m.host_zero = zero; g_q38m.snap_valid = 0;
 }
 /* Rows from `len` on are stale on the GPU: its KV mirror's from there go up again, and the block
- * keys of the blocks they touch are made again. */
+ * keys of the blocks they touch are made again (the MTP head's too: a restore may rewrite them, and
+ * making them again is all it costs otherwise). */
 static void q38m_stale_from(Model *m, int len) {
     Q38Metal *g = &g_q38m;
     int nb = len / m->c.idx_ratio;
-    for (int i = 0; i < m->c.layers; i++) {
+    for (int i = 0; i < q38m_nl(m); i++) {
         if (g->kv_valid[i] > len) g->kv_valid[i] = len;
         if (g->pk_valid[i] > nb) g->pk_valid[i] = nb;
     }
@@ -975,14 +1033,14 @@ static void q38m_kv_drop(Q38mLayer *L) {
 static void q38m_kv_release(Model *m) {
     Q38Metal *g = &g_q38m;
     if (!g->L) return;
-    for (int i = 0; i < m->c.layers; i++) if (m->c.is_attn[i]) q38m_kv_drop(&g->L[i]);
+    for (int i = 0; i < q38m_nl(m); i++) if (q38m_attn(&m->c, i)) q38m_kv_drop(&g->L[i]);
 }
 /* ensure_kv, after it allocated the host's rows with q38_kv_falloc: the arrays the GPU may wrap. */
 static void q38m_kv_new(Model *m) {
     Q38Metal *g = &g_q38m; Cfg *c = &m->c;
-    if (!g->own) g->own = (float **)calloc((size_t)3 * c->layers, sizeof(float *));
+    if (!g->own) g->own = (float **)calloc((size_t)3 * (c->layers + 1), sizeof(float *));
     if (!g->own) return;
-    for (int i = 0; i < c->layers; i++) {
+    for (int i = 0; i < q38m_nl(m); i++) {
         g->own[3 * i] = m->K[i]; g->own[3 * i + 1] = m->V[i]; g->own[3 * i + 2] = m->IK[i];
     }
     g->own_cap = m->kv_cap;
@@ -1027,8 +1085,8 @@ static int q38m_bind(Model *m, int blocks) {
         g->qsc_stride = g->qsc ? nb : 0;
         if (!g->qsc) return 0;
     }
-    for (int i = 0; i < c->layers; i++) {
-        if (!c->is_attn[i]) continue;
+    for (int i = 0; i < q38m_nl(m); i++) {
+        if (!q38m_attn(c, i)) continue;
         if (!q38m_kv_bind(m, i)) return 0;
         Q38mLayer *L = &g->L[i];
         g->kv_bytes[!L->wrapped] += (double)q36_tensor_bytes(L->kc) + q36_tensor_bytes(L->vc) + q36_tensor_bytes(L->ikc);
@@ -1053,11 +1111,26 @@ static int q38m_bind(Model *m, int blocks) {
     return 1;
 }
 
+/* A mirror's rows [t0, t1) of layer i: from the host (up) or to it (down); nothing for wrapped rows (one copy). */
+static void q38m_kv_copy(Model *m, int i, int t0, int t1, int up) {
+    Cfg *c = &m->c; Q38mLayer *L = &g_q38m.L[i];
+    if (L->wrapped || t1 <= t0) return;
+    int D = c->head_dim, ID = c->idx_dim, n = t1 - t0;
+    size_t cap = (size_t)m->kv_cap;
+    float *kc = q36_tensor_data(L->kc), *vc = q36_tensor_data(L->vc), *ikc = q36_tensor_data(L->ikc);
+    for (int h = 0; h < c->kv_heads; h++) {
+        size_t at = ((size_t)h * cap + t0) * D;
+        if (up) { memcpy(kc + at, m->K[i] + at, (size_t)n * D * 4); memcpy(vc + at, m->V[i] + at, (size_t)n * D * 4); }
+        else { memcpy(m->K[i] + at, kc + at, (size_t)n * D * 4); memcpy(m->V[i] + at, vc + at, (size_t)n * D * 4); }
+    }
+    if (up) memcpy(ikc + (size_t)t0 * ID, m->IK[i] + (size_t)t0 * ID, (size_t)n * ID * 4);
+    else memcpy(m->IK[i] + (size_t)t0 * ID, ikc + (size_t)t0 * ID, (size_t)n * ID * 4);
+}
+
 /* Before a GPU step at pos: the host's state up if it is newer, the KV rows a mirror lacks. */
 static void q38m_push(Model *m, int pos) {
     Q38Metal *g = &g_q38m;
     Cfg *c = &m->c;
-    int D = c->head_dim, ID = c->idx_dim;
     if (g->dn_where == Q38M_HOST) {
         for (int i = 0; i < c->layers; i++) {
             if (c->is_attn[i]) continue;
@@ -1072,17 +1145,7 @@ static void q38m_push(Model *m, int pos) {
     }
     for (int i = 0; i < c->layers; i++) {
         if (!c->is_attn[i] || g->kv_valid[i] >= pos) continue;
-        Q38mLayer *L = &g->L[i];
-        if (!L->wrapped) {
-            int t0 = g->kv_valid[i], n = pos - t0;
-            size_t cap = (size_t)m->kv_cap;
-            float *kc = q36_tensor_data(L->kc), *vc = q36_tensor_data(L->vc), *ikc = q36_tensor_data(L->ikc);
-            for (int h = 0; h < c->kv_heads; h++) {
-                memcpy(kc + ((size_t)h * cap + t0) * D, m->K[i] + ((size_t)h * cap + t0) * D, (size_t)n * D * 4);
-                memcpy(vc + ((size_t)h * cap + t0) * D, m->V[i] + ((size_t)h * cap + t0) * D, (size_t)n * D * 4);
-            }
-            memcpy(ikc + (size_t)t0 * ID, m->IK[i] + (size_t)t0 * ID, (size_t)n * ID * 4);
-        }
+        q38m_kv_copy(m, i, g->kv_valid[i], pos, 1);
         g->kv_valid[i] = pos;
     }
 }
@@ -1281,7 +1344,7 @@ static int q38m_trunk(Model *m, int i, int n, int pos0, int ns, int pending, q36
     int ok = !pending || q38m_moe_apply(m, pending, w, n);
     if (ok && i == c->ple_layer) ok = q38m_ple(m, n, ns);
     ok = ok && q38m_gr_read(m, &L->ag, g->inja, n);
-    ok = ok && (c->is_attn[i] ? q38m_attention(m, i, n, pos0) : q38m_deltanet(m, i, n, ns));
+    ok = ok && (q38m_attn(c, i) ? q38m_attention(m, i, n, pos0) : q38m_deltanet(m, i, n, ns));
     return ok && q38k_hc_apply(g->hyper, g->inja, g->blk, NULL, NULL, n, c->hc_count, c->hidden) &&
            q38m_gr_read(m, &L->mg, g->injm, n) && q38m_mm(g->lg, g->mixed, &L->router, n);
 }
@@ -1949,6 +2012,128 @@ static int q38m_forward(Model *m, const int *ids, int S, int pos_base, int nlogi
             }
         }
     }
+    return 1;
+}
+/* ---- the MTP head (q38m_mtp_rows) --------------------------------------------------------
+ * qwen38_core.h's q38_mtp_rows and q38_mtp_draft_more on the GPU, as the Vulkan chain's q38c_mtp_rows: row s
+ * pairs the model's four streams (streams, row s) with the token next[s], at head row pos_base + s. Its input:
+ * the token's embedding (the host's row) normed (pre_fc_norm_embedding) and through fc_embedding, added to each
+ * stream normed (pre_fc_norm_hidden: a norm per stream, or one over the four, Q38_MTP_WIRING) and through
+ * fc_hidden (q38k_hc_apply with inject weights of 1: the CPU's sum, one rounding); its layer: q38m_trunk at index
+ * c.layers (the HC reads and applies, the attention with its own KV rows and QSA's selection past the budget,
+ * the router), the shared expert, the routed experts from its own cache's slots (q38m_experts: the CPU finds
+ * and loads them, the GPU multiplies), their sum in the HC apply; with `logit` the last row's mixer
+ * (mtp.hyper_connection_mixer) and lm_head over the whole vocabulary (the CPU picks the draft); with `hidden`
+ * the last row's streams. settle: settled pairs (m->mtp_len moves), else a deeper draft's tail row, which the
+ * settled pair at that row overwrites later: every pass makes the block keys from pos_base on again. The rows
+ * in segments of Q38_METAL_PROMPT_ROWS (a prompt's pairs). The head's KV rows are the host's (wrapped) or a
+ * mirror written back after each segment, so the CPU can take any pass (q38m_mtp_host). 0: not here (the CPU
+ * runs it). */
+static void q38_embed_row(Model *m, int id, int abs_pos, float *out);   /* qwen38_core.h */
+static void q38m_mtp_host(Model *m, int pos) {
+    Q38Metal *g = &g_q38m; int L = m->c.layers, R = m->c.idx_ratio > 0 ? m->c.idx_ratio : 1;
+    if (!g->on || !g->mtp_on || !m->mtp) return;
+    if (g->kv_valid[L] > pos) g->kv_valid[L] = pos;
+    if (g->pk_valid[L] > pos / R) g->pk_valid[L] = pos / R;
+    g->mtp_host++;
+}
+
+static int q38m_mtp_rows(Model *m, const float *streams, const int *next, int S, int pos_base, float *logit,
+                         float *hidden, int settle) {
+    Q38Metal *g = &g_q38m; Cfg *c = &m->c;
+    if (!g->on || !g->mtp_on || g->failed || !m->mtp || S < 1 || pos_base + S > m->kv_cap || m->mux_rows || m->mpos ||
+        m->vis_map) return 0;
+    const int L = c->layers, H = c->hidden, W = c->hc_width, C = c->hc_count, E = c->experts, K = c->topk;
+    const int R = c->idx_ratio > 0 ? c->idx_ratio : 1, half = c->rotary_dim / 2;
+    int seg = S < g->seg_rows ? S : g->seg_rows, rows = seg > Q38_SPEC_ROWS ? seg : Q38_SPEC_ROWS;
+    if (!q38m_rows_reserve(m, rows, rows, rows)) {
+        fprintf(stderr, "[qwen38-metal] out of GPU memory for the MTP head's %d rows: the CPU runs them\n", seg);
+        if (!q38m_rows_reserve(m, Q38_SPEC_ROWS, Q38_SPEC_ROWS, Q38_SPEC_ROWS)) g->failed = 1;
+        return 0;
+    }
+    if (!q38m_bind(m, (pos_base + S) / R)) return 0;
+    double t0 = now_s(), tw = 0, tm = 0;
+    /* the rows from pos_base on are written now: the block keys of their blocks made again; a mirror's rows
+     * before them from the host */
+    if (g->pk_valid[L] > pos_base / R) g->pk_valid[L] = pos_base / R;
+    if (g->kv_valid[L] > pos_base) g->kv_valid[L] = pos_base;
+    q38m_kv_copy(m, L, g->kv_valid[L], pos_base, 1);
+    g->kv_valid[L] = pos_base;
+    unsigned long long qs = g->qsa_layers, qp = g->qsa_prompt;
+    int was = g->in_prompt, ok = 1;
+    g->in_prompt = 0;
+    for (int base = 0; ok && base < S; base += seg) {
+        int n = S - base < seg ? S - base : seg, pb = pos_base + base, last = base + n == S;
+        if (half) {   /* q38_rope's angles at the head's rows (its RoPE base is the model's: q38m_mtp_start) */
+            float *rot = q36_tensor_data(g->rot);
+            for (int r = 0; r < n; r++)
+                for (int k = 0; k < half; k++) {
+                    float ang = (float)(pb + r) / powf(c->mtp_theta, (float)(2 * k) / c->rotary_dim);
+                    rot[((size_t)r * half + k) * 2] = cosf(ang); rot[((size_t)r * half + k) * 2 + 1] = sinf(ang);
+                }
+        }
+        float *ev = (float *)q36_tensor_data(g->val);
+        for (int r = 0; r < n; r++) q38_embed_row(m, next[base + r], pb + r + 1, ev + (size_t)r * H);
+        memcpy(q36_tensor_data(g->hyper), streams + (size_t)base * W, (size_t)n * W * sizeof(float));
+        /* q38_mtp_input: fe = fc_embedding(norm(e)) in mixed, fc_hidden(norm(each stream)) in hyper, then + fe */
+        ok = q38k_rmsnorm(g->blk, g->val, g->mne, n, H, H, H, H, 1, 0, c->eps) && q38m_mm(g->mixed, g->blk, &g->mfe, n) &&
+             (m->mtp_wiring == Q38_MTP_WHOLE_NORM ? q38k_rmsnorm(g->hn, g->hyper, g->mnh, n, W, W, W, W, 1, 0, c->eps)
+                                                   : q38k_rmsnorm(g->hn, g->hyper, g->mnh, n * C, H, H, H, H, C, 0, c->eps)) &&
+             q38m_mm(g->hyper, g->hn, &g->mfh, n * C) && q38k_hc_apply(g->hyper, g->ones, g->mixed, NULL, NULL, n, C, H) &&
+             q38m_trunk(m, L, n, pb, 0, 0, NULL);
+        int gpu_routed = g->experts_on && !g->mtp_cpu_experts && g->route_rows > 0 && n >= g->route_rows && E <= 512 &&
+                         K <= 8;
+        if (ok && gpu_routed) ok = q38k_route(g->rids, g->ew, g->lg, NULL, NULL, n, E, K, c->norm_topk, 0, L, 0);
+        int mark = ok ? q36_gpu_mark() : 0;   /* the GPU runs up to the router's logits */
+        ok = mark && q38m_shared(m, L, n) && q36_gpu_flush();
+        double tw0 = now_s();
+        ok = ok && q36_gpu_wait_mark(mark);
+        double tm0 = now_s();
+        tw += tm0 - tw0;
+        if (!ok) break;
+        int pending, on_gpu = g->experts_on && !g->mtp_cpu_experts ? q38m_experts(m, L, n, gpu_routed) : 0;
+        if (on_gpu < 0) { ok = 0; break; }
+        if (on_gpu) { g->mtp_moe_gpu++; pending = 2; }
+        else {   /* the GPU through the shared expert: the CPU may take any slot */
+            ok = q36_gpu_sync();
+            q38_moe_ex(m, &m->L[L], L, (const float *)q36_tensor_data(g->mixed), n, g->host_routed,
+                       (const float *)q36_tensor_data(g->lg), 1);
+            memcpy(q36_tensor_data(g->routed), g->host_routed, (size_t)n * H * sizeof(float));
+            g->mtp_moe_cpu++;
+            pending = 1;
+        }
+        tm += now_s() - tm0;
+        q36_tensor *view = NULL;
+        ok = ok && q38m_moe_apply(m, pending, g->ew, n);
+        if (ok && last && logit)   /* the last row's mixer and lm_head */
+            ok = q38m_gr_read_to(m, &g->mmix, NULL, n, g->mixed) &&
+                 (view = q36_tensor_view(g->mixed, (size_t)(n - 1) * H * 4, (size_t)H * 4)) != NULL &&
+                 q38m_mm(g->logits, view, &g->head, 1);
+        tw0 = now_s();
+        ok = q36_gpu_sync() && ok;
+        tw += now_s() - tw0;
+        q36_tensor_free(view);
+        if (!ok) break;
+        if (last && hidden) memcpy(hidden, (const float *)q36_tensor_data(g->hyper) + (size_t)(n - 1) * W, (size_t)W * 4);
+        if (last && logit) memcpy(logit, q36_tensor_data(g->logits), (size_t)c->vocab * sizeof(float));
+        q38m_kv_copy(m, L, pb, pb + n, 0);   /* a mirror's rows down: the CPU may run the next pass */
+        g->kv_valid[L] = pb + n;
+        if (settle) m->mtp_len = pb + n;
+        g->mtp_rows += (unsigned long long)n;
+    }
+    g->mtp_qsa += g->qsa_layers - qs;   /* the head's rows are not the model's */
+    g->qsa_layers = qs; g->qsa_prompt = qp; g->in_prompt = was;
+    if (!ok) {   /* the head's rows are its KV rows only: the CPU takes this pass and the next ones */
+        fprintf(stderr, "[qwen38-metal] the MTP head's pass of %d rows at %d failed on the GPU: its passes are the CPU's "
+                        "from here on\n", S, pos_base);
+        g->mtp_on = 0;
+        if (g->kv_valid[L] > pos_base) g->kv_valid[L] = pos_base;
+        if (g->pk_valid[L] > pos_base / R) g->pk_valid[L] = pos_base / R;
+        return 0;
+    }
+    g->mtp_passes++;
+    if (logit) g->mtp_drafts++;
+    g->t_mtp += now_s() - t0; g->t_mtp_wait += tw; g->t_mtp_moe += tm;
     return 1;
 }
 #endif

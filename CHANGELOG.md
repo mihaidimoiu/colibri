@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Qwen4-35B-A3B's MTP head on a Mac's GPU** (`qwen38` with `METAL=1`, `Q38_METAL_MTP`). The head's
+  passes (its input, its attention layer with QSA, its routed experts from its own cache's slots, its mixer
+  and lm_head) run on the GPU, so its drafts are on by default under Metal as on the CPU: 15.5 to 15.7
+  tok/s against 14.2 to 14.5 without them on a 32 GB M1 Max (cache 165 a layer; the head on the CPU gave
+  13.9). Exact mode's draft logits within 2.2e-6 of the CPU head's, the text unchanged; a 3,852-token
+  prompt's first token about 1 s later (the head reads every row), peak footprint up to 0.9 GB more.
+  `Q38_METAL_MTP=0` puts the head back on the CPU (and off unless `Q38_MTP=1`)
+  ([the research](docs/research/qwen4-on-metal.md)).
 - **Qwen4-35B-A3B's prompts layer by layer on a Mac's GPU** (`qwen38` with `METAL=1`,
   `Q38_METAL_LAYER_ROWS`, 4096). A prompt of more than one segment runs every segment through a layer
   before the next layer, so each layer's experts are found and read from the file once a chunk of up to
